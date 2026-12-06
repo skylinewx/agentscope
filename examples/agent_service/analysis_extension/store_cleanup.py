@@ -13,7 +13,8 @@ RETAINED_BLOBS = ('SELECT digest FROM captures UNION SELECT digest FROM analyses
                   'UNION SELECT digest FROM document_checks UNION SELECT digest FROM python_runs '
                   'UNION SELECT digest FROM semantic_reviews UNION SELECT digest FROM native_results '
                   'UNION SELECT digest FROM report_reviews UNION SELECT digest FROM report_review_history '
-                  'UNION SELECT digest FROM review_materials UNION SELECT digest FROM input_sets')
+                  'UNION SELECT digest FROM review_materials UNION SELECT digest FROM input_sets '
+                  'UNION SELECT digest FROM active_analysis_turns WHERE digest IS NOT NULL')
 BATCH_SIZE = 32
 BATCH_SECONDS = 0.025
 
@@ -112,6 +113,8 @@ def collect_expired(store, db, cutoff, stop):
         db.execute('DELETE FROM semantic_reviews WHERE created<?', (cutoff,))
         db.execute('DELETE FROM native_results WHERE created<?', (cutoff,))
         db.execute('DELETE FROM turn_progress WHERE updated<?', (cutoff,))
+        db.execute('DELETE FROM active_analysis_turns WHERE updated<? AND turn_key NOT IN '
+                   '(SELECT turn_key FROM publication_waiters)', (cutoff,))
         retained = {row[0] for row in db.execute(RETAINED_BLOBS)}
         captures = [tuple(row) for row in db.execute('SELECT owner,digest FROM captures')]
         version = db.execute('PRAGMA data_version').fetchone()[0]

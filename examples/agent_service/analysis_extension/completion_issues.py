@@ -43,6 +43,22 @@ def context_for(turn, base=None):
             'investigations': deepcopy(turn.state.get('analysisRequirement', {}).get('investigations', []))}
 
 
+def calculation_context(turn, artifact):
+    """Freeze the requirements of this calculation alongside the selected business inputs."""
+    from .grouping_policy import grouping_requirements
+    context = context_for(turn)
+    intent = {**context, 'queryIntent': deepcopy(turn.state.get('queryIntent', {})),
+              'materials': deepcopy(turn.state.get('materials', []))}
+    result = {'completionContext': context, 'computationIntent': intent,
+              'declaredGoals': deepcopy(turn.state.get('declaredGoals', [])),
+              'groupingRequirements': deepcopy(grouping_requirements(turn, artifact))}
+    if turn.state.get('objectives'):
+        from .objectives import coverage
+        intent['objectives'] = deepcopy(turn.state['objectives'])
+        result['objectiveCoverage'] = coverage(turn.state, artifact)
+    return result
+
+
 def audit_results(artifact):
     from .formula_check_summary import summarize
     results = []

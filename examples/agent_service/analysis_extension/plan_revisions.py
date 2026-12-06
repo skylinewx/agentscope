@@ -20,6 +20,65 @@ def effective_tasks(artifact):
     return tasks
 
 
+def delivery_calculation_status(artifact):
+    """Validate the actual report bindings and required work, including upstream calculations."""
+    derived = {value['derivedId']: value for value in artifact['derivedValues']}
+    selected = set(artifact['freeDocument']['valueRefs'])
+    selected.update(reference_id(ref) for task in effective_tasks(artifact)
+                    if task.get('kind') == 'COMPUTATION' for ref in task.get('refs', []))
+    pending = list(selected)
+    seen = set()
+    while pending:
+        ref = pending.pop()
+        if ref in seen:
+            continue
+        value = derived.get(ref)
+        if not value:
+            if isinstance(ref, str) and ref.startswith('derived_'):
+                return 'BLOCKED'
+            continue
+        if value.get('calculationValidation') != 'PASS':
+            return 'BLOCKED'
+        seen.add(ref)
+        pending.extend(reference_id(r) for r in value.get('inputRefs', []))
+    return 'PASS' if seen else 'NOT_APPLICABLE'
+
+
+def _unbound_monthly_sum(base, task):
+    """Recover a failed monthly subtotal by the source scenario named in its original work item."""
+    from .native_analysis import _monthly_observations
+    from .period_trends import observed_period
+    facts = {row['factId']: row for row in base.get('facts', ())}
+    candidates = {}
+    scene_codes = set()
+    shared_scope = None
+    for value in base.get('derivedValues', ()):
+        if value.get('operator') != 'SUM':
+            continue
+        rows = [facts.get(reference_id(ref)) for ref in value.get('inputRefs', ())]
+        if (len(rows) < 2 or not all(rows) or not _monthly_observations(rows, {'DATATIME'})
+                or not any(issue.get('code') == 'RULE_REQUIRED' for issue in value.get('diagnostics', ()))):
+            return None
+        source = rows[0]
+        scene = (source.get('dimensionNames') or {}).get('MD_SCENE')
+        scene_code = (source.get('dimensions') or {}).get('MD_SCENE')
+        context = source.get('context') or source.get('dataContext') or {}
+        if (not scene_code or scene_code in scene_codes or not scene or scene in candidates
+                or not context.get('sourceId') or not context.get('snapshotId')):
+            return None
+        scope = (context.get('sourceId'), context.get('snapshotId'), source.get('formName'), source.get('taskName'),
+                 source.get('metricKey'), source.get('sourceMeasureCode'), source.get('unit'), source.get('scale'),
+                 tuple(sorted((d,v) for d,v in source['dimensions'].items() if d not in ('DATATIME','MD_SCENE'))),
+                 tuple(sorted(observed_period(row) for row in rows)))
+        if shared_scope is not None and shared_scope != scope:
+            return None
+        shared_scope = scope
+        scene_codes.add(scene_code)
+        candidates[scene] = value['derivedId']
+    matches = [ref for scene, ref in candidates.items() if scene in task.get('title', '')]
+    return matches[0] if len(candidates) > 1 and len(matches) == 1 else None
+
+
 def revision_basis(base, previous, incoming):
     """Use only the frozen execution, never a model-declared failure or success flag."""
     old, new = previous.get('operator'), incoming.get('operator', previous.get('operator'))
@@ -39,6 +98,11 @@ def revision_basis(base, previous, incoming):
     known = {value['derivedId']: value for value in base.get('derivedValues', [])}
     operations = {'derived_' + value['id']: value for value in base.get('plan', {}).get('operations', [])}
     refs = [reference_id(ref) for ref in previous.get('refs', [])]
+    if (not refs and not previous.get('targetRefs') and old == 'SUM' and new == 'DESCRIBE'
+            and incoming.get('refs') and all(isinstance(ref, dict) and ref.get('field') == 'sum' for ref in incoming['refs'])):
+        source_ref = _unbound_monthly_sum(base, previous)
+        if source_ref:
+            refs = [source_ref]
     attempts = [known[ref] for ref in refs if ref in known and known[ref].get('operator') == old]
     # A planner may correct an operation before execution. Completion still
     # requires actual replacement outputs and exactly the original targets.
@@ -50,6 +114,17 @@ def revision_basis(base, previous, incoming):
     # Rule-based methods can consume derived inputs. Only actual, fully resolvable
     # input chains establish the original population; a prose label never does.
     pending = [ref for value in attempts for ref in value.get('inputRefs', [])]
+    recovered_groups = []
+    if old == 'SUM':
+        from .engine import frozen_group_operands
+        for value in attempts:
+            if not value.get('inputRefs') and any(d.get('code') == 'UNKNOWN_VALUE' for d in value.get('diagnostics', ())):
+                groups = frozen_group_operands(operations.get(value['derivedId'], {}), base.get('scope', {}))
+                if not groups:
+                    reject('原计算引用未定位到已保存的输入组，无法核对替代计算的范围。')
+                group_facts = {ref for group in groups for ref in group['factRefs']}
+                recovered_groups.append(group_facts)
+                pending.extend(group_facts)
     if not attempts:
         pending.extend(ref for ref in refs if ref in facts)
         pending.extend(ref for key in refs for ref in operations.get(key, {}).get('inputRefs', []))
@@ -66,14 +141,15 @@ def revision_basis(base, previous, incoming):
         else:
             reject('原计算输入尚不明确，不能证明替代方法覆盖同一业务范围。')
     if not targets:
-        reject('原计算没有可验证的实际输入，不能仅凭说明修改已声明方法。')
+        reject('原工作项没有绑定可核对的输入。先保留原算子，用 AnalysisBuild 将该工作项的 refs 关联到原运算 id，'
+               '再用同范围的成功结果修订方法。')
     if old == 'SUM':
         from .engine import source_aggregation_rule
         by_ref = {fact['factId']: fact for fact in base.get('facts', [])}
-        if source_aggregation_rule([by_ref[ref] for ref in targets]):
+        if any(source_aggregation_rule([by_ref[r] for r in refs]) for refs in [targets, *recovered_groups]):
             reject('来源已提供原生聚合规则，须保留该业务规则，不能以描述统计替代。')
     return {'taskId': previous['taskId'], 'title': previous['title'],
-            'previousOperator': old, 'operator': new, 'previousRefs': deepcopy(previous['refs']),
+            'previousOperator': old, 'operator': new, 'previousRefs': deepcopy(previous.get('refs') or refs),
             'targetRefs': sorted(targets), 'reason': reason.strip(),
             'failureCodes': sorted({item['code'] for value in attempts for item in value['diagnostics'] if item.get('code')}),
             'baseAnalysisRef': base.get('analysisRef')}

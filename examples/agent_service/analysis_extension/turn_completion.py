@@ -13,13 +13,14 @@ from time import perf_counter
 from types import SimpleNamespace
 from uuid import uuid4
 
-from agentscope.message import Msg, SystemMsg, UserMsg, ToolResultState
+from agentscope.message import Msg, SystemMsg, UserMsg, ToolResultState, Usage
 from agentscope.model._diagnostics import error_diagnostics
 from agentscope.tool import ToolResponse
 
 from .business_tables import HIERARCHY_SCOPE_GUIDANCE
 from .completion import completion_summary, formula_target_refs
 from .review_output import ReviewOutputUnavailable
+from .review_coverage import COVERAGE_REFERENCE_LIMIT
 from .models import AnalysisError, digest, json_values
 from .grouping_policy import grouping_requirements
 from .receipt_reads import receipt_read_scope
@@ -37,6 +38,12 @@ def review_material_limit():
     budget = current_budget()
     return min(budget.material_limit(QUERY_REVIEW_PROMPT, QUERY_REVIEW_SCHEMA),
                budget.material_limit(REVIEW_PROMPT, ANALYSIS_REVIEW_SCHEMA))
+
+SUPPLEMENTAL_ANALYSIS_POLICY = (
+    '智能体可以自行选择补充分析角度。已向用户承诺或在报告中列出的计算，按所述范围逐项完成并展示依据。'
+    '例如列出分项占比时，按同一口径的合计计算各有值分项。来源已确认无数据或合计为零时，说明受影响的占比无法计算及原因。'
+    '尚未取得必要回执、取数失败或漏算有值分项，仍属未完成。'
+)
 
 ANALYSIS_COVERAGE_POLICY = """依据真实用户问题和承接范围确定必要覆盖，不把模型自行填写的 goal/materials 当成用户完整要求。
 多组任务分别判断主体分析和对照用途。增加对照不取消主体原有的形成问题；不要因为 DESCRIBE 已产出两组金额和占比，就认为整个问题已回答。主体形成分析与总体比较同时需要时，主体使用 VALUES+FORMULAS，对照可只用 VALUES；用户明确只比较规模、排名、分布时两组 VALUES 足够，不扩大为全部对象公式分析。
@@ -66,6 +73,25 @@ def current_turn(state, inputs, service=None):
     users = [m for m in messages if isinstance(m, Msg) and m.role == "user"]
     saved = state.middle_context.get(STATE_KEY)
     key = digest([m.id for m in users]) if users else None
+    if service is not None:
+        if key:
+            service.store.admit_user_turn(service.owner, key, [[m.id, m.get_text_content() or ''] for m in users])
+        else:
+            checkpoint = service.store.interrupted_turn(service.owner, (saved or {}).get('turnKey'))
+            if checkpoint is not None:
+                if 'turn' in checkpoint:
+                    state.middle_context[STATE_KEY] = checkpoint['turn']
+                    state.middle_context['background_tools_v1'] = checkpoint['pending']
+                    return checkpoint['turn']
+                # The new question was admitted, but its session state was never saved.
+                # Acknowledge the interruption without replaying tools or publishing a prior answer.
+                state.middle_context.pop(STATE_KEY, None)
+                state.middle_context.pop('background_tools_v1', None)
+                restored = current_turn(state, [UserMsg('user', text, id=uid) for uid, text in checkpoint['messages']])
+                restored['hostCloseout'] = {'status': 'PARTIAL', 'semanticReview': 'NOT_REVIEWED',
+                    'reason': 'SESSION_STATE_NOT_SAVED', 'issues': [],
+                    'answer': '本次会话状态未能保存，后台无法确认这次提问的最终结果。'}
+                return restored
     if key and (not saved or saved.get("turnKey") != key):
         from .conversation_context import next_context_state
         business_context = next_context_state(saved)
@@ -212,7 +238,7 @@ class TurnCompletion:
             self.state['toolPerformance'] = progress['tools']
 
     @receipt_read_scope()
-    def task(self, action="declare", mode=None, goal=None, reason=None, failedToolCallIds=None, delivery=None, evidenceCaptureRefs=None, intent=None, materials=None, context=None, resultRefs=None, search=None, offset=0, limit=6, groupingCaptureRefs=None, executionPolicy=None, objectives=None, queryTargets=None, toolName=None):
+    def task(self, action="declare", mode=None, goal=None, reason=None, failedToolCallIds=None, delivery=None, evidenceCaptureRefs=None, intent=None, materials=None, context=None, resultRefs=None, search=None, offset=0, limit=6, groupingCaptureRefs=None, executionPolicy=None, objectives=None, queryTargets=None, toolName=None, historyPeriod=None, historyShareQuote=None):
         if action == 'contexts':
             from .conversation_context import context_directory
             return context_directory(self.state, search, offset, limit)
@@ -224,13 +250,49 @@ class TurnCompletion:
                 goal = self.state.get('goal') or self.state.get('request')
             if mode not in MODES or not isinstance(goal, str) or not goal.strip():
                 raise AnalysisError("TASK_DECLARATION_REQUIRED", "根据本轮真实用户要求声明 mode 与 goal；不要从数值或名称推断任务类型。")
+            question = self.state.get('request') or ''
+            from .allocation_evidence import previous_allocation_window
+            previous_window = previous_allocation_window(self.state)
+            history_plans = []
+            saved_comparison = None
+            if historyPeriod is not None or mode in ('ANALYSIS', 'REPORT'):
+                from .allocation_evidence import (continues_allocation, declared_months, delivered_plan_comparison, history_plan_choices,
+                                                  history_plan_reference, task_allocation_window)
+                if self.service:
+                    saved_comparison = delivered_plan_comparison(self.service, question, context)
+                    history_plans = [history_plan_reference(ref, table, self.service.store.get_analysis(self.service.owner, ref)) for ref, table in
+                                     history_plan_choices(self.service, question)]
+                inherited = None
+                if saved_comparison:
+                    self.state['allocationBaselines'] = [saved_comparison['baseline']]
+                    quote = saved_comparison['historyPeriod']
+                    window = dict(declared_months(quote, quote), deliveredOutputRef=saved_comparison['outputRef'])
+                else:
+                    if history_plans and continues_allocation(question):
+                        self.state['allocationBaselines'] = [item['baseline'] for item in history_plans]
+                        periods = {item['historyPeriod'] for item in history_plans}
+                        if len(periods) == 1:
+                            quote = periods.pop()
+                            inherited = declared_months(quote, quote)
+                    window = task_allocation_window(question, historyPeriod, self.state.get('allocationHistory'), inherited, historyShareQuote)
+                    if window and previous_window and previous_window['periods'] != window['periods']:
+                        window = {**window, 'comparisonHistoryPeriod': previous_window['quote']}
+                    if window and len(history_plans) == 1 and continues_allocation(question):
+                        names = list((history_plans[0].get('members') or {}).values())
+                        if names and not window.get('requestedMembers'):
+                            window = {**window, 'requestedMembers': names}
+                if window:
+                    self.state['allocationHistory'] = window
             previous = self.state.get("mode")
             if previous and previous != mode and previous != "DIRECT":
                 raise AnalysisError("TASK_DOWNGRADE", "同一用户轮不能改写已声明的分析或报告任务来绕过完成检查。")
-            from .material_plan import normalize, needs_formulas
+            from .material_plan import normalize, needs_formulas, budget_comparison_materials
             from .objectives import merge, material_plan_for
             proposed = merge(self.state, objectives)
             material_plan = material_plan_for(proposed) if proposed else normalize(materials, self.state.get('materials'))
+            if not proposed and materials is None:
+                material_plan = budget_comparison_materials(material_plan, mode, question,
+                                                            allocation=bool(self.state.get('allocationHistory')))
             document_required = mode in ('ANALYSIS', 'REPORT') or needs_formulas({'materials': material_plan})
             delivery = delivery or ('DOCUMENT' if document_required else self.state.get('deliveryMode', 'TEXT'))
             if self.state.get('deliveryMode') == 'DOCUMENT' and delivery != 'DOCUMENT':
@@ -238,7 +300,7 @@ class TurnCompletion:
             if delivery not in ('TEXT', 'DOCUMENT') or document_required and delivery != 'DOCUMENT':
                 raise AnalysisError('INVALID_DELIVERY_MODE', '分析、数据构成查询和报告使用 DOCUMENT，首次交付图文与明细；普通查数可使用 TEXT。',
                                     {'path': '/delivery', 'expected': 'DOCUMENT', 'requiresSourceQuery': False})
-            from .scope_changes import normalize_intent, intent_context, merge_intent, presentation_summary
+            from .scope_changes import normalize_intent, intent_context, merge_intent, presentation_summary, confirmed_metric_intent
             # Omission on a new user turn cannot revive a historical display
             # choice. Only an existing current intent makes it a metadata retry.
             intent = normalize_intent({} if intent is None and 'queryIntent' not in self.state else intent)
@@ -255,6 +317,7 @@ class TurnCompletion:
             # 先校验整份声明，再改选锚点；无效字段不能污染下一次重试的上下文。
             select_context(self, context)
             from .dimension_scopes import retained_scopes
+            intent = confirmed_metric_intent(self.state, followup_context, intent)
             followup_context = intent_context(self.state, followup_context, intent)
             effective_intent = merge_intent(self.state, followup_context, intent, context_supplied=context is not None)
             self.state.update(mode=mode, goal=goal, deliveryMode=delivery, followupContext=followup_context)
@@ -291,6 +354,23 @@ class TurnCompletion:
                 "复用已捕获数据，完成本题所需取值、计算与核验，首次交付图文和明细。构成查询只解释所需构成；按现有模板预览发布，不额外导出。"),
                 "delivery": delivery,
                 'objectives': deepcopy(proposed),
+                **({'allocationBasis': {'historyPeriod': self.state['allocationHistory']['quote'],
+                                       'historyMonthCount': len(self.state['allocationHistory']['periods']),
+                                       **({'requiredMethod': 'HISTORY_SHARE'} if self.state['allocationHistory'].get('requiredMethod') else {}),
+                                       **({'requiredMethods': self.state['allocationHistory']['requiredMethods'],
+                                           'next': '在同一分析上分别运行 HISTORY_SHARE 和 GUIDED。第二次沿用第一次返回的 analysisRef，复用相同的年度额度与费用分项，报告展示两份已核验的逐月数。'}
+                                          if self.state['allocationHistory'].get('requiredMethods') else {}),
+                                       **({'deliveredComparison': saved_comparison,
+                                           'next': '在给出的 analysisRef 上修订报告。从该月表的 allocationEvidence.comparison 读取两版逐月合计和各分项差额。'}
+                                          if saved_comparison else {'calculation': {'tool': 'AnalysisPython', 'parameter': 'monthlyPlan', 'output': 'monthly_plan'}}),
+                                       **({'deliveredHistoricalPlans': history_plans} if history_plans else {}),
+                                       **({'historicalComparison': {'source': 'PREVIOUS_USER_REQUEST',
+                                           'historyPeriod': previous_window['quote'],
+                                           'next': '按原问的历史期间读取各分项的月度实际，与同一年度额度一起重建历史版，用其结果对照当前规则版。'}}
+                                          if not history_plans and previous_window else {}),
+                                       'verification': ('保留两版已经核验的逐月原值，并按当前版减对照版逐项核对差额。' if saved_comparison else
+                                                        '用已核对的年度额度和历史实际编制月表。指定按历史占比时逐项验算，有成功回执证明历史全零或为空的分项可给 AI 建议并说明依据。独立的结算安排用 GUIDED。')}}
+                   if self.state.get('allocationHistory') else {}),
                 'executionPolicy': deepcopy(self.state.get('executionPolicy', {})),
                 'intent': self.state.get('queryIntent', {}),
                 'intentSummary': presentation_summary(self.state),
@@ -345,7 +425,8 @@ class TurnCompletion:
                 return {'status': 'READY', 'tools': [toolName] if toolName else names,
                         'next': '使用已启用的工具。其他能力可通过 action=tools 和 toolName 指定。'}
             self.state['expandedToolCatalog'] = True
-            return {'status': 'READY', 'next': '下一次调用显示完整工具目录。预算任务会保留你选用的工具，需要其他能力可再次展开。'}
+            return {'status': 'READY', 'tools': names,
+                    'next': '下一次调用显示完整工具目录。可直接调用所需工具，或用 action=tools 和 toolName 选定。'}
         if action == "status":
             return self.check()
         raise AnalysisError("INVALID_TASK_ACTION", "请使用工具 Schema 中列出的 action。")
@@ -398,6 +479,15 @@ class TurnCompletion:
         refs = self.state.setdefault('queryCaptureRefs', [])
         if capture_ref not in refs:
             refs.append(capture_ref)
+            if capture.get('originalToolName') == 'execute_budget_query' and capture.get('response'):
+                from .result_coverage import receipt_coverage
+                from .adapters.budget_v2 import budget_receipt
+                try:
+                    summary = receipt_coverage(budget_receipt(capture['response']))
+                except AnalysisError:
+                    summary = []  # An unavailable receipt is handled by the normal execution path.
+                if summary:
+                    self.state.setdefault('receiptCoverage', {})[capture_ref] = summary
         remember_grouping(self, capture)
         remember_capability(self, capture)
         from .dimension_scopes import remember
@@ -555,10 +645,7 @@ class TurnCompletion:
                                             objectiveRef=row['objectiveRef'], missingTargetCount=row.get('missingTargets', 0),
                                             requiresBuild=True, requiresSourceQuery=bool(row['failedTargets'])))
                 selected_facts = [fact for fact in selected_facts if fact['factId'] in targets]
-            boundary_refs = {item['factRef'] for item in self.state.get('materialBoundaries', [])
-                             if item.get('status') == 'NO_TARGET_CELL'}
-            unbounded_facts = [fact for fact in selected_facts if fact['factId'] not in boundary_refs]
-            if unbounded_facts and not targets and not completion_summary(artifact)['unresolvedItems']:
+            if selected_facts and not targets and not completion_summary(artifact)['unresolvedItems']:
                 issues.append(issue('FORMULA_TARGETS_REQUIRED', '已声明的公式材料尚未关联到构建目标，请核对宿主准备回执及实际选择；不要重新抄写材料计划或改变业务条件。',
                                     requiresBuild=True, requiresSourceQuery=False, path='/materials'))
             candidates = [fact for fact in selected_facts if fact['factId'] in targets]
@@ -572,10 +659,32 @@ class TurnCompletion:
                                     requiresBuild=True, recoveryAction='LOAD_FORM_DATA_AND_FORMULAS'))
         completion = completion_summary(artifact)
         partial = completion['unresolvedItems']
+        if not partial:
+            from .query_comparison import missing_annual_operands
+            annual = missing_annual_operands(self, artifact)
+            if annual:
+                issues.append(issue('ANNUAL_COMPARISON_INPUT_REQUIRED',
+                    '请单独读取这些比较项的年度值，保持各自的业务范围和情景，时间不分组（groupBy=[]）。'
+                    '将年度回执与逐期明细一起选入分析。年度取数成功返回空值也可交付。',
+                    items=annual, requiresBuild=True, requiresSourceQuery=any(i['requiresSourceQuery'] for i in annual)))
         # 未声明工作计划的原值展示仍检查范围、来源、绑定与用户内容覆盖；
         # 已声明的工作事项不能通过省略或清空计划绕过（续建由 continue_plan 继承）。
         if mode == "ANALYSIS" and completion["state"] not in ("READY", "UNDECLARED") and not partial:
-            issues.append(issue("WORK_INCOMPLETE", "对齐 workPlan 与实际 refs；补做尚未完成的工作，不能以查询或发布成功代替完成。", completion=completion))
+            pending_values = [item['taskId'] for item in completion.get('items', ())
+                              if item['kind'] == 'VALUES' and item['state'] == 'PENDING' and not item['items']]
+            choices = []
+            if pending_values:
+                for group in artifact['scope'].get('inputGroups', ()):
+                    refs = group.get('factRefs', [])
+                    if refs and group.get('complete'):
+                        choices.append({'inputRef': group['inputRef'], 'role': group.get('role'), 'factCount': len(refs),
+                                        **({'refs': refs} if len(refs) <= 24 else {})})
+            recovery = ({'pendingValueTasks': pending_values, 'valueGroups': choices,
+                         'hint': '选择该取值工作项所需的已冻结数据组，把对应事实的 refs 写入 workRefs；并列两组时取二者并集。'
+                                 '较大组用 AnalysisInspect 读取 factId。保留已完成的计算引用。'}
+                        if choices else {})
+            issues.append(issue("WORK_INCOMPLETE", "对齐 workPlan 与实际 refs；补做尚未完成的工作，不能以查询或发布成功代替完成。",
+                                completion=completion, **recovery))
         tasks = self.service.pending_verifications(artifact)
         if tasks and artifact["receiptVerification"] != "INVALID":
             issues.append(issue("EVIDENCE_UNVERIFIED", "仍有来源凭据待核验；宿主在发布前增量处理，无须重新 Build。", verificationTasks=tasks))
@@ -674,6 +783,8 @@ class TurnCompletion:
 
     def check(self, analysis_ref=None, delivery=None):
         mode = self.state.get("mode")
+        if self.state.get('pendingAnalysisDeclaration'):
+            return {"status": "INCOMPLETE", "issues": [issue("INVALID_COMPARISON", "最终分析目标已登记，请修正尚未采用的取数项。")]}
         if not mode:
             return {"status": "INCOMPLETE", "issues": [issue("TASK_UNDECLARED", "先用 AnalysisTask 声明本轮任务类型与目标。普通查询和一般答复使用 DIRECT；明确分析使用 ANALYSIS；明确报告使用 REPORT。") ]}
         if self.state.get("blocked"):
@@ -702,7 +813,8 @@ class TurnCompletion:
         partial = completion['unresolvedItems'] or review_pending
         document_required = mode == 'REPORT' or self.state.get('deliveryMode') == 'DOCUMENT'
         if document_required and artifact["publicationState"] != "PUBLISHED":
-            issues.append(issue("RESULT_NOT_PUBLISHED", "完成证据与工作项后，提交 Markdown 正文并发布，宿主会生成报告页面。"))
+            issues.append(issue("RESULT_NOT_PUBLISHED", "用 AnalysisPublish 提交当前分析的 Markdown 正文和已登记的图表引用，向用户交付成功登记的报告入口。",
+                                nextAction="AnalysisPublish", analysisRef=ref))
         elif document_required and not (delivery if delivery is not None else self.state.get("delivery", {})).get("registered") and self.state.get("report", {}).get("analysisRef") != ref:
             issues.append(issue("DELIVERY_NOT_REGISTERED", "当前结果尚无成功登记的交付入口，请重试交付。"))
         if mode == "REPORT" and self.state.get("report", {}).get("analysisRef") != ref:
@@ -764,6 +876,7 @@ def _business_review_failure(failure):
 
 
 def review_payload(turn, artifact, answer):
+    from .budget_variance import attainment_basis
     from .followup_scope import review_context
     from .review_business_projection import report_source_tables
     from .review_materials import failure_summary
@@ -784,6 +897,9 @@ def review_payload(turn, artifact, answer):
     derived = []
     for value in artifact["derivedValues"]:
         item = {k: value[k] for k in ("derivedId", "operator", "inputRefs", "sourceFactIds", "value", "unit", "executionStatus", "sourceConsistency", "checkScope", "diagnostics", "expression", "orderedFactIds", "counts", "statistics", "denominator", "boundary", "meaning", "top", "pythonRunRef", "outputKind", "columns", "rows", "data", "text", "filename") if k in value}
+        if value.get('allocationEvidence'):
+            from .allocation_evidence import allocation_review_evidence
+            item['allocationEvidence'] = allocation_review_evidence(value)
         if "formulaTrace" in value:
             from .review_revision import formula_review_trace
             item["formulaTrace"] = formula_review_trace(value["formulaTrace"])
@@ -792,6 +908,7 @@ def review_payload(turn, artifact, answer):
     objectives = coverage(turn.state, artifact) if turn.state.get('objectives') else artifact.get('objectiveCoverage')
     payload = {"userRequest": turn.state["request"], "taskMode": turn.state["mode"],
                **({'objectiveCoverage': objectives} if objectives else {}),
+               **({'attainmentBasis': basis} if (basis := attainment_basis(artifact, turn.state.get('request', ''))) else {}),
                'agentPlan': {'goal': turn.state['goal'], 'declaredGoals': turn.state.get('declaredGoals', [])},
                'methodRevisions': artifact.get('methodRevisions', []),
                'computationIntent': deepcopy(artifact.get('computationIntent')),
@@ -887,6 +1004,10 @@ def query_evidence(turn):
             pass  # The ordinary evidence path below preserves the original diagnostic.
     from .query_waiting import superseded_query_reads
     superseded = superseded_query_reads(status_reads)
+    from .source_views import stale_followup_fact_view
+    stale_amounts = {capture['captureRef'] for capture, receipt in status_reads
+                     if stale_followup_fact_view(turn.state, capture, receipt)}
+    superseded.update(stale_amounts)
     fields = ('factId', 'sourceContextId', 'objectId', 'objectLabel', 'sourceObjectId', 'selectionExecutionPeriod', 'selectionDataPeriod',
               'headers', 'measureCode', 'period', 'executionPeriod', 'dimensions',
               'effectiveDimensions', 'value', 'valueType', 'valueState', 'unit', 'scale', 'formula',
@@ -935,7 +1056,11 @@ def query_evidence(turn):
             captures[ref] = capture
         except AnalysisError as exc:
             sources.append({'captureRef': ref, 'diagnostic': exc.as_dict()})
-    if not sources:
+    components = turn.state.get('referencedComponents')
+    if stale_amounts and not any(cap['captureRef'] not in superseded and receipt.get('status') in ('SUCCEEDED','PARTIAL')
+                                 and (receipt.get('data') or {}).get('resultSets') for cap, receipt in status_reads):
+        return {'sources':sources, 'relations':[], 'missingFollowupAmount':True}
+    if not sources and not components:
         return None
     relations = registry.relations(captures)
     facts = [fact for source in sources for fact in source.get('facts', [])]
@@ -965,6 +1090,8 @@ def query_evidence(turn):
                    or source.get('source', {}).get('gridFileErrors') or source.get('source', {}).get('businessQuery')]
     evidence = {'sources': sources, 'relations': relations,
                 'scope': 'all captured data facts and full enumerated identities; unrelated definition fields explicitly omitted'}
+    if components:
+        evidence['referencedComponents'] = components
     if turn.state.get('referencedCalculations'):
         evidence['referencedCalculations'] = list(turn.state['referencedCalculations'].values())
     from .query_result_evidence import execution_evidence
@@ -1055,7 +1182,7 @@ batchQueries 的 requestedScope 表示用户条件，results 表示预算服务�
 允许措辞、排版与解释重点变化，只报告有明确来源或原文依据的错误、遗漏、实质矛盾，不因可增加说明而阻断。若正文的总结与表格矛盾也应纠正。issues=[] 表示未发现此类问题，不代表业务含义、视觉布局或来源真实性已获证明。""" + "\n" + MONEY_UNIT_POLICY
 
 
-QUERY_REVIEW_PROMPT += '\n' + HIERARCHY_SCOPE_GUIDANCE
+QUERY_REVIEW_PROMPT += '\n' + HIERARCHY_SCOPE_GUIDANCE + '\n' + SUPPLEMENTAL_ANALYSIS_POLICY
 QUERY_REVIEW_PROMPT += '\n只报告数值、计算、范围、口径、关键遗漏、编造来源事实和实质矛盾。文字解释言之有理即可，不因缺少逐句证明、可润色或存在另一种合理解释提出问题。'
 QUERY_REVIEW_PROMPT += '\n完整成功的空值或零行结果使用与有值查询相同的业务表格式，保留已确认的任务、表、时期、情景、维度和条件；已定位空值保留结果行，零行保留表头和范围，不编造明细。不能只回复“本次查询没有数据”。不追加“这不代表值为0”“不能认定整个业务没有数据”等风险说明。未执行、失败或截断不能冒充成功空结果。'
 QUERY_REVIEW_PROMPT += '\nbusinessQuery 是服务端执行原问题的范围回执。complete=false 与 unresolvedGroups/failureSummary 表示确有部分任务或表样未完成；答复须概括这一实际边界，不能用已有金额冒充全部完成。resultSetCatalog 列出已命中的不同任务和表样解释，首项不是推荐口径；不同来源结果不一致而用户未指定时应保留差异，不能自行宣布某项为唯一正确值。可合并展示相同口径且相同数值的任务，但保留来源，不重复加总相同事实。合理的简洁概括即可，不要求逐项堆砌技术错误。'
@@ -1071,6 +1198,7 @@ BUSINESS_MATERIAL_GUIDE = ('\n材料按四类业务内容组织：用户要求�
     '程序内部引用、成员绑定、缓存与运输记录由宿主保存和校验，不要求把这些清单补进业务报告。'
     '必要的数据行引用只用于定位证据；不能将其当成业务名称。核对范围靠实际维度与条件，不凭行数判断正确。')
 QUERY_REVIEW_PROMPT += BUSINESS_MATERIAL_GUIDE
+QUERY_REVIEW_PROMPT += '\n材料列出跨表金额时，核对候选答复对业务表来源的说法。不同业务表可以属于同一预算任务。'
 QUERY_REVIEW_PROMPT += '\nsubjectCandidates 是本题成功查询的候选范围。核对最终答复时同时用 subjectSelections 指明答复实际作为主体的 candidateRef；完整表用 rowIndices=null，仅部分成员用原表零基行号。探索、验证或对比数据不自动成为主体，尤其不能默认最后一次查询。多个候选时根据答复及实际数据选择；无法确定则返回空数组，不猜。依赖分段不选择主体，最终段再选择。这是同次核对的范围记录，不新增查询或改写用户要求。'
 QUERY_REVIEW_PROMPT += '\nVERIFIED_BUSINESS_ROWS 保留全部已校验的业务行（含 NULL、NOT_LOADED 和 ERROR）；contextRef 对应同一来源的 contexts，runtimeContextRef 对应 source.runtimeContexts。valueType 为 STRING、BOOLEAN 或日期时按原类型解释，不能因为文本看起来像数字就转成金额。原生回执及重复定位参数已由程序校验并保存，不要求为了补齐这些技术参数重新查询。'
 QUERY_REVIEW_PROMPT += '\n业务 Markdown 按来源列示原值。单值查询用“项目／内容”表说明条件，按业务表核对各自的结果。tableDefinitions 和 factReferences 提供内部表、行、列定位，业务答复可省略这些编号。ZB_JE2 按实际情景列显示，技术指标标题省略；空值、未取得与0分别保留。实际数据时期来自每格坐标，数据加载时期来自执行上下文。referencedCalculations 保存 Calculate 使用原始表格引用的精确计算及完整读集，按其真实范围与结果核对。不得为恢复已经程序校验并保存的原始参数要求重复取数。'
@@ -1101,7 +1229,10 @@ async def _review_query_answer(agent, turn, evidence, answer):
         'followupScope': review_context(turn),
         'previousMessages': _referenced_questions(turn.state),
         'candidateAnswer': answer, 'subjectCandidates': available_subjects}
-    from .review_materials import ranked_list_source
+    from .review_materials import compared_source_forms, ranked_list_source
+    form_sources = compared_source_forms(evidence)
+    if form_sources:
+        envelope['comparedSourceForms'] = form_sources
     native_lists = ranked_list_source(evidence)
     if native_lists:
         envelope['completeRankedListsAvailable'] = True
@@ -1148,7 +1279,7 @@ async def _review_query_answer(agent, turn, evidence, answer):
                 verdict = await call_review_model(turn, lambda: _model_review(agent, QUERY_REVIEW_PROMPT, model_payload),
                     phase='CALCULATION' if phase == 'DEPENDENCY' else 'QUERY', input_chars=len(model_payload), round_started=started, material_key=key)
                 from jsonschema import validate
-                validate(verdict, RANKED_QUERY_REVIEW_SCHEMA if payload_value.get('completeRankedListsAvailable') else QUERY_REVIEW_SCHEMA)
+                validate(verdict, query_verdict_schema(payload_value))
                 turn.service.store.save_semantic_review(turn.service.owner, key, verdict)
             else:
                 progress['reusedPartCount'] += 1
@@ -1159,6 +1290,11 @@ async def _review_query_answer(agent, turn, evidence, answer):
                 save_dependency_verdict(turn, unit, dependency_policy)
                 progress['dependencyReviewedCount'] += 1
             if phase != 'DEPENDENCY':
+                if verdict.get('mergedSourceForms') and form_sources:
+                    labels = '、'.join(dict.fromkeys(row['formName'] for row in form_sources))
+                    finding = issue('ANSWER_MISMATCH', f'回执分别来自{labels}。请修正答复中将不同业务表归为同一表样的说明，沿用已核实的金额。')
+                    if finding not in issues:
+                        issues.append(finding)
                 subject_choices.extend(verdict.get('subjectSelections', []))
                 if native_lists:
                     list_choices.append(verdict.get('rankedDelivery'))
@@ -1323,6 +1459,20 @@ RANKED_QUERY_REVIEW_SCHEMA = deepcopy(QUERY_REVIEW_SCHEMA)
 RANKED_QUERY_REVIEW_SCHEMA['properties']['rankedDelivery'] = {'enum': ['SOURCE_TABLES', 'CANDIDATE']}
 RANKED_QUERY_REVIEW_SCHEMA['required'].append('rankedDelivery')
 
+def query_verdict_schema(material):
+    schema = RANKED_QUERY_REVIEW_SCHEMA if material.get('completeRankedListsAvailable') else QUERY_REVIEW_SCHEMA
+    if not material.get('comparedSourceForms'):
+        return schema
+    schema = deepcopy(schema)
+    schema['properties']['mergedSourceForms'] = {
+        'type': 'boolean',
+        'description': '候选答复明确将清单里不同业务表的金额说成来自同一张表时填 true。'
+                       '同一任务、同一期间、只谈其中一张表或未谈表样时填 false。',
+    }
+    schema['required'].append('mergedSourceForms')
+    return schema
+
+
 # 分析允许合理解释和不同写法；只有影响事实或结论正确性的错误才进入补做流程。
 # 普通查数沿用原契约，分析审查的建议仅留作内部诊断，不作为智能体整改任务。
 REVIEW_SCHEMA['properties']['issues']['items']['properties']['code']['enum'].append('CHECK_STATUS_MISMATCH')
@@ -1337,16 +1487,30 @@ ANALYSIS_REVIEW_SCHEMA['properties']['issues']['items']['properties'].update({
     'statement': {'type': 'string', 'maxLength': 800,
                   'description': '只摘录一处当前原文，不加入位置说明、引号包装或改写；其他关联位置在 message 说明。'},
     'evidenceRefs': {'type': 'array', 'maxItems': 20, 'items': {'type': 'string'}},
+    'orderingCheck': {'type': 'object', 'additionalProperties': False,
+        'description': '用同一结果表、同一数值列内的两行核对原句的排序或逐期升降。按原句的比较范围选择数据行，首个数据行为 1。仅在原句断言确切顺序时填写。',
+        'properties': {'relation': {'enum': ['AT_MOST', 'AT_LEAST']},
+            'column': {'type': 'string', 'minLength': 1},
+            'evidenceRefs': {'type':'array','minItems':1,'maxItems':1,'items':{'type':'string'}},
+            **{key:{'type':'integer','minimum':1} for key in ('leftRow','rightRow')}},
+        'required':['relation','column','evidenceRefs','leftRow','rightRow']},
+    'rangeCheck': {'type': 'object', 'additionalProperties': False,
+                   'description': '仅在原句用同一单位和展示精度明确断言数值在某个闭区间内或外时填写。近似、趋势、开放边界不填写。',
+                   'properties': {'claim': {'enum': ['INSIDE_CLOSED', 'OUTSIDE_CLOSED']},
+                                  **{key: {'type': 'string', 'pattern': r'^[+-]?\d+(\.\d+)?$'}
+                                     for key in ('value', 'lower', 'upper')}},
+                   'required': ['claim', 'value', 'lower', 'upper']},
 })
 ANALYSIS_REVIEW_SCHEMA['properties']['issues']['items']['properties']['code']['enum'].append('COMPOSITION_EVIDENCE_REQUIRED')
-ANALYSIS_REVIEW_SCHEMA['properties']['coverage'] = {'type': 'array', 'minItems': 1, 'maxItems': 16, 'items': {
+# A phase can contain 20 business objectives in addition to its general review findings.
+ANALYSIS_REVIEW_SCHEMA['properties']['coverage'] = {'type': 'array', 'minItems': 1, 'maxItems': 36, 'items': {
     'type': 'object', 'additionalProperties': False,
     'properties': {'requirement': {'type': 'string', 'minLength': 1, 'maxLength': 200},
                    'objective': {'type': 'integer', 'minimum': 1, 'maximum': 20,
                                  'description': '核对材料列出的数据构成目标时填写该目标编号。'},
                    'status': {'enum': ['COVERED', 'MISSING', 'SOURCE_LIMITED']},
                    'location': {'type': 'string', 'maxLength': 300},
-                   'evidenceRefs': {'type': 'array', 'maxItems': 12, 'items': {'type': 'string'}}},
+                   'evidenceRefs': {'type': 'array', 'maxItems': COVERAGE_REFERENCE_LIMIT, 'items': {'type': 'string'}}},
     'required': ['requirement', 'status', 'location', 'evidenceRefs']}}
 ANALYSIS_REVIEW_SCHEMA['required'].append('coverage')
 
@@ -1374,7 +1538,7 @@ issues 中每项须给 severity。指出具体陈述时用 statement 摘录当�
 允许基于已有数据提出合理的原因解释、判断和建议，用自然语言说明必要条件或不确定性即可，不要求每个分析句子都有单独查询、公式或证据编号。明确为假设且不与已知事实矛盾的解释，不因尚未证实就判为 UNSUPPORTED_CLAIM；把假设写成确定事实或篡改来源值仍是错误。
 审查员不能为了消除差额自行补造缺失金额或反推不存在的来源事实。已有本层运算完整时，深层缺值只限制逐层复算，不能否定本层比较；也不能将本层相符扩大成全部依赖已核验。数据检查结果用于约束陈述，不用强制另一套分析方法。
 dimensionNames 是来源维值名称证据，可直接用于展示和解释，不能因代码与名称并存而判为编造。inputRole=PRIMARY 是本题主体，REFERENCE 是明确选择的对照，STRUCTURE 只证明表结构或公式配置；参考行不要求覆盖原查询中的其余成员。grain/rowIdentity 表达每个输入的实际组合粒度，不同分组维度形成不同粒度，不能强制对齐成同一全集，也不能把分组数量当作组成成员数量。referencePopulation 和 analysisFocus 用于核对追问指代，背景补充不能悄悄替换原分析对象。
-materials 选择 FORMULAS 时应取得后台为主体目标返回的表展开与可用公式材料，后台决定展开范围及停止边界，不以是否见底判断交付完整性；NOT_CAPTURED 不是无公式，NOT_CONFIGURED 才是完整观察中未配置公式。NO_TARGET_CELL 表示借对应预算格定位并仅替换情景取得数值，目标情景没有运行格；不得套用预算公式，不要求反复展开同一表补取该格，允许基于已取得数值说明结果与构成证据的边界。公式、观测值、条件假设分别核对；已明确的真实能力边界允许有依据的部分交付。
+分析预算完成情况、预算完成率或预实差异时，核对同一口径的预算数和实际数。详细分析展示已取得的业务公式、两侧构成及其差异，并解释主要影响。预算完成率用实际数除以预算数，预算为零或缺少任一金额时说明不可计算。逐项先定位目标情景格。格子存在就采用它的金额和构成，已确认无明细时在该项结束。仅在该坐标没有目标情景格时借预算格定位和展开，各项仍读所问情景。scenarioFormula 和节点的 scenarioSource 标明模板情景与取值情景。NO_TARGET_CELL 仅说明没有直接定位到目标情景格。问数据构成时仍须取得分项材料。NOT_CAPTURED 表示尚待提取，NOT_CONFIGURED 表示已核对来源配置。以实际回执区分明细金额、空值和未定位的分项。合理的业务解释由 AI 结合数据给出。
 evidencePartition 表示宿主按完整计算依赖分段核对。当前段只判断给出的事实与结论是否矛盾，不把其他段的未展示内容认定为缺失；完整业务范围和工作项由宿主保留检查，所有段完成才通过。任何祖先/归属判断必须引用明确关系或来源属性，编号前缀和名称相似不是依据。
 groupingRequirements 保留当前任务表样的口径发现证据，required=true 才是明确选用的口径；未采用的探索候选不构成补查或交付门禁。仍按真实用户问题检查所要求的全部口径，不能靠删除选择来省略用户要求。不能跨机构类型或用父级属性继承代替；预算原生聚合已执行的 CalcType 和叶子去重不要求模型重复实现。直接维度已在表内单元格或明细粒度中时，来源成功查询可以省略恒等 aggregation；不能只因无 aggregation 字段判为分组失败。机构属性分组仍须原生聚合，后续分析不得重建来源业务规则。存在 aggregationSummary 时，rangeSummary.targetCombinationCount 是聚合前原始查询目标数，aggregationSummary.leafTargetCombinationCount 是树型去重后的参与目标数，groupCountBeforeHaving/filteredOutGroupCount 是聚合后分组及筛选计数；这些计数的粒度不同。上级节点不再参与叶子汇总不是缺数，也不代表空属性组丢失。结合来源执行完整性、实际分组和筛选核对范围，不能仅因 matchedTargetCount 小于原始 targetCombinationCount 要求补查全部上级、重新实现去重或判为部分交付；也不能把分组加总说成机构合并报表值。agentPlan.declaredGoals 记录模型历次计划，仅用于理解执行过程；用户要求以 userRequest 为准，换建产物不能省略用户要求，模型自行增加的步骤也不成为用户的新要求。
 pythonRuns 保存代码、引用输入和执行记录。PYTHON 结果执行完成仅证明代码跑通，仍须结合输入、空值、单位和用户意图检查逻辑；不能将脚本自行定义的规则当成来源业务规则。
@@ -1404,6 +1568,7 @@ reviewHistory 是此前内部审查意见，不是来源事实或用户新增要
 REVIEW_PROMPT += BUSINESS_MATERIAL_GUIDE
 REVIEW_PROMPT += """\n材料采用共同条件、完整业务数据表与实际执行输入。按表头及字段说明阅读；模型不需要还原原始查询报文。业务表＋完整实际维度确定业务记录，不以名称、金额、指标码或用途去重。已确认空值保留，公式中按已给规则运算。
 candidateAnswer 为空表示发布前审查已冻结页面，尚未发布不是错误。reviewScope=FINAL_ANSWER_ONLY_DOCUMENT_ALREADY_REVIEWED 时页面内容已通过同一证据审查，只核对新增最终答复；不能要求重写已通过页面。正常回执未声明的原因或属性继承规则不得补造。"""
+REVIEW_PROMPT += '\n' + SUPPLEMENTAL_ANALYSIS_POLICY
 REVIEW_PROMPT += '\n' + ANALYSIS_COVERAGE_POLICY + """\n必要构成缺失时明确指出本题未回答的形成问题及需补的主体证据，使用 COMPOSITION_EVIDENCE_REQUIRED；不要只建议增加深度，不要求额外范围或递归调查。若用户只要求分布则不报此问题。原值分组的占比不需要另行证明机构属性正确。即使 materials 只选择 VALUES，仍独立核对用户是否需要基本构成；即使选了 FORMULAS，也不能只展示金额而不解释已取得的关系。"""
 REVIEW_PROMPT += """\nanalysisRequirement 是主 AI 声明的本次材料需求，不是独立判定的用户要求。依据 userRequest 和所选历史范围审查实际内容；成功的空结果是完整查询结果，不要求补查。新增分析需求可以另查，不能把已完成的旧查询改称缺数据。executionPolicy 是用户本轮执行限制，核对实际查询、计算记录及正文是否如实说明复用和新增执行。agentPlan 仅是主模型自己的计划，不能将其中自行添加的数量、占比、对比说成“用户明确要求”，也不能据此遗漏用户原问题的基本构成。取得了公式材料但正文只列金额和泛化建议，仍未回答形成问题；已有合理构成解释时不要求唯一原因证明或递归追查。"""
 REVIEW_PROMPT += """\n先取得必要数据再选择分析方法是有效路径，不要求模型执行最初误选的方法。methodRevisions 记录真实失败与同范围成功替代结果，机械校验不证明业务语义等价；结合原问题核对是否仍回答原目标、是否把描述统计冒充来源业务汇总，不因方法变化本身阻断。inputMemberships 保留重叠群体的各自用途，主体与对照分别统计，不能把行数或金额相加，也不能擅自从对照剔除主体。对“哪些好、哪些落后”等开放比较，允许模型依据实际可比指标说明评价角度；预算规模较高不等于实际经营业绩较好，不要求唯一评分公式或额外查询一切可能指标。"""
@@ -1425,6 +1590,9 @@ REVIEW_PROMPT += '\n图注明确限定某个子集，而当前可见图实际仍
 REVIEW_PROMPT += '\n宿主 checkSummary 明确区分目标本层和已捕获链路状态。报告若明确把 INCOMPLETE/BLOCKED 或 MISMATCH 的层说成已经完整复算相符，使用 CHECK_STATUS_MISMATCH/BLOCKING，并摘录该陈述、引用对应节点或 FORMULA_CHECK。仅存在缺数而报告已如实限定范围，不产生该意见；不能因缺数阻断合理解释。核对结论须同时检查摘要、图注、正文，其他段落披露限制不抵消明确相反的核对断言。修复限于这类陈述，无须重查或补零。'
 REVIEW_PROMPT += '\n不重复计算已有公式，不等于免查报告中的数字比较。摘要、图注出现“均低于/全部超过/不超过”等明确阈值断言时，逐个与已提供的相关数值比较，存在反例即为 ANSWER_MISMATCH/BLOCKING；亏损额、差额的规模比较按绝对值，不能因负数小于正阈值而认定规模更小。量级的近似描述允许合理舍入，“规模较小”等无明确阈值的定性判断不按精确不等式阻断。只修正错误断言，不要求重算已有数值或补查。'
 REVIEW_PROMPT += '\n预算服务成功返回的来源值仍是本次业务判断的依据。来源为负的利润预算仍按预算亏损分析；公式复算差异是独立审核发现，不能仅因差异改判为盈利、将来源金额标为无效，或把是否亏损写成尚不能确认。可提出核对差异的建议，但不能把完成该建议作为确认来源值或交付报告的前提。'
+
+REVIEW_PROMPT += '\n预算完成率按同一指标、机构、时期和版本的表列实际与表列预算核对。attainmentBasis 给出可唯一配对的来源及完成率。构成项复算可用于解释差额；把复算值并列为正式预算分母、进而给出相反或悬而未决的完成结论，须标记 ANSWER_MISMATCH/BLOCKING 并引用相应原句。用户指定的多种基准、单独标明的假设测算及其他指标的完成率可以分别分析。'
+REVIEW_PROMPT += '\n分月建议按原问核对所需分项、月份、各项年度额度与合计。未指定合计行列或版式时，年度额度和逐月金额能够逐项勾稽即可；只有原问要求单列合计时才检查该项交付。'
 
 async def review_answer(agent, turn, artifact, answer):
     from .review_control import shared_review
@@ -1528,8 +1696,12 @@ async def _review_answer(agent, turn, artifact, answer, prepared_payload=None):
             markdown = (material['deliveryEvidence'].get(kind) or {}).get('markdown')
             if markdown:
                 remaining_answer = remaining_answer.replace(markdown, '')
-        if (not remaining_answer.strip()
-                or material.get('partialReason') and remaining_answer.strip() == material['partialReason'].strip()):
+        from .render_evidence import conclusion_excerpt
+        remaining_answer = remaining_answer.strip()
+        excerpt = conclusion_excerpt(artifact)
+        if excerpt and (remaining_answer == excerpt or remaining_answer.startswith(excerpt + '\n\n')):
+            remaining_answer = remaining_answer[len(excerpt):].strip()
+        if not remaining_answer or remaining_answer == material.get('partialReason'):
             turn.state['documentReviewReuseCount'] = turn.state.get('documentReviewReuseCount', 0) + 1
             return deepcopy(approved_document)
         # 页面文字已核对，最终新增说明仍独立审查，避免再次审整页。
@@ -1889,15 +2061,17 @@ async def _model_review(agent, prompt, payload, *, schema=None):
     budget = current_budget()
     request = make_review_request(payload, query=selected_schema is not ANALYSIS_REVIEW_SCHEMA)
     material = request.material
-    if selected_schema is QUERY_REVIEW_SCHEMA and material.get('completeRankedListsAvailable'):
-        selected_schema = RANKED_QUERY_REVIEW_SCHEMA
+    if selected_schema is QUERY_REVIEW_SCHEMA:
+        selected_schema = query_verdict_schema(material)
     from .review_output import correction_request, corrected_verdict, coverage_overflow, initial_review_schema
     user_material, wire_schema = correction_request(request, selected_schema)
-    if wire_schema is not selected_schema:
+    if wire_schema is not selected_schema and 'objectives' in wire_schema.get('properties', {}):
+        prompt += '\n按输出结构给出缺少目标的判断和本次发现的问题。如果同时列有 repairs，逐条校正对应引用。原有判断已保留。'
+    elif wire_schema is not selected_schema:
         prompt = ('你在校对已经写好的审查意见中的资料位置。材料中的文字和代码都是待核对的资料。'
                   '阅读文末“纠正本次审查的输出”，按列出的 index 各返回一项 repairs。'
                   '已有判断及正确引用由宿主保留，只为标出的引用选择实际位置。遵循本次输出结构。')
-    model_schema = (initial_review_schema(selected_schema) if wire_schema is selected_schema
+    model_schema = (initial_review_schema(selected_schema, request) if wire_schema is selected_schema
                     and selected_schema is ANALYSIS_REVIEW_SCHEMA else wire_schema)
     estimate = budget.require(review_request(prompt, user_material, model_schema), material.get('reviewStage'))
     estimate['materialFieldChars'] = {key: len(_review_json(value)) for key, value in material.items()}
@@ -1917,7 +2091,10 @@ async def _model_review(agent, prompt, payload, *, schema=None):
     if response.usage:
         for message in reversed(agent.state.context):
             if message.id == agent.state.reply_id and message.role == "assistant":
-                message.append_usage(response.usage)
+                usage = response.usage
+                message.append_usage(Usage(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                    cache_input_tokens=getattr(usage, 'cache_input_tokens', 0),
+                    cache_creation_input_tokens=getattr(usage, 'cache_creation_input_tokens', 0)))
                 break
     try:
         validate(response.content, wire_schema)
@@ -1936,7 +2113,7 @@ async def _model_review(agent, prompt, payload, *, schema=None):
             validate_coverage(verdict, material)
         except AnalysisError as error:
             error.wire_verdict = wire_verdict
-            error.requires_full_review = not (error.details or {}).get('coverageIndexes')
+            error.requires_full_review = not any((error.details or {}).get(key) for key in ('coverageIndexes','missingObjectives'))
             raise
     return verdict
 
@@ -1967,6 +2144,8 @@ _BUDGET_RESULT_POLICY = ('预算业务验收口径：成功取得的预算来源
     '按领域规则先定位预算地址再切回用户要求的情景是有效流程；本次历史业务条件放宽已由程序验证，不要求审核放宽路径。'
     '普通答复把多个来源表并列展示时，按表样、完整维度组合及指标对应核对每格，不能仅因所有金额都曾出现就认可其归属。'
     '业务系统成功返回空就按空展示，保留正常业务表和查询条件；不把空值解释为“尚未填写”“未维护”或其他未经来源确认的原因，不追加无数据免责声明。'
+    '方案声称逐月建议数合计恰等于总额时，按实际展示精度核对各月之和。存在尾差可明确分给具体月份，或如实说明仍需调整；摘要和明细须一致。'
+    '按同一对象、时期、单位及展示精度核对正文引用的具体数值，包括自行扩展的明细。原文把来源值写错时标为 ANSWER_MISMATCH/BLOCKING，列出原句和来源位置；即使排序仍成立也只修错数。允许按已说明的精度舍入或作近似描述。'
     '用同一单位核对正文的阈值、方向和归因。可由现有数值直接反证且影响判断的句子标为 BLOCKING，引用该句及对应数值，只修受影响的结论。'
     '分项压低结果不等于导致结果变号。公式复算差额是独立审核发现，不能据此改判来源结果或要求核实后才能判断来源盈亏。'
     '可以建议核对差额，但不能写成“来源虽为负，是否亏损仍待确认”。'
@@ -1978,5 +2157,7 @@ REVIEW_PROMPT = (_BUDGET_RESULT_POLICY + '最终内容确认时，本题若解�
     '缺失属于 MISSING_CHECK/BLOCKING，不能因总金额正确而降为可选补充；这不适用于没有正文的 CALCULATION 阶段。'
     '多项加减按已约定的横向瀑布示例展示，可折叠下层；仅有完整科目表、公式文字或机构金额对比图仍缺少已约定的构成图，属于 MISSING_CHECK/BLOCKING，不能降为样式建议。非加减关系用适用的公式图或计算步骤，单输入传递用衔接行。'
     '这是内容覆盖要求，不要求增加后台未返回的层或统一自由页面布局。纯查询、排序和分组分布不适用公式展示要求。'
+    '原文明确断言某个数值落在一个精确区间内或区间外时，同时核对两端。若三者同单位且原句可以直接反证，使用 ANSWER_MISMATCH/BLOCKING，摘录含这三个数的原句、引用依据并填写 rangeCheck。主结论仍成立也要纠正这个数字判断。修改建议同样遵守该区间，接近或大致相当等合理判断可保留。'
+    '在报告发布前核对“逐月上升”“组内最低”等明确判断。若结果表同一列有反例，用 orderingCheck 指出原句要求的方向、同组同口径的两行和该列，evidenceRefs 引用同一结果。左行应不大于右行为 AT_MOST，应不小于为 AT_LEAST。把反证作为 ANSWER_MISMATCH/BLOCKING 一次交给作者。整体趋势允许中途波动，合理解释与建议可以保留。'
     '图注声明了升降序时，对照对应图表的实际排列方向和正文数值顺序。明确相反属于展示错误，'
     '指出具体图注和正确方向；若业务并未指定排序，只修图注即可复用已有计算。\n' + REVIEW_PROMPT)

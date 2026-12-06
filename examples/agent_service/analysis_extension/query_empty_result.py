@@ -15,7 +15,7 @@ def _delivered_captures(sources):
 
 
 def empty_scenario_analysis_answer(evidence):
-    """A completed scenario override with no data cannot gain a formula by querying the budget again."""
+    """Verified empty override results can close out a value request; formula material remains independently usable."""
     if not evidence or evidence.get('pythonRuns'):
         return None
     sources = evidence.get('sources', [])
@@ -25,7 +25,10 @@ def empty_scenario_analysis_answer(evidence):
     facts = [fact for source in sources for fact in source.get('facts', [])]
     if (not facts or any(query.get('purpose') not in ('QUERY', 'PREPARE_MATERIALS') or query.get('complete') is not True
                         or query.get('failureSummary', {}).get('outcome') != 'NO_DATA' for query in queries)
-            or any(fact.get('valueState') != 'NO_DATA' or fact.get('formulaStatus') != 'NO_TARGET_CELL' for fact in facts)):
+            or any(fact.get('valueState') != 'NO_DATA' or not (
+                fact.get('formulaStatus') == 'NO_TARGET_CELL' or fact.get('scenarioAnchor') == 'BUDGET'
+                and fact.get('formulaStatus') == 'NOT_CAPTURED' and all(query.get('purpose') == 'QUERY' for query in queries))
+                   for fact in facts)):
         return None
     answer = business_answer(sources)
     if answer is None:
@@ -92,12 +95,43 @@ def completed_result_set(receipt, result):
     if receipt.get('status') == 'SUCCEEDED' and data.get('complete') is True:
         return True
     issues = data.get('unresolvedGroups') or []
-    binding = (result.get('context', {}).get('target') or {}).get('formBindingKey')
+    target = result.get('context', {}).get('target') or {}
+    binding = target.get('formBindingKey')
     if (receipt.get('status') != 'PARTIAL' or data.get('resultType') != 'BUDGET_QUERY_RESULT'
             or not binding or not issues or receipt.get('resumeRef') or receipt.get('error')
-            or any(not g.get('binding') or g['binding'] == binding for g in issues)
             or data.get('valueFilter') and data['valueFilter'].get('executionStatus') != 'EXECUTED'):
         return False
+    if any(group.get('binding') == binding for group in issues):
+        return False
+    # Period reads identify their failed form by its task/form codes in older and current receipts.
+    unnamed = [group for group in issues if not group.get('binding')]
+    if unnamed:
+        from .budget_period_selection import bounds, checked_period_groups
+        targets = [rs.get('context', {}).get('target') or {} for rs in data.get('resultSets', [])]
+        selected = (target.get('taskCode'), target.get('formCode'))
+        other_forms = {(t['taskCode'], t['formCode']) for t in targets
+                       if t.get('taskCode') and t.get('formCode') and t.get('formBindingKey')
+                       and t['formBindingKey'] != binding} - {selected}
+        if not all(selected) or any(group.get('code') != 'PERIOD_GROUP_INCOMPLETE'
+                                    or (group.get('taskCode'), group.get('formCode')) not in other_forms for group in unnamed):
+            return False
+        from .models import AnalysisError
+        try:
+            periods = checked_period_groups(result)
+        except AnalysisError as error:
+            if error.code != 'BUDGET_QUERY_MISMATCH':
+                raise
+            return False
+        if not periods or not all(group['requestedReadComplete'] for group, _ in periods):
+            return False
+        # A missing whole group yields no failed row. Check the requested months for each series.
+        requested = {m for period in result['context']['dataPeriodSelection']['requestedPeriods'] for m in range(*bounds(period))}
+        coverage = {}
+        for group, _ in periods:
+            coordinate = (group['measureCode'], tuple(sorted((k, v) for k, v in group['dimensions'].items() if k != 'DATATIME')))
+            coverage.setdefault(coordinate, set()).update(range(*bounds(group['period'])))
+        if not all(requested <= months for months in coverage.values()):
+            return False
     rows = result['rows']
     if rows:
         return all(row.get('valueState') in ('PRESENT', 'NULL', 'NO_DATA') and row.get('originRefs') for row in rows)
@@ -144,7 +178,7 @@ def empty_table_status(query, facts):
 
 
 def empty_query_answer(evidence):
-    if not evidence or evidence.get('pythonRuns') or evidence.get('referencedCalculations'):
+    if not evidence or evidence.get('pythonRuns') or evidence.get('referencedCalculations') or evidence.get('referencedComponents'):
         return None
     empty_sources, unmatched = [], []
     has_null_values = False

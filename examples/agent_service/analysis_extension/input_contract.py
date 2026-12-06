@@ -2,6 +2,12 @@
 from copy import deepcopy
 
 CONTRACT_VERSION = 'ANALYSIS_INPUTS_V3'
+
+
+def public_input(record):
+    return {k: v for k, v in record.items() if k not in ('_path', 'gridValueTypes')}
+
+
 DESCRIPTIONS = {
     'ref': '当前冻结输入引用；产物 inputRefs 使用此值。',
     'value': '精确原值；数值字符串用 Decimal，null 保留来源空值。',
@@ -54,6 +60,8 @@ def sample_records(records, *, limit=2, offset=0):
 
 
 def field_catalog(records, *, examples=2, offset=0):
+    from .dimension_display import inspect_record
+    records = [inspect_record(public_input(item)) for item in records]
     fields = {}
     for record in records:
         for key, value in record.items():

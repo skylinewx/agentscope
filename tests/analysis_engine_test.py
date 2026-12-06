@@ -33,6 +33,28 @@ class EngineTest(TestCase):
         self.assertEqual(result[0]["calculationValidation"], "PASS")
         self.assertEqual([x["diagnostics"][0]["code"] for x in result[1:]], ["UNIT_UNCONFIRMED", "UNIT_UNCONFIRMED"])
 
+    def test_source_calendar_rule_covers_distinct_months_of_one_series(self):
+        data = self.data(("11", "23"))
+        rows = []
+        for i, source in enumerate(data['facts'], 1):
+            period = f'2026Y{i:04d}'
+            rows.append({**source, 'objectId': 'branch', 'bindingRef': 'budget-form', 'period': period,
+                         'dimensions': {'DATATIME': period, 'MD_ORG': 'branch', 'MD_SCENE': 'ACTUAL', 'cost': 'fee'},
+                         'sourceMeasureCode': 'JE', 'measureCode': 'amount', 'cellKey': f'A{i}',
+                         'valueType': 'DECIMAL_STRING', 'dataContext': {'sourceId':'s','snapshotId':'v'},
+                         'periodAggregation': {'method':'SUM','ruleSource':'form/annual'}})
+
+        def total(facts):
+            return calculate(facts, data['scope'], [{'id':'sum','operator':'SUM'}], rules())[0]
+
+        self.assertEqual(total(rows)['value'], '34')
+        for change in ({'periodAggregation': {'method':'LAST','ruleSource':'form/annual'}},
+                       {'dimensions': {**rows[1]['dimensions'], 'MD_ORG':'other'}},
+                       {'dataContext': {'sourceId':'s','snapshotId':'other'}},
+                       {'period':rows[0]['period'], 'dimensions':rows[0]['dimensions']}):
+            with self.subTest(change=change):
+                self.assertEqual(total([rows[0], {**rows[1], **change}])['diagnostics'][0]['code'], 'RULE_REQUIRED')
+
     def test_missing_not_zero_and_counts_are_explicit(self):
         result = self.calc([{"id": "c", "operator": "COUNT"}], values=("5", "-2", "0", None))[0]
         self.assertEqual(result["counts"], {"positive": 1, "negative": 1, "zero": 1, "observed": 3, "unavailable": 1})

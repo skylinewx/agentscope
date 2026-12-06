@@ -526,8 +526,8 @@ class Agent:
         # counting below reflects the images that actually remain
         await self._limit_context_images(cfg)
 
-        # Count the current tokens
-        kwargs = await self._prepare_model_input()
+        # A tool can request compression while its real result is still in flight.
+        kwargs = await self._prepare_model_input(recover_receipts=False)
         estimated_tokens = await self.model.count_tokens(**kwargs)
 
         # Skip if no compression is needed
@@ -3357,7 +3357,7 @@ class Agent:
 
         return result
 
-    async def _prepare_model_input(self) -> dict[str, Any]:
+    async def _prepare_model_input(self, *, recover_receipts: bool = True) -> dict[str, Any]:
         """A unified method to prepare the chat model input according to
         the current context.
 
@@ -3366,7 +3366,7 @@ class Agent:
                 The keyword arguments passed to the model.
         """
         from ._tool_history_recovery import repair_tool_history
-        repaired = repair_tool_history(self.state.context)
+        repaired = repair_tool_history(self.state.context) if recover_receipts else []
         if repaired:
             logger.warning('Recovered missing tool receipts before model input: %s', repaired)
         # The system prompt

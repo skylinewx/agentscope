@@ -19,8 +19,10 @@ need no dialect-specific timezone handling.
 
 from datetime import datetime, timedelta, timezone
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Self
+from weakref import WeakKeyDictionary
 
 from .._base import StorageBase
 from .._model._message_queue import MessageQueueRecord
@@ -72,6 +74,10 @@ if TYPE_CHECKING:
         AsyncSession,
         async_sessionmaker,
     )
+
+
+# Storage instances using the same single-connection SQLite pool share one transaction at a time.
+_sqlite_transaction_locks = WeakKeyDictionary()
 
 
 def _utcnow() -> datetime:
@@ -168,6 +174,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
         self._engine: "AsyncEngine | None" = None
         self._owns_engine: bool = False
         self._session_factory: "async_sessionmaker[AsyncSession] | None" = None
+        self._transaction_gate = nullcontext()
 
     async def __aenter__(self) -> Self:
         """Build the engine (or adopt the external one) and optionally
@@ -199,6 +206,14 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     cursor = dbapi_conn.cursor()
                     cursor.execute("PRAGMA foreign_keys=ON")
                     cursor.close()
+
+        from sqlalchemy.pool import StaticPool
+
+        pool = self._engine.sync_engine.pool
+        if self._engine.dialect.name == "sqlite" and isinstance(pool, StaticPool):
+            self._transaction_gate = _sqlite_transaction_locks.setdefault(pool, asyncio.Lock())
+        else:
+            self._transaction_gate = nullcontext()
 
         # ``expire_on_commit=False`` keeps mapper-returned rows readable
         # after commit — :class:`AsyncSQLAlchemyStorage` immediately
@@ -256,7 +271,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
     # Small helpers shared by every method
     # ------------------------------------------------------------------
 
-    def _session(self) -> "AsyncSession":
+    @asynccontextmanager
+    async def _session(self) -> AsyncIterator["AsyncSession"]:
         """Return a fresh :class:`AsyncSession` from the factory.
 
         Raises:
@@ -269,7 +285,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 "AsyncSQLAlchemyStorage is not initialised — use "
                 "`async with storage:`.",
             )
-        return self._session_factory()
+        async with self._transaction_gate, self._session_factory() as session:
+            yield session
 
     def _upsert_stmt(
         self,

@@ -125,6 +125,7 @@ class SessionService:
         message_bus: MessageBus,
         workspace_manager: WorkspaceManagerBase | None = None,
         resource_service=None,
+        recoverable_tools=(),
     ) -> None:
         """Bind dependencies.
 
@@ -140,6 +141,7 @@ class SessionService:
         self._bus = message_bus
         self._workspace_manager = workspace_manager
         self._resource_service = resource_service
+        self._recoverable_tools = frozenset(recoverable_tools)
         self._projection = SessionProjection(message_bus)
 
     # ------------------------------------------------------------------
@@ -206,7 +208,13 @@ class SessionService:
             agent_id,
             session_id,
         )
+        await self.recover_waiting(summary, user_id, agent_id, session_id)
         return SessionStatus(summary.parked_status) if summary else None
+
+    async def recover_waiting(self, summary, user_id, agent_id, session_id):
+        from .._background_recovery import wake_orphaned_offloads
+        await wake_orphaned_offloads(self._storage, self._bus, summary, user_id, agent_id,
+                                     session_id, self._recoverable_tools)
 
     @staticmethod
     def derive_parked_status(context: list) -> SessionStatus:

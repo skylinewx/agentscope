@@ -133,6 +133,17 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
             "type": "object", "properties": {"count": {"type": "integer"}}, "additionalProperties": False}}}}
         self.assertEqual(_json_loads_with_repair('{"items":[{"count":"2"}]}', schema), {"items": [{"count": 2}]})
 
+    def test_malformed_arguments_keep_markdown_and_out_of_schema_sources(self) -> None:
+        schema = {"type": "object", "properties": {"document": {"type": "object",
+                  "properties": {"markdown": {"type": "string"}}, "additionalProperties": False}},
+                  "additionalProperties": False}
+        raw = '{"document":{"markdown":"费用 {{amount}}\n图表"},"bindings":[{"key":"amount","valueRef":"result"}]}'
+        expected = {"document": {"markdown": "费用 {{amount}}\n图表"},
+                    "bindings": [{"key": "amount", "valueRef": "result"}]}
+        self.assertEqual(_json_loads_with_repair(raw, schema), expected)
+        self.assertEqual(_json_loads_with_repair("{document:{markdown:'费用',extra:[1,2]}}", schema),
+                         {"document": {"markdown": "费用", "extra": [1, 2]}})
+
     def test_reject_invalid_arguments(self) -> None:
         """Test the arguments that cannot be loaded into a valid dict."""
         for json_str in ['"hello"', "[1, 2]"]:

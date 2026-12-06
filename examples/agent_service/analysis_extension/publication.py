@@ -19,9 +19,16 @@ REPAIR_REASONS = {
 }
 
 
-def recovery_details(code, details):
+def recovery_details(code, details, *, source_queries=True):
     """按失败阶段给出恢复动作；缺证据、版本冲突不指示模型改报告文字。"""
     details = dict(details)
+    if code == 'EVIDENCE_VERIFICATION_FAILED' and (details.get('recoveryAction') == 'RESTART_CONTEXT'
+            or details.get('nextAction') == 'REBUILD_WITH_CURRENT_SOURCE'):
+        if not source_queries:
+            return {**details, 'requiresBuild': True, 'nextAction': 'HOST_CLOSEOUT',
+                    'repairHint': '本轮限定复用已有取数。说明原回执当前无法核验，保留已有报告与草稿。'}
+        details.setdefault('repairHint', '按原机构、指标、时期和情景重新打开来源上下文，取得可核验的新回执后重建分析并复用原稿。')
+        return {**details, 'requiresBuild': True, 'nextAction': 'REBUILD_WITH_CURRENT_SOURCE'}
     requires_build = details.get('requiresBuild') is True or any(
         item.get('requiresBuild') is True for item in details.get('issues', []))
     if code in ('FORMULA_DATA_REQUIRED', 'GROUPING_RESULT_REQUIRED', 'SELECTED_DATA_INCOMPLETE', 'EVIDENCE_INVALID'):
@@ -50,10 +57,13 @@ def recovery_details(code, details):
 
 def repair_fields(request):
     """Describe the saved shape, including explicit nulls; never guess edits."""
-    if 'markdown' in (request.get('document') or {}):
+    document = request.get('document') or {}
+    if isinstance(document, dict) and 'markdown' in document:
         return {'正文': {'path': '/document/markdown', 'op': 'replaceText'},
                 '追加段落或图表': {'path': '/document/markdown', 'op': 'appendMarkdown'},
-                '完整草稿': {'path': '/document/path', 'op': 'replace'}}
+                '完整草稿': {'path': '/document/markdown', 'op': 'replace'},
+                **{key: {'path': '/document/' + key, 'op': 'replace' if key in document else 'add',
+                         'exists': key in document} for key in ('bindings', 'datasets')}}
     return {key: {'path': '/' + key, 'op': 'replace' if key in request else 'add',
                   'exists': key in request}
             for key in sorted(REPAIR_FIELDS)}
@@ -136,7 +146,11 @@ def repair_request(saved, analysis_ref, repairs):
             elif not isinstance(parent, dict):
                 raise ValueError('not a container')
             elif edit['op'] != 'add' and key not in parent:
-                raise ValueError('missing field')
+                # Omitted document reference lists have the same initial value
+                # as empty ones. A full list supplies the entire replacement.
+                if not (edit['op'] == 'replace' and parts[0] == 'document' and len(parts) == 2
+                        and key in ('bindings', 'datasets') and isinstance(edit['value'], list)):
+                    raise ValueError('missing field')
             elif edit['op'] == 'add' and key in parent:
                 raise ValueError('use replace for an existing field')
             if edit['op'] == 'remove': del parent[key]
@@ -153,7 +167,19 @@ def repair_request(saved, analysis_ref, repairs):
         bindings = request['document'].get('bindings', [])
         if not isinstance(bindings, list) or any(not isinstance(b, dict) or not isinstance(b.get('key'), str) for b in bindings):
             raise AnalysisError('INVALID_REPAIR', '修订后的数据绑定需要可引用的 key。')
-        repaired = apply_text_repairs(source, text_edits, {b['key'] for b in bindings}, field=field)
+        available = {b['key'] for b in bindings}
+        previous = saved['document'].get('bindings', [])
+        original_keys = None
+        if isinstance(previous, list):
+            from jsonschema import Draft202012Validator
+            from .tools import DOCUMENT_BINDING
+            contract = Draft202012Validator(DOCUMENT_BINDING)
+            # A rejected declaration has not bound its slot. Retain protection
+            # for every valid earlier binding even if the patch removes its key.
+            original_keys = {b['key'] for b in previous if isinstance(b, dict) and isinstance(b.get('key'), str)
+                             and b['key'] not in available and contract.is_valid(b)}
+        repaired = apply_text_repairs(source, text_edits, available,
+                                      field=field, original_bindings=original_keys)
         request['document'][field] = '\n\n'.join([repaired, *appended]) if appended else repaired
     if 'analysisRef' not in request or (not request.get('document') and not {'claims','viewPlan'} <= request.keys()):
         raise AnalysisError('INVALID_REPAIR', '不能移除发布身份或全部展示内容。')

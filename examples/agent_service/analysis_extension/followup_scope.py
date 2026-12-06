@@ -41,6 +41,44 @@ def _changes(turn):
     return changed_fields(turn.state)
 
 
+def regroup_subject(turn):
+    """Return the preceding delivered population when the user regroups those data."""
+    from .conversation_context import immediate_result
+    ref = immediate_result(turn.state, regroup_only=True)
+    if not ref:
+        return []
+    record = next(record for record in reversed(turn.state['businessContexts']) if record['contextRef'] == ref)
+    return [s for s in (record.get('subjectScope') or {}).get('selections', [])
+            if s.get('batchId') and s.get('role', 'PRIMARY') == 'PRIMARY']
+
+
+def validate_regroup_references(turn, references, anchors):
+    """An old grouped amount may be reused only if its receipt covers the full selected population."""
+    if not anchors:
+        return
+    references = {(s['captureRef'], s['stepId']) for s in references
+                  if s.get('batchId') and s.get('role') == 'REFERENCE'}
+    original_refs = {s['captureRef'] for s in anchors}
+    for ref, step in references:
+        if ref in original_refs:
+            continue
+        grouped = turn.service.store.get_capture(turn.service.owner, ref)
+        if grouped.get('originalToolName') != 'execute_budget_query' or not grouped.get('request', {}).get('groupBy'):
+            continue
+        query = _query(grouped, step)
+        if not (query.get('aggregation') or {}).get('groupBy'):
+            continue
+        if any(_same_source(original, grouped) and
+               _grouped_selected_members(original, selected, table, rows, grouped, query, entire_selection=True)
+               for selected, original, table, rows in _inherited_tables(turn, anchors)):
+            continue
+        from .source_views import register_selections
+        refs = [item['sourceRef'] for item in register_selections(turn, anchors)]
+        raise AnalysisError('FOLLOWUP_CONTEXT_MISMATCH',
+                            '这份分组回执没有覆盖上一问的完整成员。请用上一问的成员按本轮指定属性重新分组。',
+                            {'requiresSourceQuery':True, 'candidates':[{'kind':'MEMBERS','sourceRef':r} for r in refs]})
+
+
 def _selectors(turn):
     if turn.state.get('adoptedInputs'):
         return [deepcopy(item['selection']) for item in turn.state['adoptedInputs'] if item['role'] == 'PRIMARY']
@@ -49,6 +87,11 @@ def _selectors(turn):
         return []
     return [item for item in turn.state.get('selectedResultScope', turn.state.get('inheritedScope', {})).get('selections', [])
             if item.get('role', 'PRIMARY') == 'PRIMARY']
+
+
+def _scope_identity(turn):
+    scope = turn.state.get('selectedResultScope') or turn.state.get('inheritedScope') or {}
+    return {key: scope[key] for key in ('scopeRef', 'inputSetVersion') if scope.get(key)}
 
 
 def _tables(turn, selectors):
@@ -248,18 +291,55 @@ def prepare_request(turn, origin, request, *, host_prepared=False, comparison_re
             apply_item_intent(turn.state, request)
         if turn.state.get('request'):
             request['question'] = turn.state['request']
+        joint_composition = False
+        if not host_prepared and not comparison_read and request.get('materialRole', 'PRIMARY') == 'PRIMARY':
+            from .objectives import prepare_composition_query
+            joint_composition = prepare_composition_query(turn.state, request)
+        if not host_prepared and not comparison_read and request.get('materialRole', 'PRIMARY') == 'PRIMARY':
+            from .source_views import bind_composition_scene
+            bind_composition_scene(turn.state, request)
+        # A native request has one time range. Mixing quoted ranges needs separate targets/requests.
+        targets = (request.get('intentDraft') or {}).get('targets') or []
+        if not host_prepared and targets:
+            from .budget_period_selection import literal_month_range
+            ranges = [literal_month_range(target.get('periodText'), request.get('question')) for target in targets]
+            if all(ranges):
+                if any(r != ranges[0] for r in ranges):
+                    raise AnalysisError('COMPARISON_PERIOD_SCOPE_MISMATCH',
+                        '这些目标指定了不同的月份范围。请用 comparison.items 按项登记时期，再用各自的结果比较。',
+                        {'periods': [{'targetId': target.get('id'), 'periodText': target['periodText'],
+                                      'periodRequest': interval} for target, interval in zip(targets, ranges)]})
+                if not any((request.get('scope') or {}).get(k) for k in ('periodCode', 'periodRequest')):
+                    request.setdefault('scope', {})['periodRequest'] = ranges[0]
         from .material_plan import query_purpose
         # Host retries carry a frozen request and bypass this model-input path.
         objective = None
         if not host_prepared:
             from .objectives import query_objective
-            objective = query_objective(turn.state, request)
+            if comparison_read and 'objectiveRef' not in request:
+                # Each validated comparison operand identifies its own lookup. A
+                # chart or a subsequent calculation is not a competing source read.
+                value_goals = [item for item in turn.state.get('objectives', [])
+                               if item['capability'] == 'VALUES' and item.get('role') == 'PRIMARY'
+                               and not item.get('membersFromObjective') and not item.get('sourceRef')]
+                if len(value_goals) == 1:
+                    objective = value_goals[0]
+                elif any(goal.get('membersFromObjective') for goal in turn.state.get('objectives', [])):
+                    objective = query_objective(turn.state, request)
+            elif not joint_composition or 'objectiveRef' in request:
+                objective = query_objective(turn.state, request)
             if objective:
                 from .objectives import material_plan_for
                 request['materialRole'] = objective['role']
-            purpose_state = {'materials': material_plan_for([objective])} if objective else turn.state
-            request['purpose'] = query_purpose(purpose_state, request)
+            if comparison_read and not objective:
+                request['purpose'] = 'QUERY'
+            else:
+                purpose_state = {'materials': material_plan_for([objective])} if objective else turn.state
+                request['purpose'] = query_purpose(purpose_state, request)
         material_role = request.pop('materialRole', 'PRIMARY')
+        if not host_prepared and not comparison_read and material_role == 'PRIMARY' and request.get('purpose') == 'QUERY':
+            from .scope_candidates import check_released_form_subject
+            check_released_form_subject(turn, origin, request)
         def remember_query(prepared):
             from .material_plan import request_key
             key = request_key(prepared)
@@ -282,6 +362,20 @@ def prepare_request(turn, origin, request, *, host_prepared=False, comparison_re
                 raise AnalysisError('OBJECTIVE_MEMBERS_PENDING', '先执行选定的取值目标，取得实际筛选结果后再沿用这些成员。',
                                     {'objectiveRef': objective['membersFromObjective']})
             adopted = [{'use': 'MEMBERS', 'sourceRef': cohort}]
+        if (not host_prepared and material_role == 'PRIMARY' and
+                (request.get('groupBy') or 'groupBy' not in request and (turn.state.get('queryIntent') or {}).get('grouping'))):
+            nearest = regroup_subject(turn)
+            if nearest:
+                from .source_views import register_selections
+                eligible = {item['sourceRef'] for item in register_selections(turn, nearest)}
+                ref = (request.get('basis') or {}).get('sourceRef')
+                if ref and ref not in eligible or len(eligible) > 1 and not ref:
+                    raise AnalysisError('FOLLOWUP_CONTEXT_MISMATCH', '按最近一次结果的机构分组，请选择该结果的成员来源。',
+                                        {'candidates': [{'kind': 'MEMBERS', 'sourceRef': key} for key in sorted(eligible)]})
+                if eligible:
+                    ref = ref or next(iter(eligible))
+                    request['basis'] = {'kind': 'MEMBERS', 'sourceRef': ref}
+                    adopted = [{'use': 'MEMBERS', 'sourceRef': ref}]
         if not host_prepared and adopted and not request.get('basis'):
             if len(adopted) != 1:
                 raise AnalysisError('HISTORY_SOURCE_SELECTION', '这项查询有多个已选来源，请在 basis 指定本次使用的来源。',
@@ -293,12 +387,14 @@ def prepare_request(turn, origin, request, *, host_prepared=False, comparison_re
             raise AnalysisError('HISTORY_SOURCE_CONFLICT', '查询用途或来源与本轮已选对象不一致。省略 basis 可沿用唯一选择，调整对象请更新任务声明。',
                                 {'candidates': [{'kind': ref['use'], 'sourceRef': ref['sourceRef']} for ref in adopted]})
         check_query(turn, origin, request)
+        from .condition_context import bind_allocation_scenario
+        bind_allocation_scenario(turn.state, request)
         model_request = request
         from .scope_candidates import bind as bind_scope_candidates
         request = bind_scope_candidates(turn, origin, request)
         from .history_references import apply_source_paths
-        path_terms = apply_source_paths(turn, origin, request, material_role)
         if any(b.get('recoveryExecutionId') for b in request.get('scope', {}).get('bindings', [])):
+            apply_source_paths(turn, origin, request, material_role)
             from .condition_context import prepare
             prepare(turn, request, origin)
             return remember_query(request)
@@ -306,12 +402,15 @@ def prepare_request(turn, origin, request, *, host_prepared=False, comparison_re
         from .query_lineage import scope_terms
         model_basis = request.get('basis') or {}
         request = query_basis(turn, origin, request)
+        path_terms = apply_source_paths(turn, origin, request, material_role)
         basis_scope_terms = scope_terms(turn, origin, model_request, model_basis.get('sourceRef'))
+        if comparison_read and model_basis.get('kind') == 'INTENT':
+            from .query_comparison import confirmed_coordinate_terms
+            basis_scope_terms.extend(confirmed_coordinate_terms(turn, origin, model_request))
         if (request.get('basis') or {}).get('kind') == 'MEMBERS':
-            # The source replaces the population. Metric/period/scenario changes
-            # still come from the declared intent, not from choosing this transport.
+            # Only the projected member axes replace inherited coordinates.
+            # changed_fields derives population when organization is one of those axes.
             context = turn.state.setdefault('followupContext', {'mode': 'CONTINUE'})
-            context['changedFields'] = sorted(set(context.get('changedFields', [])) | {'population'})
             context['changedDimensions'] = sorted(set(context.get('changedDimensions', [])) |
                                                   set(request['basis'].get('memberDimensions', [])))
             if model_basis.get('sourceRef'):
@@ -320,20 +419,52 @@ def prepare_request(turn, origin, request, *, host_prepared=False, comparison_re
         from .scope_changes import reconcile_selectors, retained_selector_terms, reconcile_period, apply_query_scopes
         if (request.get('basis') or {}).get('kind') != 'FACTS':
             apply_query_scopes(turn.state, request)
+            if comparison_read:
+                from .query_comparison import bind_shared_member_choices, remove_repeated_member_conditions
+                bind_shared_member_choices(turn.state, request)
+                remove_repeated_member_conditions(request)
         reconcile_selectors(turn, request)
         reconcile_period(turn.state, request)
-        from .dimension_scopes import inherit, check_scope_evidence
-        result = _inherit_business_request(turn, origin, request, source_ref=model_basis.get('sourceRef'))
+        from .dimension_scopes import inherit, check_scope_evidence, scenario_target_choices, scope_identity, selector_evidence
+        history = turn.state.get('inheritedDimensionScopes', [])
+        current_scenarios = scenario_target_choices(history, model_request.get('intentDraft') or {},
+                                                     turn.state.get('request') or request.get('question', ''))
+        scoped_scenario_terms = {term for record in history if scope_identity(record) in current_scenarios
+                                 for term in selector_evidence(record['draft']['selector'])}
+        result = _inherit_business_request(turn, origin, request, source_ref=model_basis.get('sourceRef'),
+                                           scoped_scenario_terms=scoped_scenario_terms)
         if (result.get('basis') or {}).get('kind') != 'FACTS':
             from .dimension_scopes import current_organization
             for scope in (result.get('intentDraft') or {}).get('dimensionScopes', []):
                 current_organization(scope, result.get('question', ''))
-            result = inherit(turn, result)
+            result = inherit(turn, result, current_scenarios=current_scenarios)
             terms = retained_selector_terms(turn.state, result)
             terms.extend(basis_scope_terms)
             terms.extend(path_terms)
             if terms:
                 result['contextText'] = ' '.join(dict.fromkeys([result.get('contextText', ''), *terms])).strip()
+            if comparison_read or (model_basis.get('kind') == 'MEMBERS' and result.get('groupBy')):
+                from .budget_period_selection import remove_repeated_period_condition
+                remove_repeated_period_condition(result)
+            from .allocation_evidence import previous_allocation_window
+            historical = previous_allocation_window(turn.state)
+            if historical:
+                from .budget_period_selection import annual_caption_year
+                years = {int(p[:4]) for p in historical['periods']}
+                original_targets = (model_request.get('intentDraft') or {}).get('targets') or []
+                quotes = {t['id']: t['periodText'] for t in original_targets
+                          if annual_caption_year(t.get('periodText') or '') in years}
+                if quotes:
+                    result['contextText'] = ' '.join(filter(None, (result.get('contextText'), historical['quote'])))
+                    for target in (result.get('intentDraft') or {}).get('targets', []):
+                        if target['id'] in quotes:
+                            target['periodText'] = quotes[target['id']]
+                    if len(quotes) == len(original_targets):
+                        scope = result.setdefault('scope', {})
+                        for field in ('periodCode', 'periodRequest'):
+                            scope.pop(field, None)
+                            if field in (model_request.get('scope') or {}):
+                                scope[field] = deepcopy(model_request['scope'][field])
             from .language_evidence import bind
             result = bind(turn, result)
             draft = result.get('intentDraft') or {}
@@ -357,7 +488,7 @@ def prepare_request(turn, origin, request, *, host_prepared=False, comparison_re
     return result
 
 
-def _inherit_business_request(turn, origin, request, source_ref=None):
+def _inherit_business_request(turn, origin, request, source_ref=None, scoped_scenario_terms=()):
     result = deepcopy(request)
     confirmed_requests = []
     retained_scenarios = set()
@@ -425,6 +556,8 @@ def _inherit_business_request(turn, origin, request, source_ref=None):
             if period:
                 terms.append(period)
         _inherit_phrase_quotes(result, confirmed_requests, terms)
+        from .result_coverage import requested_scope_terms
+        terms.extend(requested_scope_terms(turn.state, result, changes, released))
         active_evidence = result.get('question', '') + ' ' + ' '.join(terms)
         draft = result.get('intentDraft') or {}
         phrases = list(draft.get('sharedConditions', [])) + [phrase for target in draft.get('targets', [])
@@ -438,11 +571,28 @@ def _inherit_business_request(turn, origin, request, source_ref=None):
         if terms:
             result['contextText'] = ' '.join(dict.fromkeys(terms))
     grouping = turn.state.get('queryIntent', {}).get('grouping')
+    period = (result.get('scope') or {}).get('periodRequest') or {}
+    question = result.get('question') or ''
+    if (not grouping and 'groupBy' not in result and turn.state.get('mode') == 'DIRECT'
+            and not turn.state.get('comparisonPlan') and result.get('purpose', 'QUERY') == 'QUERY'
+            and period.get('kind') == 'PERIOD' and (period.get('start') or {}).get('type') == 'QUARTER'
+            and len((result.get('intentDraft') or {}).get('targets', [])) == 1
+            and '季度' in question and re.search(r'多少|合计|总额|总量', question)
+            and not re.search(r'月|明细|构成|分别|不(?:要|用|需)合计', question)):
+        # The native service decides whether this measure can be aggregated.
+        # Its quarter receipt retains the underlying months and their value states.
+        grouping = '季度'
     if grouping and 'groupBy' not in result:
         # The host forwards the declared business grouping once; the application
         # resolves it. An explicit query grouping (including [] for detail) wins:
         # a reference/detail query need not share the main analysis grain.
-        result['groupBy'] = [grouping]
+        from .condition_context import annual_allocation_operand
+        calendar_group = re.fullmatch(r'(?:按|分)?(?:月(?:份|度)?|季(?:度)?|半年|周|旬|日)(?:分组|汇总)?', grouping.strip())
+        annual = annual_allocation_operand(turn.state, result) if calendar_group else None
+        if annual:
+            result.setdefault('scope', {}).setdefault('periodRequest', {'kind': 'PERIOD', 'start': {'type': 'YEAR', 'year': annual}})
+        else:
+            result['groupBy'] = [grouping]
     selectors = ([turn.service.store.get_source_view(turn.service.owner, source_ref)['selection']]
                  if source_ref else _selectors(turn))
     anchors = _inherited_tables(turn, selectors)
@@ -455,6 +605,11 @@ def _inherit_business_request(turn, origin, request, source_ref=None):
             selected_set = (result.get('basis') or {}).get('source', {}).get('resultSetId') if source_ref else None
             prior = original_request(capture, receipt, selection, selected_set)
             previous[digest(prior)] = prior
+    # Mixed target scenarios inherit through scoped native conditions. Restoring the same
+    # old phrase into sharedConditions would also impose it on the explicitly changed side.
+    if scoped_scenario_terms:
+        released = released | set(scoped_scenario_terms) | retained_scenarios
+        retained_scenarios.clear()
     if len(previous) > 1:
         from .query_lineage import restore_shared_conditions
         restore_shared_conditions(result, list(previous.values()), released,
@@ -585,6 +740,14 @@ def _inherit_confirmed_period(result, requests):
     periods = {target.get('periodText') for request in requests
                for target in (request.get('intentDraft') or {}).get('targets', [])}
     periods.discard(None)
+    if not periods and len(explicit) == 1:
+        # The previous successful request can bind its calendar year entirely in
+        # the structured scope. It supplies the same evidence as a target caption.
+        confirmed = next(iter(explicit.values()))
+        native = confirmed.get('periodRequest') or {}
+        year = (native.get('start') or {}).get('year')
+        if type(year) is int and native == {'kind':'PERIOD','start':{'type':'YEAR','year':year}}:
+            periods.add(f'{year}年')
     if len(periods) != 1:
         return None
     period = next(iter(periods))
@@ -800,8 +963,7 @@ def _inherit_request(turn, origin, request):
         step['batchQuery'] = _inherit_query(next(iter(queries.values())), step.get('batchQuery', {}), _changes(turn), period_dimensions)
     if result != request:
         applications = turn.state.setdefault('scopeApplications', [])
-        record = {'submittedDigest': digest(request), 'effectiveDigest': digest(result),
-                  'scopeRef': turn.state['inheritedScope']['scopeRef']}
+        record = {'submittedDigest': digest(request), 'effectiveDigest': digest(result), **_scope_identity(turn)}
         if record not in applications:
             applications.append(record)
     return result
@@ -891,12 +1053,19 @@ def _query_key(query):
 
 def _row_keys(table, row_indices, changes):
     data = table['data']
-    period_dims = {item['dimCode'] for item in data.get('resolvedPeriods', [])}
+    period_dims = {'DATATIME', *(item['dimCode'] for item in data.get('resolvedPeriods', []))}
     # 时期维度采用来源声明；没有展开成列的定位时期由下方独立检查。
-    names = [column['name'] for column in data['columns']
-             if table['columnRoles'][column['name']]['kind'] in ('DIMENSION', 'PROPERTY')
-             and not ('period' in changes and column['name'] in period_dims)
-             and not ('population' in changes and column['name'] not in period_dims)]
+    names = []
+    for column in data['columns']:
+        name = column['name']
+        role = table['columnRoles'][name]
+        if role['kind'] not in ('DIMENSION', 'PROPERTY'):
+            continue
+        dimension = role.get('dimCode', name)
+        if ('period' in changes and dimension in period_dims or 'population' in changes and dimension not in period_dims
+                or 'scenario' in changes and role['kind'] == 'DIMENSION' and dimension == 'MD_SCENE'):
+            continue
+        names.append(name)
     indices = [index for index, column in enumerate(data['columns']) if column['name'] in names]
     keys = {digest([row[index] for index in indices]) for row_index, row in enumerate(data['rows'])
             if row_indices is None or row_index in row_indices}
@@ -907,7 +1076,8 @@ def _preserves_query(previous, current, changes, period_dimensions=()):
     if 'population' not in changes:
         current_dims = {condition['dimCode']: condition for condition in current.get('batchDimensions', [])}
         for old in previous.get('batchDimensions', []):
-            if 'period' in changes and old['dimCode'] in period_dimensions:
+            if ('period' in changes and (old['dimCode'] == 'DATATIME' or old['dimCode'] in period_dimensions)
+                    or 'scenario' in changes and old['dimCode'] == 'MD_SCENE'):
                 continue
             own = current_dims.get(old['dimCode'], {})
             if old.get('all'):
@@ -929,7 +1099,7 @@ def _preserves_query(previous, current, changes, period_dimensions=()):
     return True
 
 
-def _grouped_selected_members(original, selection, table, rows, grouped, query):
+def _grouped_selected_members(original, selection, table, rows, grouped, query, *, entire_selection=False):
     """A group's result rows lose their input keys. Check the executed MEMBERS basis against the saved selection."""
     from .adapters.budget_v2 import receipt_from_capture
     from .query_lineage import batch_origin_ids
@@ -957,6 +1127,11 @@ def _grouped_selected_members(original, selection, table, rows, grouped, query):
                 if row.get('factId') in requested and origins.intersection(row.get('originRefs', []))}
     if not requested or set(selected) != requested or any(not set(dimensions) <= coords.keys() for coords in selected.values()):
         return False
+    if entire_selection:
+        from .query_lineage import selected_business_rows
+        all_ids = {row['factId'] for _, selected_rows in selected_business_rows(receipt, selection) for row in selected_rows}
+        if requested != all_ids:
+            return False
     expected = {tuple(coords[d] for d in dimensions) for coords in selected.values()}
     if expected != {tuple(coords.get(d) for d in dimensions) for coords in proof.get('memberTuples', [])}:
         return False
@@ -971,7 +1146,7 @@ def _grouped_selected_members(original, selection, table, rows, grouped, query):
 
 def _formula_dependencies(facts, accepted):
     """范围内目标可引用同一真实观察的依赖；不能凭同名坐标跨表借值。"""
-    from .formulas import Expression
+    from .formulas import Expression, reference_candidates
     from .identity import same_form_observation
     known = {fact['factId']: fact for fact in facts}
     pending = [known[ref] for ref in accepted if ref in known]
@@ -991,11 +1166,15 @@ def _formula_dependencies(facts, accepted):
             # 未解析或外部公式不扩大范围；原有公式检查保留具体断点。
             continue
         positions = {}
+        by_key = {}
         for candidate in facts:
-            if candidate.get('cellAddress') and same_form_observation(fact, candidate):
-                positions.setdefault(candidate['cellAddress'], []).append(candidate)
+            if same_form_observation(fact, candidate):
+                if candidate.get('cellKey'):
+                    by_key[candidate['cellKey']] = candidate
+                if candidate.get('cellAddress'):
+                    positions.setdefault(candidate['cellAddress'], []).append(candidate)
         for address in set(references):
-            candidates = positions.get(address, [])
+            candidates = reference_candidates(structure, address, positions, by_key)
             if len(candidates) == 1:
                 dependency = candidates[0]
                 dependencies.add(dependency['factId'])
@@ -1006,20 +1185,35 @@ def _formula_dependencies(facts, accepted):
 @receipt_read_scope()
 def validate_primary(turn, data):
     """只阻断主体实质扩围。参考事实、结构和文字表达不参与成员范围判断。"""
-    selectors = _selectors(turn)
+    from .source_views import validate_current_amounts
+    validate_current_amounts(turn.state, data)
+    regroup = regroup_subject(turn)
+    validate_regroup_references(turn, (data.get('plan') or {}).get('selections', ()), regroup)
+    selectors = regroup or _selectors(turn)
     if not selectors:
         return
     changes = _changes(turn)
+    if regroup:
+        changes = changes - {'population'}
     anchors = _inherited_tables(turn, selectors)
     if not anchors:
         return
     prepared = [(selection, capture, table, rows, *_row_keys(table, rows, changes))
                 for selection, capture, table, rows in anchors]
+    # A returned form cell can be a separate primary alongside a batch selection.
+    # Only admit its exact source coordinate and the verified formula closure below.
+    selected_cells = {(item['captureRef'], item['stepId'], item['observationId'], key)
+                      for item in selectors if item.get('stepId') and item.get('observationId') and not item.get('batchId')
+                      for key in item.get('cellKeys', [])}
     own_captures_by_ref = {}
     grouped_scopes = {}
     invalid, accepted_refs = [], set()
     for fact in data.get('facts', []):
         if fact.get('inputRole', 'PRIMARY') != 'PRIMARY' or not fact.get('captureRefs'):
+            continue
+        if selected_cells and any((ref, fact.get('stepId'), fact.get('observationId'), fact.get('cellKey')) in selected_cells
+                                  for ref in fact['captureRefs']):
+            accepted_refs.add(fact['factId'])
             continue
         accepted = False
         for selection, capture, table, rows, dimensions, allowed in prepared:
@@ -1043,7 +1237,10 @@ def validate_primary(turn, data):
                 if fact.get('period') is not None and period_values and fact['period'] not in period_values:
                     continue
             actual = fact.get('dimensions', {})
-            if all(dimension in actual for dimension in dimensions):
+            if regroup and not any(own.get('captureRef') == selection['captureRef'] or
+                                  own.get('captureRef') in turn.state.get('queryCaptureRefs', ()) for own in own_captures):
+                continue
+            if (not regroup or selection['captureRef'] in fact['captureRefs']) and all(dimension in actual for dimension in dimensions):
                 accepted = digest([actual[dimension] for dimension in dimensions]) in allowed
             if not accepted and fact.get('batchId'):
                 for own in own_captures:
@@ -1054,9 +1251,10 @@ def validate_primary(turn, data):
                         if (current.get('aggregation') or {}).get('groupBy'):
                             key = (id(selection), own['captureRef'], fact['stepId'])
                             if key not in grouped_scopes:
-                                grouped_scopes[key] = _grouped_selected_members(capture, selection, table, rows, own, current)
+                                grouped_scopes[key] = _grouped_selected_members(capture, selection, table, rows, own, current,
+                                                                             entire_selection=bool(regroup))
                             accepted = grouped_scopes[key]
-                    elif rows is None:
+                    elif rows is None and not regroup:
                         previous = _query(capture, selection['stepId'])
                         period_dimensions = {period['dimCode'] for period in table['data'].get('resolvedPeriods', [])}
                         accepted = _preserves_query(previous, current, changes, period_dimensions)
@@ -1073,8 +1271,8 @@ def validate_primary(turn, data):
         dependencies = _formula_dependencies(data.get('facts', []), accepted_refs)
         invalid = [item for item in invalid if item['factRef'] not in dependencies]
     if invalid:
-        raise AnalysisError('FOLLOWUP_SCOPE_MISMATCH', '本轮 PRIMARY 超出了上一轮有效对象或时期范围。普通追问应在该范围内筛选；外部比较数据使用 REFERENCE。用户确实改变范围时，先在 AnalysisTask.context 声明具体变更与本轮原话。',
-                            {'scopeRef': turn.state['inheritedScope']['scopeRef'], 'invalidFactCount': len(invalid),
+        raise AnalysisError('FOLLOWUP_SCOPE_MISMATCH', '本轮 PRIMARY 超出了已选来源的对象或时期范围。请核对主体与对照来源，追问沿用已确认条件。',
+                            {**_scope_identity(turn), 'invalidFactCount': len(invalid),
                              'examples': invalid[:5], 'requiresSourceQuery': False, 'requiresBuild': True,
                              'path': '/selections'})
 
@@ -1183,13 +1381,13 @@ def remember_subject(turn, status):
     selectors, artifact = [], None
     if status.get('analysisRef'):
         artifact = turn.service.store.get_analysis(turn.service.owner, status['analysisRef'])
-        candidates = [item for item in artifact.get('plan', {}).get('selections', [])
-                      if item.get('role', 'PRIMARY') == 'PRIMARY' and item.get('batchId')]
+        plan_sources = [item for item in artifact.get('plan', {}).get('selections', [])
+                        if item.get('role', 'PRIMARY') == 'PRIMARY']
         members = set(artifact.get('scope', {}).get('members', []))
         primary = [fact for fact in artifact.get('facts', []) if fact.get('inputRole', 'PRIMARY') == 'PRIMARY'
                    and (not members or fact.get('objectId') in members)]
         # 未使用 role 的旧式选择器也可能携带 referenceMembers，按实际主体事实冻结。
-        for selection, _, table, _ in _tables(turn, candidates):
+        for selection, _, table, _ in _tables(turn, [s for s in plan_sources if s.get('batchId')]):
             facts = [fact for fact in primary if selection['captureRef'] in fact.get('captureRefs', [])
                      and fact.get('stepId') == selection['stepId'] and fact.get('batchId') == selection['batchId']]
             if not facts:
@@ -1202,6 +1400,11 @@ def remember_subject(turn, status):
             else:
                 selected.pop('rowIndices', None)
             selectors.append(selected)
+        # A form may supply all primary facts as cells. Freeze the cells used
+        # in this report, so its next question can select their actual source.
+        if any(s.get('cellKeys') for s in plan_sources):
+            from .source_views import report_form_selections
+            selectors.extend(report_form_selections(artifact))
     else:
         from .query_subject import remembered_subject
         answer_subject = answer_subject or remembered_subject(turn)

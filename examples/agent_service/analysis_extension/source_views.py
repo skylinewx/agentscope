@@ -1,5 +1,6 @@
 """Immutable result views and explicit adoption, independent of tool completion order."""
 from copy import deepcopy
+import re
 from .models import AnalysisError, digest
 
 SELECTION_FIELDS = ('captureRef', 'stepId', 'batchId', 'resultSetId', 'columnNames', 'rowIndices',
@@ -71,9 +72,9 @@ def _record(turn, selection, inputs):
         else:
             selected.pop('rowIndices', None)
         grain = grain or [name for name, role in table['columnRoles'].items() if role['kind'] in ('DIMENSION', 'PROPERTY')]
-        from .query_lineage import selected_result_sets
-        for result in selected_result_sets(receipt, selected):
-            label = next((row.get('title') for row in result.get('rows', []) if row.get('title')), label)
+        from .query_lineage import selected_business_rows
+        for result, selected_rows in selected_business_rows(receipt, selected):
+            label = label or next((row['title'] for row in selected_rows if row.get('title')), '')
             contexts.append(deepcopy(result.get('context', {})))
         label = label or next((item.get('label') or item.get('title') or column
                                for item in table['data']['columns'] if item['name'] == column), column)
@@ -82,6 +83,16 @@ def _record(turn, selection, inputs):
         # to a batch population and no lost formula/input provenance.
         label = '已选单元格'
         row_count = len(selected.get('cellKeys', [])) or None
+        if selected.get('observationId') and selected.get('cellKeys') and capture.get('originalToolName') == 'execute_budget_query':
+            from .query_lineage import form_origin_ids
+            receipt = inputs.service.sources.for_capture(capture).raw_receipt(capture['response'])
+            origins = form_origin_ids(receipt, selected)
+            for item in receipt.get('data', {}).get('resultSets', []):
+                matched = [r for r in item.get('rows', []) if origins.intersection(r.get('originRefs', []))]
+                if matched:
+                    label = next((r['title'] for r in matched if r.get('title')), label)
+                    grain = grain or item.get('grain')
+                    contexts.append(deepcopy(item.get('context', {})))
     record = {'selection': selected, 'label': label, 'rowCount': row_count,
               'grain': grain or [], 'contexts': contexts,
               'question': capture.get('request', {}).get('question', ''),
@@ -107,12 +118,82 @@ def register_selections(turn, selections, *, _inputs=None):
     return turn.service.store.save_source_views(turn.service.owner, result)
 
 
-def directory(turn, search=None, offset=0, limit=6, context_refs=None, *, source_ref=None, scope_kind=None):
+def report_form_selections(artifact, role='PRIMARY'):
+    """Retain only cells used for this role in the published form observation."""
+    members = set(artifact.get('scope', {}).get('members' if role == 'PRIMARY' else 'referenceMembers', []))
+    used = {}
+    for fact in artifact.get('facts', []):
+        if (fact.get('inputRole', 'PRIMARY') != role or members and fact.get('objectId') not in members
+                or not fact.get('cellKey') or not fact.get('observationId')):
+            continue
+        for ref in fact.get('captureRefs', ()):
+            observations = used.setdefault((ref, fact.get('stepId')), {})
+            observations.setdefault(fact['observationId'], set()).add(fact['cellKey'])
+    selections = []
+    for source in artifact.get('plan', {}).get('selections', []):
+        if source.get('role', 'PRIMARY') != role or source.get('batchId') or not source.get('cellKeys'):
+            continue
+        for obs, keys in used.get((source['captureRef'], source.get('stepId')), {}).items():
+            if source.get('observationId', obs) != obs:
+                continue
+            selected = [key for key in source['cellKeys'] if key in keys]
+            if selected:
+                selections.append({**deepcopy(source), 'observationId': obs, 'cellKeys': selected})
+    return selections
+
+
+def report_reference_selections(artifact):
+    """Recover the exact comparison rows, also for reports saved before this catalogue existed."""
+    if artifact.get('publicationState') != 'PUBLISHED':
+        return []
+    result = report_form_selections(artifact, 'REFERENCE')
+    members = set(artifact.get('scope', {}).get('referenceMembers', []))
+    rows = {}
+    for fact in artifact.get('facts', []):
+        if (fact.get('inputRole') != 'REFERENCE' or not fact.get('batchId') or not fact.get('columnName')
+                or type(fact.get('rowIndex')) is not int or members and fact.get('objectId') not in members):
+            continue
+        for ref in fact.get('captureRefs', []):
+            key = (ref, fact.get('stepId'), fact['batchId'])
+            rows.setdefault(key, {}).setdefault(fact['columnName'], set()).add(fact['rowIndex'])
+    for source in artifact.get('plan', {}).get('selections', []):
+        if source.get('role') != 'REFERENCE' or not source.get('batchId'):
+            continue
+        by_column = rows.get((source['captureRef'], source.get('stepId'), source['batchId']), {})
+        for col in source.get('columnNames') or by_column:
+            indices = by_column.get(col, set())
+            if source.get('rowIndices') is not None:
+                indices = indices.intersection(source['rowIndices'])
+            if indices:
+                result.append({**source, 'columnNames': [col], 'rowIndices': sorted(indices)})
+    return result
+
+
+def directory(turn, search=None, offset=0, limit=6, context_refs=None, *, source_ref=None, scope_kind=None,
+              include_report_references=False):
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 20:
         raise AnalysisError('INVALID_PAGE', '来源目录使用非负 offset 和 1 至 20 的 limit。')
     selections = []
+    report_references = []
     def scope_selections(scope, capture_refs):
         selected = scope.get('selections', [])
+        selected_refs = {s['captureRef'] for s in selected}
+        refs_needed = (include_report_references or source_ref) and scope.get('basis') != 'INHERITED_SOURCE'
+        check_legacy = set(capture_refs) - selected_refs and not any(s.get('cellKeys') for s in selected)
+        if scope.get('analysisRef') and (refs_needed or check_legacy):
+            try:
+                artifact = turn.service.store.get_analysis(turn.service.owner, scope['analysisRef'])
+            except AnalysisError as error:
+                if error.code != 'NOT_FOUND':
+                    raise
+            else:
+                if refs_needed:
+                    report_references.extend((item, scope['analysisRef']) for item in report_reference_selections(artifact))
+                # A legacy cell report may carry an unrelated older batch.
+                if check_legacy and not selected_refs.intersection(artifact.get('captureRefs', [])):
+                    cells = report_form_selections(artifact)
+                    if cells:
+                        return cells
         if selected or scope.get('basis') != 'UNRESOLVED_QUERY_SUBJECT':
             return selected
         # An ambiguous earlier answer has candidates, not an empty source
@@ -137,13 +218,18 @@ def directory(turn, search=None, offset=0, limit=6, context_refs=None, *, source
         selections.extend(item['selection'] for item in turn.state.get('adoptedInputs', []))
     records = {}
     roles = {}
+    reference_sources = {}
     diagnostics = []
     inputs = _SourceInputs(turn)
-    for selection in selections:
+    entries = [(selection, None) for selection in selections]
+    entries.extend(report_references)
+    for selection, report_ref in entries:
         try:
             for record in register_selections(turn, [selection], _inputs=inputs):
                 records[record['sourceRef']] = record
-                if selection.get('role') and selection.get('sourceRef') == record['sourceRef']:
+                if report_ref:
+                    reference_sources.setdefault(report_ref, set()).add(record['sourceRef'])
+                if selection.get('role') and (report_ref or selection.get('sourceRef') == record['sourceRef']):
                     roles.setdefault(record['sourceRef'], set()).add(selection['role'])
         except AnalysisError as error:
             diagnostics.append({'captureRef': selection.get('captureRef'), 'code': error.code})
@@ -174,6 +260,8 @@ def directory(turn, search=None, offset=0, limit=6, context_refs=None, *, source
             if selected and term in (context.get('request') or '').casefold():
                 contextual_sources.update(s['sourceRef'] for s in scope.get('selections', [])
                                           if s.get('role') and s.get('sourceRef') in roles)
+                if scope.get('basis') != 'INHERITED_SOURCE':
+                    contextual_sources.update(reference_sources.get(scope.get('analysisRef'), ()))
         items = [item for item in items if item['sourceRef'] in contextual_sources
                  or term in (item['label'] + item['question']).casefold()]
     page = items[offset:offset+limit]
@@ -201,7 +289,51 @@ def directory(turn, search=None, offset=0, limit=6, context_refs=None, *, source
             'diagnostics': diagnostics, 'boundary': '目录不改变采用范围；不能按工具完成顺序选择主体。'}
 
 
+def followup_directory(turn, search, offset, limit, context_refs):
+    from .conversation_context import immediate_result
+    anchor = immediate_result(turn.state)
+    confirmed = context_refs if context_refs is not None else turn.state.get('selectedContextRefs', [])
+    if not anchor and len(confirmed) == 1 and any(
+            c.get('contextRef') == confirmed[0] and c.get('kind') == 'DELIVERED'
+            for c in turn.state.get('businessContexts', [])):
+        anchor = confirmed[0]
+    first_lookup = anchor and not search and not offset and (context_refs is None or context_refs == [anchor])
+    if first_lookup and context_refs is None and not turn.state.get('queryCaptureRefs'):
+        context_refs = [anchor]
+    result = directory(turn, search, offset, limit, context_refs, include_report_references=True)
+    if not first_lookup:
+        return result
+    previous = next(c for c in turn.state['businessContexts'] if c['contextRef']==anchor)
+    lines = [f"已交付问题「{previous.get('request','')}」，上下文 {anchor}。"]
+    ref = previous.get('analysisRef')
+    if ref:
+        from .formula_tables import analysis_tables
+        lines.append(f'可用 AnalysisInspect 读取已交付版本 {ref} 的 facts、derived 或 formulas。')
+        try:
+            artifact = turn.service.store.get_analysis(turn.service.owner, ref)
+            checks = [v for v in artifact.get('derivedValues', ()) if v.get('operator') == 'FORMULA_CHECK' and v.get('formulaTrace')]
+            if len(checks) == 1 and not immediate_result(turn.state, regroup_only=True):
+                trace = checks[0]['formulaTrace']
+                root = next((n for n in trace.get('nodes',()) if n.get('factRef')==trace.get('targetFactRef')), {})
+                refs = {root.get('factRef'), *(d.get('factRef') for d in root.get('dependencies',()))} - {None}
+                if 1 < len(refs) <= 20:
+                    rows = [f for f in artifact['facts'] if f['factId'] in refs]
+                    if len(rows) == len(refs):
+                        tables = '\n\n'.join(t.markdown(t.rows) for t in analysis_tables(rows))
+                        if len(tables) <= 6500:
+                            lines.append('上次报告的合计及其直接分项\n'+tables)
+                lines.append(f"查看此构成的完整来源，AnalysisInspect 使用 section=formulas、analysisRef={ref}、derivedId={checks[0]['derivedId']}。")
+        except AnalysisError as error:
+            if error.code == 'NOT_FOUND':
+                lines[-1] = '这份报告已过保存期，仍可按目录中的原业务范围查数。'
+            else:
+                result['diagnostics'].append({'analysisRef':ref,'code':error.code})
+    result['markdown'] = '\n\n'.join([*lines,result['markdown']])
+    return result
+
+
 def select(turn, choices, *, require_primary=True):
+    from .conversation_context import immediate_result
     if not isinstance(choices, list) or not choices or len(choices) > turn.service.store.limits.max_selections:
         raise AnalysisError('INVALID_SUBJECT_SOURCES', 'subjectSources 使用非空的来源列表；不是全部历史来源的通配符。')
     inputs, identities = [], set()
@@ -212,6 +344,19 @@ def select(turn, choices, *, require_primary=True):
         if role not in ('PRIMARY', 'REFERENCE', 'STRUCTURE'):
             raise AnalysisError('INVALID_INPUT_ROLE', '来源用途使用 PRIMARY、REFERENCE 或 STRUCTURE。')
         source = turn.service.store.get_source_view(turn.service.owner, choice.get('sourceRef'))
+        if source.get('sourceViewVersion', 1) == 1 and source['selection'].get('batchId'):
+            source = register(turn, source['selection'])
+        nearest = immediate_result(turn.state) if role == 'PRIMARY' else None
+        if nearest:
+            record = next(c for c in turn.state['businessContexts'] if c['contextRef'] == nearest)
+            anchor = (turn.service.store.get_source_view(turn.service.owner, choice['membersFrom'])
+                      if choice.get('membersFrom') else source)
+            ref = anchor['selection']['captureRef']
+            prior = set(record.get('captureRefs', ())) | {
+                s.get('captureRef') for s in (record.get('subjectScope') or {}).get('selections', ())}
+            if ref not in prior and ref not in turn.state.get('queryCaptureRefs', ()):
+                raise AnalysisError('FOLLOWUP_CONTEXT_MISMATCH', '请选择最近交付结果中的主体来源，或按其成员读取新数据。',
+                                    {'contextRef': nearest})
         selection = deepcopy(source['selection'])
         if choice.get('membersFrom'):
             selection = match_members(turn, source, turn.service.store.get_source_view(turn.service.owner, choice['membersFrom']))
@@ -229,6 +374,9 @@ def select(turn, choices, *, require_primary=True):
                        'label': source['label'], 'rowCount': source['rowCount'], 'contexts': source['contexts']})
     if require_primary and not any(item['role'] == 'PRIMARY' for item in inputs):
         raise AnalysisError('PRIMARY_INPUT_REQUIRED', '分析至少明确采用一个主体来源。')
+    if any(item['role'] == 'REFERENCE' and item['selection'].get('batchId') for item in inputs):
+        from .followup_scope import regroup_subject, validate_regroup_references
+        validate_regroup_references(turn, (item['selection'] for item in inputs), regroup_subject(turn))
     return inputs
 
 
@@ -302,6 +450,215 @@ def input_version(turn, inputs):
     return digest(identity)
 
 
+def _scene_matches(caption, row):
+    from .dimension_scopes import scenario_name
+    return not caption or scenario_name(caption) in {scenario_name(row.get(key, {}).get('MD_SCENE'))
+                                                      for key in ('dimensions', 'dimensionNames')}
+
+
+def composition_scene(state):
+    """A shared scenario applies to the value roots of a composition, independently of its template."""
+    primary = [o for o in state.get('objectives', []) if o.get('role', 'PRIMARY') == 'PRIMARY']
+    if (not primary or any(o.get('capability') != 'DATA_COMPOSITION' for o in primary)
+            or state.get('comparisonPlan') or state.get('allocationHistory')):
+        return None
+    intent = state.get('queryIntent') or {}
+    caption = (intent.get('scenario') or '').strip()
+    question = state.get('request', '')
+    for key in ('task', 'form'):
+        if intent.get(key):
+            question = question.replace(intent[key], '')
+    # A query can legitimately ask for different scenarios for different targets.
+    explicit = set(re.findall(r'(?:预算|预计|实际)(?!数?(?:表|系统|任务|科目|编制))', question))
+    if len(explicit) > 1:
+        return None
+    if not caption and len(explicit) == 1 and all(next(iter(explicit)) in o.get('question', '') for o in primary):
+        caption = next(iter(explicit))
+    if not caption or re.search(r'[,，、和与/]|对比', caption):
+        return None
+    if explicit and not _scene_matches(caption, {'dimensionNames': {'MD_SCENE': next(iter(explicit))}}):
+        return None
+    return caption
+
+
+def bind_composition_scene(state, request):
+    scene = composition_scene(state)
+    draft = request.get('intentDraft') or {}
+    if not scene or not draft.get('targets') or (request.get('basis') or {}).get('kind', 'INTENT') != 'INTENT':
+        return
+    if any((s.get('dimensionHint') or '').lower() in ('情景', '场景', '本期情景', 'md_scene')
+           for s in draft.get('dimensionScopes', [])):
+        return
+    question = state.get('request', '')
+    term = next((t for t in (scene, scene.removesuffix('数').removesuffix('值')) if t and t in question), None)
+    if not term:
+        return
+    shared = draft.setdefault('sharedConditions', [])
+    # A year qualifier locates the period and cannot form part of the scenario member name.
+    for phrase in shared:
+        if phrase.get('text') in ('全年' + term, '年度' + term):
+            phrase.update(text=term, sourceText=term)
+    def binds(phrases):
+        return any(_scene_matches(term, {'dimensionNames': {'MD_SCENE': p.get('text')}}) for p in phrases)
+    if not binds(shared) and not all(binds(t.get('businessPhrases', [])) for t in draft['targets']):
+        shared.append({'text': term, 'sourceText': term})
+
+
+def _followup_period(caption):
+    from .budget_period_selection import annual_caption_year
+    from .period_trends import period_code
+    year = annual_caption_year(caption)
+    if caption and len(caption) == 4 and caption.isascii() and caption.isdigit():
+        year = int(caption)
+    return f'{year:04}N0001' if year else period_code(caption)
+
+
+def _covers_followup(capture, selection, conditions):
+    """Only native facts in this view can prove its value scenario and its data period."""
+    from .adapters.budget_v2 import receipt_from_capture
+    from .budget_period_selection import literal_month_range
+    from .query_lineage import selected_business_rows
+    if capture.get('originalToolName') != 'execute_budget_query':
+        return False
+    requested = conditions.get('period')
+    period = _followup_period(requested)
+    interval = literal_month_range(requested, requested) if requested else None
+    months = ({f"{interval['start']['year']}Y{m:04}" for m in
+               range(interval['start']['period'], interval['end']['period'] + 1)} if interval else set())
+    if requested and not (period or months):
+        return False
+    found = False
+    receipt = receipt_from_capture(capture)
+    observed = (selected_business_rows(receipt, selection) if selection is not None else
+                ((rs, rs.get('rows') or []) for rs in receipt.get('data', {}).get('resultSets', [])))
+    for result, rows in observed:
+        if not rows or any(row.get('valueState') not in ('PRESENT', 'NULL', 'NO_DATA') for row in rows):
+            return False
+        if any(not _scene_matches(conditions.get('scenario'), row) for row in rows):
+            return False
+        codes = {row.get('dataPeriod') or row.get('dimensions', {}).get('DATATIME') for row in rows}
+        if months and codes != months:
+            return False
+        if period and codes != {period}:
+            # An annual request may legitimately return quarters or months. A
+            # filtered subset of those facts cannot stand in for the whole result.
+            groups = (result.get('context', {}).get('dataPeriodSelection') or {}).get('groups', [])
+            groups = [group for group in groups if group.get('requestedPeriod') == period]
+            ids = {ref for group in groups for ref in group.get('selectedFactIds', [])}
+            if not ids or ids != {row['factId'] for row in rows}:
+                return False
+        found = True
+    return found
+
+
+def stale_followup_fact_view(state, capture, receipt):
+    """A frozen comparison operand cannot supply a newly requested value at different coordinates."""
+    if (state.get('mode') != 'DIRECT' or state.get('comparisonPlan') or receipt.get('status') != 'SUCCEEDED'
+            or ((capture.get('request') or {}).get('basis') or {}).get('kind') != 'FACTS'):
+        return False
+    conditions = (state.get('releasedHistorySources') or {}).get('conditions')
+    if not conditions:
+        context = state.get('followupContext') or {}
+        scene = (state.get('queryIntent') or {}).get('scenario')
+        if (context.get('mode') != 'CONTINUE' or 'scenario' not in context.get('changedFields', [])
+                or not scene or len(state.get('queryTargets') or []) != 1):
+            return False
+        conditions = {'scenario':scene}
+    try:
+        return not _covers_followup(capture, None, conditions)
+    except AnalysisError:
+        return True
+
+
+def reconcile_history_inputs(turn, *, explicit=False):
+    """Retain scope anchors while replacing amounts when a continued question changes coordinates."""
+    state = turn.state
+    context = state.get('followupContext', {})
+    if context.get('mode') != 'CONTINUE':
+        return
+    current = state.get('queryIntent', {})
+    changed = set(context.get('changedFields', []))
+    changed.update(k for k, decision in state.get('intentDecisions', {}).items() if decision['operation'] == 'SET')
+    if not changed.intersection(('period', 'scenario')):
+        return
+    conditions = {key: current[key] for key in ('period', 'scenario') if current.get(key)}
+    if not conditions:
+        return
+    selected = set(state.get('selectedContextRefs') or [state.get('activeBusinessContextRef')])
+    history = {item['sourceRef'] for record in state.get('businessContexts', []) if record['contextRef'] in selected
+               for item in record.get('adoptedInputs', [])}
+    groups = state.get('adoptedInputs', [])
+    # Explicit operands have independent roles/periods. A global intent is not
+    # the selector for each side of a comparison or for a referenced report.
+    if (not history or not groups or state.get('adoptedReportRef') or
+            any(item['use'] in ('REPORT', 'FACTS') for item in state.get('historyReferences', [])) or
+            explicit and (len(groups) > 1 or any(i.get('role') == 'REFERENCE' for i in state.get('objectives', [])))):
+        return
+    dropped = []
+    for item in groups:
+        if item['role'] == 'STRUCTURE' or item['sourceRef'] not in history:
+            continue
+        try:
+            capture = turn.service.store.get_capture(turn.service.owner, item['selection']['captureRef'])
+            if _covers_followup(capture, item['selection'], conditions):
+                continue
+        except AnalysisError as error:
+            if error.code != 'NOT_FOUND':
+                raise
+        dropped.append(item)
+    if not dropped:
+        return
+    info = {'conditions': conditions, 'sourceRefs': [i['sourceRef'] for i in dropped],
+            'inputRefs': [i['inputRef'] for i in dropped],
+            'captureRefs': list(dict.fromkeys(i['selection']['captureRef'] for i in dropped)), 'nextTool': 'execute_budget_query',
+            'next': '沿用机构、表样和科目，按本轮数据时期和情景重新取数，再用新回执查询数据构成或交付。'}
+    if explicit or any(i.get('sourceRef') in info['sourceRefs'] for i in state.get('objectives', [])):
+        raise AnalysisError('FOLLOWUP_SOURCE_MISMATCH', '所选历史金额不覆盖本轮的时期或情景。', info)
+    kept = [i for i in groups if i not in dropped]
+    if not any(i['role'] == 'PRIMARY' for i in kept):
+        kept = []
+    install(turn, kept)
+    if not kept:
+        state.pop('selectedResultScope', None)  # original member/form anchors remain in inheritedScope
+        state.pop('inputSetVersion', None)
+    state['releasedHistorySources'] = info
+    return info
+
+
+def validate_current_amounts(state, data):
+    scene = composition_scene(state)
+    if scene:
+        for fact in data.get('facts', []):
+            if (fact.get('inputRole', 'PRIMARY') == 'PRIMARY' and (fact.get('formulaTarget') or fact.get('batchId'))
+                    and (fact.get('dimensions') or {}).get('MD_SCENE') and not _scene_matches(scene, fact)):
+                raise AnalysisError('COMPOSITION_SCENARIO_MISMATCH', '本轮数据构成的主体情景与来源回执不一致。沿用目标和时期，按确认的情景重新取数及展开构成。',
+                                    {'requestedScenario': scene, 'returnedScenario': fact['dimensions']['MD_SCENE'],
+                                     'factRef': fact.get('factId')})
+    released = state.get('releasedHistorySources')
+    if not released:
+        return
+    from .budget_period_selection import contains
+    stale_inputs = set(released['inputRefs'])
+    captures = set(released['captureRefs'])
+    conditions = released['conditions']
+    period = _followup_period(conditions.get('period'))
+    amounts = []
+    for fact in data.get('facts', []):
+        memberships = fact.get('inputMemberships') or [fact]
+        primary = [m for m in memberships if m.get('inputRole', 'PRIMARY') == 'PRIMARY']
+        if not primary:
+            continue
+        if any(m.get('inputRef') in stale_inputs for m in primary):
+            raise AnalysisError('FOLLOWUP_SOURCE_MISMATCH', '此分析仍采用已替换的历史主体金额。', released)
+        if any(m.get('inputPurpose', 'VALUES') == 'VALUES' for m in primary):
+            amounts.append(fact)
+    if amounts and all(f.get('captureRefs') and set(f['captureRefs']) <= captures for f in amounts):
+        # A different selection inside the same immutable receipt may be valid.
+        if not any((not period or contains(period, f.get('dataPeriod') or f.get('dimensions', {}).get('DATATIME')))
+                   and _scene_matches(conditions.get('scenario'), f) for f in amounts):
+            raise AnalysisError('FOLLOWUP_SOURCE_MISMATCH', '历史主体金额的时期或情景与本轮不符。', released)
+
+
 def install(turn, inputs):
     turn.state['sourceAdoptionTurnKey'] = turn.state.get('turnKey')
     changed = input_identity(inputs) != input_identity(turn.state.get('adoptedInputs', []))
@@ -315,7 +672,7 @@ def install(turn, inputs):
     # New input sets never inherit readiness or calculations of a replaced set.
     from .prepared_inputs import clear_formula_inputs
     clear_formula_inputs(turn.state)
-    for key in ('analysisRef', 'report', 'hostCloseout', 'adoptedReportRef'):
+    for key in ('analysisRef', 'formulaBase', 'report', 'hostCloseout', 'adoptedReportRef', 'releasedHistorySources'):
         turn.state.pop(key, None)
 
 

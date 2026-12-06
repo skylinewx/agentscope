@@ -12,6 +12,36 @@ from analysis_extension.protocol import validate_artifact
 
 
 class PlanRevisionTests(PresentationCase):
+    def test_unbound_monthly_subtotals_use_the_original_named_source_scene(self):
+        from analysis_extension.plan_revisions import _unbound_monthly_sum
+        from copy import deepcopy
+        doc = {'facts':[], 'derivedValues':[]}
+        for scene, label in [('A','基准值'),('B','修订值')]:
+            refs = []
+            for month in (1,2):
+                ref = f'{scene}{month}'
+                period = f'2028Y{month:04d}'
+                refs.append(ref)
+                doc['facts'].append({'factId':ref, 'stepId':'s', 'captureRef':scene,'batchId':scene,
+                    'columnName':'amount','bindingRef':'f','formName':'费用','taskName':'年度',
+                    'context':{'sourceId':'source','snapshotId':'snapshot'},
+                    'sourceMeasureCode':'cost','unit':'元','period':period,
+                    'dimensions':{'DATATIME':period,'MD_SCENE':scene,'ORG':'X'},
+                    'dimensionNames':{'MD_SCENE':label}})
+            doc['derivedValues'].append({'derivedId':scene,'operator':'SUM','inputRefs':refs,
+                                        'diagnostics':[{'code':'RULE_REQUIRED'}]})
+        self.assertEqual(_unbound_monthly_sum(doc, {'title':'基准值累计'}), 'A')
+        self.assertIsNone(_unbound_monthly_sum(doc, {'title':'基准值与修订值'}))
+        different = deepcopy(doc)
+        different['facts'][-1]['dimensions']['ORG'] = 'Y'
+        self.assertIsNone(_unbound_monthly_sum(different, {'title':'基准值累计'}))
+        different = deepcopy(doc)
+        different['derivedValues'][0]['diagnostics'] = []
+        self.assertIsNone(_unbound_monthly_sum(different, {'title':'修订值累计'}))
+        for row in doc['facts'][2:]:
+            row['context'] = {'sourceId':'another-source','snapshotId':'snapshot'}
+        self.assertIsNone(_unbound_monthly_sum(doc, {'title':'修订值累计'}))
+
     async def prepare(self, *, rule=None, dependent=False):
         key = uuid4().hex
         capture, selections, scope = saved_fixture(self.store, ('-3', '-2', '10'))
@@ -61,6 +91,44 @@ class PlanRevisionTests(PresentationCase):
         artifact = self.store.get_analysis(OWNER, result['analysisRef'])
         self.assertEqual(artifact['methodRevisions'][0]['failureCodes'], [])
         self.assertEqual(set(artifact['methodRevisions'][0]['targetRefs']), set(refs))
+
+    async def test_frozen_group_operand_and_legacy_failed_sum_retain_the_same_members(self):
+        from analysis_budget_batch_test import batch_fixture
+        from analysis_extension.source_views import register
+        from analysis_extension.turn_completion import TurnCompletion
+        capture, selection, _, _ = batch_fixture(aggregate=False)
+        ref = self.store.capture(OWNER, capture)
+        turn = self.service.turn = TurnCompletion(self.service, {'turnKey': 'group', 'request': '统计所选数值',
+            'queryCaptureRefs': [ref], 'buildRefs': [], 'failures': {}})
+        source = register(turn, {**selection, 'captureRef': ref, 'columnNames': ['metric1']})
+        await self.service.task(mode='ANALYSIS', goal='统计所选数值', subjectSources=[{'sourceRef': source['sourceRef']}])
+        initial = await self.service.build(operations=[], requestKey='group-operand-inputs')
+        base = self.store.get_analysis(OWNER, initial['analysisRef'])
+        group, = base['scope']['inputGroups']
+        group_ref = group['inputRef']
+        ops = [{'id': 'loss', 'operator': 'SUM', 'inputRefs': [group_ref]},
+               {'id': 'stats', 'operator': 'DESCRIBE', 'inputRefs': [group_ref]}]
+        task = {'taskId': 'loss', 'title': '所选来源值合计', 'kind':'COMPUTATION', 'operator':'SUM', 'refs':['loss']}
+        built = await self.service.build(baseAnalysisRef=initial['analysisRef'], operations=ops,
+                                         workPlan=[task], requestKey='group-operand-build')
+        artifact = self.store.get_analysis(OWNER, built['analysisRef'])
+        values = {v['derivedId']: v for v in artifact['derivedValues']}
+        self.assertEqual(values['derived_loss']['diagnostics'][0]['code'], 'RULE_REQUIRED')
+        self.assertEqual(set(values['derived_loss']['inputRefs']), set(group['factRefs']))
+        self.assertEqual(values['derived_stats']['calculationValidation'], 'PASS')
+        complete = await self.service.build(baseAnalysisRef=built['analysisRef'], operations=[],
+                                           workPlan=[self.correction()], requestKey='group-operand-correction')
+        self.assertEqual(complete['completion']['state'], 'READY')
+
+        legacy = deepcopy(artifact)
+        failed = next(v for v in legacy['derivedValues'] if v['derivedId'] == 'derived_loss')
+        failed.update(inputRefs=[], diagnostics=[{'code': 'UNKNOWN_VALUE'}])
+        previous, = legacy['plan']['workPlan']
+        recovered = revision_basis(legacy, previous, self.correction())
+        self.assertEqual(set(recovered['targetRefs']), set(group['factRefs']))
+        legacy['scope']['inputGroups'] = []
+        with self.assertRaisesRegex(AnalysisError, '已保存的输入组'):
+            revision_basis(legacy, previous, self.correction())
 
     async def test_publication_rebinding_is_atomic_and_reopens_without_old_failure(self):
         _, artifact, refs = await self.prepare()

@@ -9,6 +9,7 @@ from .execution_inputs import InputBroker, InputRequestError, PROVENANCE_MODE, d
 from .execution_protocol import MAX_BYTES, MAX_DATA_BYTES, PROTOCOL_VERSION, encode, read_async, write_async
 from .models import AnalysisError
 from .numeric_policy import normalize_output
+from .input_contract import public_input
 from .python_program import validate_code
 
 backend_factory = DockerBackend
@@ -24,7 +25,7 @@ async def execute(code, inputs, timeout_seconds, context=None):
         validate_code(code)
     except (ValueError, SyntaxError, RecursionError) as error:
         raise AnalysisError('PYTHON_CODE_INVALID', str(error)) from error
-    public = [{key: value for key, value in item.items() if key != '_path'} for item in inputs]
+    public = [public_input(item) for item in inputs]
     request = {'type': 'INIT', 'protocolVersion': PROTOCOL_VERSION, 'code': code, 'inputs': public}
     if len(encode(request)) > MAX_DATA_BYTES:
         raise AnalysisError('PYTHON_INPUT_LIMIT', '完整冻结输入超过受控传输的单次字节上限，未截断或执行；大网格使用已保存文件的流式读取。')

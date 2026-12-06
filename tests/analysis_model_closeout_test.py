@@ -24,6 +24,38 @@ async def summary_response(messages, **kwargs):
 
 
 class ModelCloseoutTests(PresentationCase):
+    def test_confirmed_source_timeout_lists_only_this_turns_returned_facts(self):
+        receipt = {'status': 'FAILED', 'data': {'unresolvedGroups': [{'code': 'SOURCE_TIMEOUT'}]}}
+        captures = {'prior': {'turnKey': 'previous'}, 'current': {'turnKey': 'now'},
+                    'failure': {'turnKey': 'now', 'toolCallId': 'failed-call',
+                                'originalToolName': 'execute_budget_query', 'response': receipt}}
+        turn = SimpleNamespace(state={'turnKey': 'now', 'blocked': {'failedToolCallIds': ['failed-call']},
+                                      'queryCaptureRefs': list(captures), 'allocationHistory': {'quotaYear': '2031'}})
+        turn.service = SimpleNamespace(owner='owner', store=SimpleNamespace(get_capture=lambda owner, ref: captures[ref]),
+                                       sources=SimpleNamespace(for_capture=lambda _: SimpleNamespace(raw_receipt=lambda value: value)))
+        middleware = SimpleNamespace(service=SimpleNamespace(turn=turn))
+        def row(ref, amount):
+            return {'factId': ref, 'title': ref, 'value': amount, 'unit': '元',
+                    'valueState': 'PRESENT' if amount is not None else 'NO_DATA', 'dimensions': {}}
+        evidence = {'sources': [{'captureRef': 'prior', 'facts': [row('prior', '87654')]}]}
+        with patch('analysis_extension.middleware.query_evidence', return_value=evidence):
+            def answer():
+                return AnalysisMiddleware._verified_source_summary(middleware, 'BLOCKED')['answer']
+            missing = answer()
+            self.assertIn('取数超时', missing)
+            self.assertIn('2031', missing)
+            self.assertNotIn('87,654', missing)
+            self.assertNotIn('来源值', missing)
+            evidence['sources'].append({'captureRef': 'current', 'facts': [row('part', '12345'), row('empty', None)]})
+            partial = answer()
+            self.assertIn('12,345', partial)
+            self.assertIn('无数据', partial)
+            self.assertNotIn('87,654', partial)
+            turn.state['blocked']['failedToolCallIds'] = ['different-call']
+            unrelated = answer()
+            self.assertNotIn('取数超时', unrelated)
+            self.assertIn('87,654', unrelated)
+
     def test_formula_closeout_keeps_all_facts_and_layer_status_without_provenance_overflow(self):
         turn = self.turn()
         facts = [{'factId': f'f{index}', 'objectLabel': '单位', 'value': None if index == 1 else '1.00',
@@ -96,6 +128,11 @@ class ModelCloseoutTests(PresentationCase):
         agent._save_to_context = Mock(); agent._get_reply_usage = Mock(return_value=None)
         middleware = AnalysisMiddleware(self.store, self.service.owner, [], self.service.authorize)
         middleware.service = self.service
+        original_request = turn.state['request']
+        turn.state['request'] = '10月、11月、12月预计各多少？已填的和建议的分别列出。'
+        self.assertIsNone(middleware._empty_scenario_analysis())
+        self.assertNotIn('hostCloseout', turn.state)
+        turn.state['request'] = original_request
         evidence = {'sources': [{'facts': [{'valueState': 'NO_DATA', 'formulaStatus': 'NO_TARGET_CELL',
                     'dimensions': {'MD_SCENE': 'ACTUAL'}}], 'source': {'businessQuery': {
                     'purpose': 'PREPARE_MATERIALS', 'complete': True, 'failureSummary': {'outcome': 'NO_DATA'}}}}]}
@@ -114,6 +151,10 @@ class ModelCloseoutTests(PresentationCase):
         with patch('analysis_extension.middleware.query_evidence', side_effect=verified_evidence), \
              patch.object(self.store, 'get_capture', side_effect=lambda owner, ref: captures[ref]), \
              patch.object(self.service.sources, 'for_capture', return_value=adapter):
+            turn.state['allocationHistory'] = {'quote': '2023年全年', 'periods': [f'2023Y{i:04}' for i in range(1, 13)]}
+            self.assertIsNone(middleware._empty_scenario_analysis())
+            self.assertNotIn('hostCloseout', turn.state)
+            turn.state.pop('allocationHistory')
             events = [event async for event in middleware.on_reasoning(agent, {}, next_handler)]
             checked = await middleware._check_end(agent)
         self.assertEqual(checked['deliveryStatus'], 'NO_DATA')
@@ -274,6 +315,21 @@ class ModelCloseoutTests(PresentationCase):
         with self.assertRaises(AnalysisError) as caught:
             closeout_material(turn, evidence=self.evidence())
         self.assertEqual(caught.exception.code, 'CLOSEOUT_CAPACITY')
+
+    def test_oversized_checks_leave_room_for_source_rows_and_empty_summary_has_no_grid(self):
+        from unittest.mock import patch
+        from analysis_extension.fact_closeout import summarize
+        facts = [{'factId':f'f{i}','sourceContextId':f'c{i}','valueState':'PRESENT','value':'18',
+                  'headers':['业务事项'+('甲' * 5500)]} for i in range(3)]
+        checks = [{'operator':'FORMULA_CHECK','derivedId':f'd{i}','details':str(i) + 'x'*3800} for i in range(30)]
+        with patch('analysis_extension.model_closeout.artifact_closeout_records',return_value=(facts,checks)):
+            packet = closeout_material(self.turn(), artifact={'analysisRef':'original'})
+        self.assertEqual({row['factId'] for row in packet['facts']},{r['factId'] for r in facts})
+        self.assertGreater(packet['omittedCount'],0)
+        self.assertTrue(packet['computed'])
+        summary = summarize({'facts':[], 'computed':[], 'omittedCount':4},'REPAIR_LIMIT')
+        self.assertNotIn('| ---',summary['answer'])
+        self.assertEqual(summary['evidenceSummary']['displayedFactCount'],0)
 
     def test_oversized_closeout_covers_later_contexts_and_full_state_counts(self):
         facts = [{'factId': f'f-{index}', 'contextRef': f'context-{index // 150}',

@@ -250,3 +250,28 @@ class PreparedInputsTests(PresentationCase):
             with self.assertRaises(AnalysisError) as caught:
                 resolve(capture, {**projection['selections'][0], 'targetDimensions': condition})
             self.assertEqual(caught.exception.code, 'PREPARED_TARGET_NOT_FOUND')
+
+    async def test_rebuild_replaces_only_source_generated_formula_work(self):
+        ref, scope = self.candidate_capture()
+        chosen = materials(self.store.get_capture(OWNER, ref), self.service.sources)['selections']
+        built = await self.service.build([ref], chosen, scope, [], 'all-periods')
+        frozen = self.store.get_analysis(OWNER, built['analysisRef'])
+        narrowed = [{**s, 'targetDimensions': {'PERIOD': 'year-current'}} for s in chosen]
+        with self.assertRaises(AnalysisError):
+            await self.service.build([ref], narrowed, scope, [], 'selector-only', baseAnalysisRef=built['analysisRef'])
+        from unittest.mock import patch
+        excluded = [(f['stepId'], f['observationId'], f['cellKey']) for f in frozen['facts'] if f['cellKey'] == '2:4']
+        with patch('analysis_extension.prepared_inputs._excluded_prepared_cells', return_value=excluded):
+            rebuilt = await self.service.build([ref], narrowed, scope, [], 'confirmed-period', baseAnalysisRef=built['analysisRef'])
+        result = self.store.get_analysis(OWNER, rebuilt['analysisRef'])
+        from analysis_extension.completion import completion_summary
+        self.assertEqual(completion_summary(result)['state'], 'READY')
+        self.assertEqual(len(result['derivedValues']), 2)
+        self.assertEqual(len(frozen['derivedValues']), 4)
+        self.assertEqual(self.store.get_analysis(OWNER, built['analysisRef']), frozen)
+
+        requested = deepcopy(frozen['plan']['workPlan'][1])
+        explicitly_bound = await self.service.build([ref], chosen, scope, [], 'explicit-work', workPlan=[requested])
+        with patch('analysis_extension.prepared_inputs._excluded_prepared_cells', return_value=excluded), self.assertRaises(AnalysisError):
+            await self.service.build([ref], narrowed, scope, [], 'keep-user-work',
+                                     baseAnalysisRef=explicitly_bound['analysisRef'])

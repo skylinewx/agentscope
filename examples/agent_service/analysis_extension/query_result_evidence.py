@@ -89,7 +89,7 @@ def source_reads(service, run, budget=None, *, complete_input=False):
             if complete_input:
                 cell['providedToRun'] = included
             seen.add(cell['key'])
-            cell['value'] = grid_value(cell, saved.get('numberFormat'))
+            cell['value'] = grid_value(cell, source.get('numberFormat', saved.get('numberFormat')), source.get('gridValueTypes'))
             cell['sourceRef'] = source['ref']
             size = len(json.dumps(cell, ensure_ascii=False))
             # 超过核对工作内存时显式标记未完成；不把截取后的明细当完整输入。

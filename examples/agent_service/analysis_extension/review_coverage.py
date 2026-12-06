@@ -1,6 +1,8 @@
 """Check review output consistency, without pretending to judge business semantics."""
 from .models import AnalysisError
 
+COVERAGE_REFERENCE_LIMIT = 12
+
 
 def validate_coverage(verdict, material):
     coverage = verdict.get('coverage', [])
@@ -31,26 +33,51 @@ def validate_coverage(verdict, material):
     applicable = {i: set(o.get('formulaRefs', [])) & visible for i, o in objectives.items()
                   if o['capability'] == 'DATA_COMPOSITION' and not o.get('exploratory')}
     checked = set()
-    for row in coverage:
+    covered_rows = {}
+    for index, row in enumerate(coverage):
         number = row.get('objective')
         if number is None:
-            continue
+            # An exact cited formula can identify its sole owner. Keep the reviewer's judgment intact.
+            owners = [n for n, refs in applicable.items() if refs.intersection(row.get('evidenceRefs', []))]
+            if len(owners) != 1:
+                continue
+            number = row['objective'] = owners[0]
         if number not in objectives:
             raise AnalysisError('REVIEW_COVERAGE_INVALID', '核对对象编号必须来自本阶段材料。')
-        if row['status'] == 'COVERED' and applicable.get(number) and not (applicable[number] & set(row['evidenceRefs'])):
-            raise AnalysisError('REVIEW_COVERAGE_INVALID', f'目标 {number} 的构成结论请引用该对象的来源公式结果。若正文遗漏构成，请按实际情况纠正覆盖判断。')
+        if row['status'] == 'COVERED' and applicable.get(number):
+            covered_rows.setdefault(number, []).append(index)
         checked.add(number)
     missing = [n for n, refs in applicable.items() if refs and n not in checked]
-    if missing:
-        raise AnalysisError('REVIEW_COVERAGE_INVALID', '请为本阶段可核对的数据构成目标给出覆盖结论并填写目标编号 ' + '、'.join(map(str, missing)))
+    # A reviewer may split one objective into composition, scope and display checks.
+    # The objective needs its own structural evidence once. Its other checks can cite their own facts.
+    formula_refs = {}
+    for number, indexes in covered_rows.items():
+        if any(applicable[number].intersection(coverage[i]['evidenceRefs']) for i in indexes):
+            continue
+        formula_refs[indexes[0]] = sorted(applicable[number])
     unknown, invalid_positions = [], {}
     for index, item in enumerate(coverage):
-        invalid = [pos for pos, ref in enumerate(item['evidenceRefs']) if ref not in known]
-        if invalid:
+        refs = item['evidenceRefs']
+        invalid = [pos for pos, ref in enumerate(refs) if ref not in known]
+        unknown.extend(refs[pos] for pos in invalid)
+        if index in formula_refs and not invalid and len(set(refs)) == COVERAGE_REFERENCE_LIMIT:
+            # Make room for the required source while retaining the remaining valid citations.
+            invalid.append(len(refs) - 1)
+        if invalid or index in formula_refs:
             invalid_positions[index] = invalid
-            unknown.extend(item['evidenceRefs'][pos] for pos in invalid)
-    if invalid_positions:
-        error = AnalysisError('REVIEW_COVERAGE_INVALID', '覆盖结论的数据定位无法对应本次材料，请使用实际数据行、脚本或结果的位置。',
-                              {'unknownEvidenceRefs': list(dict.fromkeys(unknown))[:12], 'coverageIndexes': list(invalid_positions)})
+    if missing or invalid_positions:
+        messages, details = [], {}
+        if missing:
+            messages.append('请补充本阶段尚未核对的数据构成目标 ' + '、'.join(map(str, missing)))
+            details['missingObjectives'] = {str(n): sorted(applicable[n]) for n in missing}
+        if formula_refs:
+            messages.append('各构成结论需要对应目标的公式依据。')
+            details['formulaRefsByIndex'] = formula_refs
+        if invalid_positions:
+            details['coverageIndexes'] = list(invalid_positions)
+        if unknown:
+            messages.append('覆盖结论的数据定位无法对应本次材料，请使用实际数据行、脚本或结果的位置。')
+            details['unknownEvidenceRefs'] = list(dict.fromkeys(unknown))[:12]
+        error = AnalysisError('REVIEW_COVERAGE_INVALID', ' '.join(messages), details)
         error.invalid_positions = invalid_positions
         raise error

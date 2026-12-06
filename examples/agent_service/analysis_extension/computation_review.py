@@ -8,6 +8,8 @@ def computation_basis(material):
     fields = ('evidenceCoverage', 'methodRevisions', 'queryIntent', 'scope', 'sourceContexts', 'sourceScopes',
               'facts', 'derived', 'relations', 'structureEvidence', 'pythonRuns', 'groupingRequirements', 'reviewTargets')
     result = {key: deepcopy(material.get(key)) for key in fields}
+    if material.get('attainmentBasis'):
+        result['attainmentBasis'] = deepcopy(material['attainmentBasis'])
     # The original execution intent is immutable. A later "continue reviewing"
     # request is checked by final review, not treated as a new computation.
     result['computationIntent'] = deepcopy(material.get('computationIntent') or {

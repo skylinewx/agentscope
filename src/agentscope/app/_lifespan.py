@@ -217,6 +217,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.session_service = SessionService(
             storage=storage,
             message_bus=message_bus,
+            recoverable_tools=getattr(app.state, 'recoverable_background_tools', ()),
             workspace_manager=workspace_manager,
             resource_service=app.state.resource_service,
         )

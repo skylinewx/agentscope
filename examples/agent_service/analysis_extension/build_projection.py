@@ -39,7 +39,7 @@ def project(value, artifact):
     result['markdownFigures'] = figure_links(catalog(artifact, {}))
     if trends:
         options = choices(trends)
-        result['periodTrends'] = {'usage': '在 Markdown 正文中按业务重点选一个指标和比较范围，将对应 Markdown 图片引用单独成段。宿主按真实时期绘图。',
+        result['periodTrends'] = {'usage': '按分析重点选一个图表引用，单独成段。逐期比较预算与实际时，选同时含两者的引用即可。',
                                   'choices': options[:8]}
         if len(options) > 8:
             result['periodTrends']['more'] = {'section': 'periodTrends', 'analysisRef': value['analysisRef'], 'offset': 8}

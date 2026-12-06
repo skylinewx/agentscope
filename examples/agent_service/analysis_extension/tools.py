@@ -44,7 +44,7 @@ BATCH_SELECTOR['properties']['rowIndices']['description'] = '原生选择器中�
 EMPTY_SELECTOR = obj({'captureRef': TEXT, 'resultSetId': TEXT}, ['captureRef', 'resultSetId'])
 SELECTOR = {"oneOf": [FORM_SELECTOR, BATCH_SELECTOR, EMPTY_SELECTOR]}
 FORM_SELECTOR['properties']['preparedTargets'] = {'const': True,
-    'description': '优先使用：复用本体已定位目标及依赖，不填坐标和公式引用；用 targetDimensions 缩小到本题已确认的维度，未给条件则保留全部候选。'}
+    'description': '复用本体已定位的目标及依赖。有期间选择回执时按同一业务坐标的实际返回期间展开。targetDimensions 可指定已确认的目标维值，依赖随目标展开。'}
 FORM_SELECTOR['properties']['targetDimensions'] = {**STRING_MAP,
     'description': '仅用于 preparedTargets：从已返回候选中按已确认的维值筛选目标；不约束依赖节点，不猜未知维度。'}
 FORM_SELECTOR['required'] = ['captureRef', 'stepId']
@@ -296,7 +296,7 @@ VIEW['properties']['includeDetails']['description'] = '仅 FORMULA/HIERARCHY；�
 
 REPAIRS = array(obj({'op': {'enum': ['replace', 'remove', 'add', 'replaceText', 'appendMarkdown']},
                     'path': {**TEXT, 'description': '错误返回的 JSON Pointer，如 /viewPlan/2/nodeRefs。add 可用 /presentation/labels/- 追加数组项，也可用 0 至当前长度的数字下标插入；replace/remove 须指向已有项。父路径须存在，数组下标不带前导零。仅修改指定路径，其他内容完整保留。'},
-                    'value': {'description': 'replace/add 按字段契约提供值，remove 省略。replaceText 用反馈的 repairPath，value={oldText:原稿唯一片段,newText:修正文字,textRef:可选真实引用}，优先使用 textTargets。保留原数值占位符。新引用可在同批用 add 向 /document/bindings/- 登记实际结果，再在 newText 中使用 {{key}}。多处修改一次提交。'}}, ['op', 'path']), 100, 1)
+                    'value': {'description': 'replace/add 提供值，remove 省略。replaceText 使用反馈的正文路径，value={oldText:原稿唯一片段,newText:修正文字,textRef:可选真实引用}。保留已有来源的数值占位符。缺少 /document/bindings 时用 add 提交完整绑定列表，已有列表可向 /document/bindings/- 追加。可以同批把未声明的占位符换成已绑定的 {{key}}。'}}, ['op', 'path']), 100, 1)
 
 # Put the rules at their input fields so callers do not need to infer variants
 # from a long tool description or load a reference document to fix one field.
@@ -406,6 +406,19 @@ class AnalysisPython(_AnalysisTool):
         '引用实际 inputs[*].ref；唯一网格完整发送后可由宿主补记省略的输出来源。执行记录、实际输入代码输出均保存，执行成功不等于业务审核通过。'
         '表产物可续算或绑定 document.datasets；小结果 payloadComplete=true 时无需重复 Inspect。字段未知才探索，不限制代码创建新的业务列。')
     input_schema = obj({
+        'allocation': {**obj({
+            'annualRefs': {**array(TEXT, 1000, 1), 'uniqueItems': True},
+            'historyScenario': {**TEXT, 'description': '本次历史来源中情景的编码或唯一名称；同名时选用编码。'},
+            'memberDimension': {**TEXT, 'description': '分项额度来源中的维度编码或唯一的维度名称。'},
+            'output': TEXT, 'columns': {'oneOf': [obj({k: TEXT for k in ('member', 'period', 'amount')}, ['member','period','amount']),
+                    obj({'period': TEXT, 'memberColumns': {'type': 'object', 'additionalProperties': TEXT}}, ['period','memberColumns'])]},
+                'baseline': obj({'analysisRef': TEXT, 'outputRef': TEXT}, ['analysisRef','outputRef']),
+            'missingMonthWeight': {'enum': ['OBSERVED_MEAN'], 'description': '历史只覆盖部分月份时，可用已观察月均权重分配窗口外的月份。'},
+            'places': {'type':'integer','minimum':0,'maximum':16,'description':'本次月表编制的小数位数。用户明确指定精度时填写；省略时采用有效的来源编制精度，人民币元通常保留两位。查询原值独立于编制精度。'},
+            'method': {'enum':['GUIDED','HISTORY_SHARE']}, 'rules': array(obj({'member': TEXT,
+                'equalUnitPrice': {'type':'boolean'}, 'weights': {'type':'array','minItems':12,'maxItems':12,'items':{'type':'number','minimum':0}}},
+                ['member','weights']), 100)}, ['annualRefs','historyScenario','memberDimension','output','columns']),
+            'description':'生成已声明的历史月度计划时填写。annualRefs 取各分项年度额度，columns 对应输出表的成员编码、数据时期和金额。GUIDED 自行判断；明确按占比分配选 HISTORY_SHARE；固定结算比例或数量用十二个月份数，等单价填 equalUnitPrice。宽表用 memberColumns 映射各分项到列。比较此前方案时用 baseline 选择经过核验的原产物。'},
         'inputSetRef': {**TEXT, 'description': '宿主返回的完整冻结输入集合；不手填 factRef 列表或猜引用。'},
         'dimensionFilter': {'type': 'object', 'additionalProperties': {'type': 'string'},
                             'description': '可选，在已冻结的结构化事实中按维度和成员筛选后执行。来源中唯一的中文名与编码等效。'},
@@ -423,8 +436,19 @@ class AnalysisPython(_AnalysisTool):
         'workPlan': array(WORK_ITEM, 100),
         'supersedesRunRefs': {**array(TEXT, 20), 'description': '明确被本次纠正替代的同分析旧执行引用；purpose 说明纠正理由。允许调整实际输入，宿主记录差异并重新审查，不证明语义等价；新执行失败不替代，仍被交付或计算依赖的旧产物保留。'},
     }, ['requestKey'])
-    input_schema['if'] = {'required': ['registerRunRef']}
+    allocation_fields = input_schema['properties']['allocation']['properties']
+    input_schema['properties']['monthlyPlan'] = {**obj({
+        'annualPeriod': TEXT, 'annualScenario': TEXT, 'members': {**array(TEXT, 95, 1), 'uniqueItems': True},
+        **{key: field for key, field in allocation_fields.items()
+           if key in ('memberDimension', 'historyScenario', 'method', 'places', 'rules', 'baseline')},
+        'historyPeriod': {**TEXT, 'description': '同时采用两套历史月份时，选择本次计算依据的历史期间，沿用本轮或所引用方案的原文。'},
+        'missingMonthWeight': {'enum': ['OBSERVED_MEAN']}},
+        ['annualPeriod', 'annualScenario', 'memberDimension', 'members', 'historyScenario', 'method']),
+        'description': 'HISTORY_SHARE 按用户指定的历史实际占比逐项验算。分项历史已查全零或为空时，可用 rules 给出该项的 AI 建议份数，省略则按月均摊，并在结论说明依据。没有成功回执的月份需先取数。GUIDED 支持独立的业务安排和 OBSERVED_MEAN。'}
+    input_schema['if'] = {'anyOf': [{'required': ['registerRunRef']}, {'required': ['monthlyPlan']}]}
     input_schema['else'] = {'required': ['code', 'purpose', 'fallbackReason']}
+    input_schema['allOf'] = [{'if': {'required': ['monthlyPlan']}, 'then': {
+        'required': ['purpose'], 'not': {'anyOf': [{'required': [k]} for k in ('code', 'allocation', 'registerRunRef')]}}}]
     input_schema['dependentRequired'] = {'filterInputRef': ['dimensionFilter'], 'dimensionFilter': ['inputSetRef']}
     input_schema['oneOf'] = [
         {'title': '新计算，使用已准备的输入', 'required': ['inputSetRef'],
@@ -439,6 +463,8 @@ class AnalysisPython(_AnalysisTool):
 # Input preparation belongs to the existing task tool. Build already returns
 # an inputSetRef, so ordinary analysis does not pay for an additional round trip.
 _PREPARE_INPUTS = {
+    'componentInputs': obj({'captureRefs': {**array(TEXT, 1000, 1), 'uniqueItems': True}, 'memberDimension': TEXT,
+        'periods': {**array(TEXT, 1000, 1), 'uniqueItems': True}}, ['captureRefs', 'memberDimension']),
     'analysisRef': TEXT, 'captureRefs': array(TEXT, 1000, 1),
     'selections': array(SELECTOR, 1000, 1), 'scope': SCOPE,
     'operations': array(OPERATION, 100), 'requestKey': TEXT,
@@ -446,6 +472,8 @@ _PREPARE_INPUTS = {
     'gridInputs': array(obj({'captureRef': TEXT, 'fileRef': TEXT}, ['captureRef', 'fileRef']), 20, 1),
 }
 AnalysisTask.input_schema['properties']['action']['enum'].append('prepare_inputs')
+_PREPARE_INPUTS['componentInputs']['description'] = ('从指定的同表公式回执提取各期直接分项，按业务维度与实际时期合并。'
+    '可列出要求覆盖的实际时期。返回全部分项的冻结输入供 Python 使用。')
 AnalysisTask.input_schema['properties'].update(_PREPARE_INPUTS)
 AnalysisTask.input_schema['allOf'].append({
     'if': {'properties': {'action': {'const': 'prepare_inputs'}}, 'required': ['action']},
@@ -454,9 +482,10 @@ AnalysisTask.input_schema['allOf'].append({
 AnalysisTask.input_schema['allOf'].append({'if': {'required': ['analysisRef']},
     'then': {'properties': {'action': {'enum': ['declare', 'prepare_inputs', 'tools']}}}})
 AnalysisTask.input_schema['allOf'].append({'if': {'properties': {'action': {'const': 'tools'}}, 'required': ['action']},
-    'then': obj({'action': {'const': 'tools'}, 'analysisRef': TEXT}, ['action'])})
+    'then': obj({'action': {'const': 'tools'}, 'analysisRef': TEXT, 'toolName': TEXT}, ['action']),
+    'else': {'not': {'required': ['toolName']}}})
 AnalysisTask.input_schema['properties']['analysisRef'] = {**TEXT, 'description': 'declare 时复用所选报告的完整输入；prepare_inputs 时冻结分析供计算；tools 可附已知引用核验其归属。'}
-AnalysisTask.description += ' 审核已有报告时，declare 用 analysisRef 沿用全部冻结输入。查看原意见、接续待审、独立复核已审正文分别使用 AnalysisPublish 的 VIEW、RESUME、RECHECK。'
+AnalysisTask.description += ' 审核已有报告时，declare 用 analysisRef 沿用全部冻结输入。审核或续审用 AnalysisPublish 的 REVIEW，仅查阅原有意见用 VIEW。'
 AnalysisTask.description += (' prepare_inputs 将已确认 analysisRef 或 captureRefs/selections/scope，以及显式 fileInputs/gridInputs '
     '冻结为 inputSetRef。来源不明确先选择，不默认最新结果。AnalysisBuild 已直接返回 inputSetRef，无需重复准备。'
     '新增前置运算可放 operations；换来源或条件重新准备，纯文件也可独立分析。')
@@ -547,12 +576,15 @@ DOCUMENT['description'] = ('Markdown 业务正文写在 markdown 或 .md 草稿 
 
 
 class AnalysisPublish(_AnalysisTool):
+    resume_offloaded_delivery = True
     @property
     def model_input_schema(self):
         turn = getattr(self.service, 'turn', None)
         if (turn and turn.state.get('adoptedReportRef') and not turn.state.get('expandedToolCatalog')
                 and not turn.state.get('reportReviewRead')):
-            return obj({key: self.input_schema['properties'][key] for key in ('analysisRef', 'requestKey', 'reviewAction')},
+            props = self.input_schema['properties']
+            return obj({'analysisRef': props['analysisRef'], 'requestKey': props['requestKey'],
+                        'reviewAction': {**props['reviewAction'], 'enum': ['REVIEW', 'VIEW']}},
                        ['analysisRef', 'requestKey', 'reviewAction'])
         if turn and turn.state.get('deliveryMode') == 'DOCUMENT' and not turn.state.get('expandedToolCatalog'):
             props = self.input_schema['properties']
@@ -591,8 +623,8 @@ class AnalysisPublish(_AnalysisTool):
     input_schema['allOf'] = [{'not': {'required': ['finalize', 'previewOnly'],
                                     'properties': {'finalize': {'const': True}, 'previewOnly': {'const': True}}}}]
     input_schema['properties']['resumeReview'] = {'const': True, 'description': '对已交付待审报告续审。只传 analysisRef/requestKey/resumeReview=true，沿冻结材料重试未完成段，不重查、不重算、不重写报告。'}
-    input_schema['properties']['reviewAction'] = {'enum': ['VIEW', 'RESUME', 'RECHECK'],
-        'description': '查看原结论用 VIEW，补未完成的审核用 RESUME，要求再次审核已完成报告用 RECHECK。冻结数据和已审核计算由宿主复用。'}
+    input_schema['properties']['reviewAction'] = {'enum': ['REVIEW', 'VIEW', 'RESUME', 'RECHECK'],
+        'description': '审核、续审并展示结论用 REVIEW。宿主根据已完成的审核段复用冻结数据与计算，并取得本轮意见。用户只要查阅上一次已存意见才用 VIEW。'}
     for branch in input_schema['oneOf']:
         prior_exclusion = branch.pop('not', None)
         branch['not'] = {'anyOf': ([prior_exclusion] if prior_exclusion else []) + [{'required': [field]} for field in ('resumeReview', 'reviewAction')]}

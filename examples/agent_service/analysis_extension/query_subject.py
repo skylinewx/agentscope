@@ -4,6 +4,43 @@ from copy import deepcopy
 from .models import AnalysisError, digest
 
 
+def form_candidates(capture, receipt):
+    """Expose returned form cells, keeping supporting grids and unused formula operands out of the directory."""
+    from .adapters.budget_v2 import form_rows, validate_form_request
+    data = receipt.get('data') or {}
+    origins = {o['originId']: o for o in data.get('origins', []) if o.get('sourceType') == 'FORM_RUNTIME'}
+    if not origins:
+        return
+    forms = {(step, (f.get('runtime', {}).get('observation') or {}).get('observationId')): f
+             for step, f in form_rows(receipt) if f.get('disposition') == 'SUCCEEDED'}
+    checked = set()
+    offered = set()
+    for result in data.get('resultSets', []):
+        groups = {}
+        for row in result.get('rows', []):
+            refs = row.get('originRefs') or []
+            if len(refs) != 1 or refs[0] not in origins or row.get('valueState') not in ('PRESENT', 'NULL', 'NO_DATA'):
+                continue
+            origin = origins[refs[0]]
+            runtime = origin.get('runtime') or {}
+            locator = (origin.get('stepId'), runtime.get('observationId'))
+            if locator in forms and locator[1] and runtime.get('cell'):
+                groups.setdefault((locator, row.get('measureCode')), []).append(runtime['cell'])
+        for (locator, _), cells in groups.items():
+            form = forms[locator]
+            if locator not in checked:
+                validate_form_request(capture, receipt, locator[0], form)
+                checked.add(locator)
+            selection = {'captureRef': capture['captureRef'], 'stepId': locator[0], 'observationId': locator[1],
+                         'cellKeys': list(dict.fromkeys(cells))}
+            if data.get('purpose') == 'PREPARE_MATERIALS' and form.get('formulaGraph'):
+                selection['includeFormulaDependencies'] = True
+            ref = 'subject_' + digest(selection)[:24]
+            if ref not in offered:
+                offered.add(ref)
+                yield {'candidateRef': ref, **selection, 'rowCount': len(selection['cellKeys'])}
+
+
 def candidates(turn):
     """候选只来自当前所有者的真实成功回执，不复制数据行或按业务名称猜测。"""
     from .adapters.budget_batch import tables, validate, result_ranges
@@ -25,6 +62,10 @@ def candidates(turn):
             continue
         from .empty_sources import candidates as empty_candidates
         result.extend(empty_candidates(capture, receipt))
+        try:
+            result.extend(form_candidates(capture, receipt))
+        except AnalysisError as error:
+            turn.state.setdefault('querySubjectDiagnostics', {})[ref] = error.code
         for step, table, _ in tables(receipt):
             if table.get('disposition') != 'SUCCEEDED':
                 continue
@@ -61,7 +102,8 @@ def candidates(turn):
 
 
 def _selection(candidate):
-    return {key: deepcopy(candidate[key]) for key in ('captureRef', 'stepId', 'batchId', 'resultSetId', 'columnNames', 'rowIndices')
+    from .source_views import SELECTION_FIELDS
+    return {key: deepcopy(candidate[key]) for key in SELECTION_FIELDS
             if key in candidate}
 
 
@@ -80,7 +122,9 @@ def freeze_subject(turn, available, choices):
             invalid = True
             break
         selected = _selection(candidate)
-        if rows is not None:
+        if rows is not None and 'cellKeys' in selected:
+            selected['cellKeys'] = [selected['cellKeys'][i] for i in sorted(set(rows))]
+        elif rows is not None:
             selected['rowIndices'] = sorted(set(rows))
         prior = selections.get(choice['candidateRef'])
         if prior is not None and prior != selected:

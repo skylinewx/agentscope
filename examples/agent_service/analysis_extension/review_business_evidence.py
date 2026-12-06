@@ -4,7 +4,7 @@ from copy import deepcopy
 from .models import AnalysisError
 
 
-WIRE_POLICY = 'BUSINESS_REVIEW_FOUR_SECTIONS_V8'
+WIRE_POLICY = 'BUSINESS_REVIEW_FOUR_SECTIONS_V10'
 
 
 def source_facts(source):

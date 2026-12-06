@@ -31,6 +31,15 @@ def batch_origin_ids(receipt, selection):
     return origins
 
 
+def form_origin_ids(receipt, selection):
+    cells = set(selection.get('cellKeys', []))
+    return {item['originId'] for item in receipt.get('data', {}).get('origins', [])
+            if item.get('sourceType') != 'BATCH_QUERY'
+            and (not selection.get('stepId') or not item.get('stepId') or item['stepId'] == selection['stepId'])
+            and (item.get('runtime') or {}).get('observationId') == selection['observationId']
+            and (not cells or item['runtime'].get('cell') in cells)}
+
+
 def selected_result_sets(receipt, selection=None, result_set=None, *, successful_only=False):
     """Resolve selected native identities once for targets and scope provenance."""
     sets = receipt.get('data', {}).get('resultSets', [])
@@ -40,10 +49,7 @@ def selected_result_sets(receipt, selection=None, result_set=None, *, successful
     if result_set:
         sets = [item for item in sets if item.get('resultSetId') == result_set]
     elif selection and selection.get('observationId') and not selection.get('batchId'):
-        cells = set(selection.get('cellKeys', []))
-        origins = {item['originId'] for item in receipt.get('data', {}).get('origins', [])
-                   if item.get('runtime', {}).get('observationId') == selection['observationId']
-                   and (not cells or item['runtime'].get('cell') in cells)}
+        origins = form_origin_ids(receipt, selection)
         sets = [item for item in sets if any(matches(row, origins)
                                              for row in item.get('rows', []))]
     elif selection and sets:
@@ -51,6 +57,25 @@ def selected_result_sets(receipt, selection=None, result_set=None, *, successful
         sets = [item for item in sets if any(matches(row, origins)
                                            for row in item.get('rows', []))]
     return sets
+
+
+def selected_business_rows(receipt, selection):
+    """Keep the exact rows/columns of a frozen view, together with their native period proof."""
+    sets = receipt.get('data', {}).get('resultSets', [])
+    if selection.get('resultSetId'):
+        sets = [item for item in sets if item['resultSetId'] == selection['resultSetId']]
+        origins = None
+    elif selection.get('batchId'):
+        origins = batch_origin_ids(receipt, selection)
+    elif selection.get('observationId'):
+        origins = form_origin_ids(receipt, selection)
+    else:
+        return
+    for item in sets:
+        rows = [row for row in item.get('rows', [])
+                if origins is None or origins.intersection(row.get('originRefs', []))]
+        if rows or origins is None:
+            yield item, rows
 
 
 def original_request(capture, receipt, selection=None, result_set=None):

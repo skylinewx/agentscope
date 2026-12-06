@@ -21,6 +21,50 @@ from agentscope.tool import ToolResponse
 
 
 class FollowupScopeTest(PresentationCase):
+    def test_a_named_form_resolves_its_metric_without_applying_sibling_form_coordinates(self):
+        from unittest.mock import Mock
+        from analysis_extension.dimension_scopes import inherit
+        term = '维护支出'
+        coordinates = [('管理科目', 'M17'), ('销售科目', 'S09')]
+        choice = [{'baseDataCode': dimension, 'objectCode': value} for dimension, value in coordinates]
+        member = {'dimensionCode': '管理科目', 'baseDataCode': '管理科目', 'objectCode': 'M17', 'label': term}
+        raw = {'data': {'targets': [{'id': 'fee', 'label': term, 'allOf': [
+            {'term': term, 'anyOf': choice}, {'term': '实际数', 'anyOf': []}]}],
+            'resultSets': [{'targetId': 'fee', 'resolvedTerms': [member],
+                            'rows': [{'conditionEvidence': [{**member, 'runtimeHeaders': [term]}]}]}]}}
+        service = Mock()
+        service.store.get_capture.return_value = {'response': {}}
+        service.sources.for_capture.return_value.raw_receipt.return_value = raw
+        def condition(key, label, dimensions):
+            return {'conditionId': key, 'captureRef': 'capture', 'appliesToAllTargets': True,
+                    'draft': {'id': key, 'sourceText': label, 'dimensionHint': dimensions[0][0],
+                              'selector': {'type': 'VALUES', 'members': [label]}, 'targetIds': []},
+                    'bindings': [{'valueDomain': d, 'dimCode': d, 'condition': {'dimCode': d, 'values': [v]}}
+                                 for d, v in dimensions]}
+        records = [condition('multi', term, coordinates), condition('m', term, coordinates[:1]),
+                   condition('s', term, coordinates[1:]), condition('org', '某单位', [('MD_ORG', 'U1')]),
+                   condition('contract', '运维合同', [('合同类型', 'A01')])]
+        draft = {'targets': [{'id': 'fee', 'businessPhrases': [{'text': term}]}]}
+        def applied(forms, explicit=None):
+            request = {'scope': {'formNames': forms}, 'intentDraft': deepcopy(draft), 'question': '查' + term}
+            if explicit:
+                request['intentDraft']['dimensionScopes'] = [deepcopy(explicit)]
+            turn = SimpleNamespace(state={'inheritedDimensionScopes': deepcopy(records)}, service=service)
+            return {s['id'] for s in inherit(turn, request)['intentDraft']['dimensionScopes']}
+        self.assertEqual(applied(['管理费用']), {'org', 'contract'})
+        self.assertEqual(applied(['销售费用'], records[2]['draft']), {'s', 'org', 'contract'})
+        self.assertEqual(applied([]), {r['conditionId'] for r in records})
+        raw['data']['resultSets'][0]['rows'][0]['conditionEvidence'][0]['runtimeHeaders'] = ['其他指标']
+        self.assertEqual(applied(['管理费用']), {r['conditionId'] for r in records})
+
+    def test_form_title_cannot_create_a_second_unmentioned_task_condition(self):
+        from analysis_extension.scope_changes import merge_intent
+        declared = {'form': '差旅费用', 'task': '差旅费用'}
+        context = {'mode': 'NEW'}
+        self.assertEqual({'form':'差旅费用'}, merge_intent({'request':'查《差旅费用》中的两项开支'}, context, declared))
+        self.assertEqual(declared, merge_intent({'request':'在差旅费用任务的《差旅费用》里查数'}, context, declared))
+        self.assertEqual(declared, merge_intent({'request':'任务和表样同名，都是《差旅费用》'}, context, declared))
+
     def test_followup_cell_selectors_load_their_shared_capture_once(self):
         from unittest.mock import patch
         from analysis_extension.followup_scope import _tables
@@ -144,6 +188,39 @@ class FollowupScopeTest(PresentationCase):
         self.assertEqual(sum(Decimal(fact['value']) for fact in artifact['facts']), Decimal('-18660.23'))
         remember_subject(self.turn, {'status': 'READY', 'analysisRef': result['analysisRef']})
         self.assertEqual(self.turn.state['resolvedSubjectScope']['selections'][0]['rowIndices'], [9, 10])
+
+    async def test_delivered_form_cells_replace_earlier_batch_scope(self):
+        from analysis_fixtures import saved_fixture
+        from analysis_extension.source_views import directory, followup_directory
+
+        ref, selections, scope = saved_fixture(self.store, values=('180', '260'))
+        scope.pop('population')
+        scope.update(members=['object-0'], referenceMembers=['object-1'])
+        selections[0]['observationId'] = 'observation-0'
+        self.state['followupContext'] = {'mode': 'NEW'}
+        built = await self.service.build([ref], selections, scope, [], 'selected-form-cells')
+        self.state['followupContext'] = {'mode': 'CONTINUE'}
+        remember_subject(self.turn, {'status': 'READY', 'analysisRef': built['analysisRef']})
+        scope = self.state['resolvedSubjectScope']
+        self.assertEqual([(s['captureRef'], s['observationId'], s['cellKeys']) for s in scope['selections']],
+                         [(ref, 'observation-0', ['2:1'])])
+        current = self.state['activeBusinessContextRef']
+        sources = directory(self.turn, context_refs=[current])
+        self.assertEqual(sources['total'], 1)
+        self.assertEqual(sources['sources'][0]['rowCount'], 1)
+        old = self.state['businessContexts'][-1]['subjectScope']
+        old['selections'] = deepcopy(self.previous['resolvedSubjectScope']['selections'])
+        restored = directory(self.turn, context_refs=[current])
+        self.assertEqual(restored['sources'], sources['sources'])
+        self.state['request'] = '刚才这笔预计中，哪个分项金额最大？'
+        previous = self.previous['businessContexts'][-1]
+        self.state['businessContexts'] = [previous, self.state['businessContexts'][-1]]
+        for selection in (None, [current]):
+            with self.subTest(selection=selection):
+                result = followup_directory(self.turn, None, 0, 6, selection)
+                self.assertIn(built['analysisRef'], result['markdown'])
+        earlier = followup_directory(self.turn, None, 0, 6, [previous['contextRef']])
+        self.assertNotIn(built['analysisRef'], earlier['markdown'])
 
     async def test_legacy_reference_members_do_not_become_next_subject(self):
         scope = {'label': '当前亏损单位', 'selectionReason': '其余作为参照', 'memberDimension': 'MD_ORG',

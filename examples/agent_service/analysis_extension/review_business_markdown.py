@@ -7,6 +7,7 @@ import re
 
 from .budget_dimensions import dimension_labels
 from .business_tables import STATES, escape, measure_label, member_label, period_label
+from .dimension_display import hidden_dimensions, visible_title
 from .review_aliases import replace_references
 from .review_periods import period_labels
 from .review_business_evidence import source_facts, source_entities, review_runs, output_business_fields
@@ -177,10 +178,10 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
     def heading(key, depth):
         lines.extend(['', '#' * min(depth, 6) + ' ' + LABELS.get(str(key), str(key)), ''])
 
-    def scalar(item, typed=False):
+    def scalar(item, typed=False, resolve_reference=True):
         if item is None: return 'null（来源空值）'
         if isinstance(item, str):
-            if item in locations:
+            if resolve_reference and item in locations:
                 return escape(locations[item])
             display = escape(_json(item) if typed else item)
             period = period_label(item)
@@ -237,8 +238,25 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
                   [[str(offset + i + 1), *[scalar(row[key],True) if key in row else '（字段不存在）' for key in columns]]
                    for i, row in enumerate(flat)])
 
-    def facts(items, depth):
+    def facts(items, depth, source_context=None):
         nonlocal table_index
+        if value.get('reviewStage') != 'CALCULATION':
+            projected = []
+            for fact in items:
+                hidden = hidden_dimensions(fact) | hidden_dimensions(source_context or {})
+                if hidden:
+                    row = {**fact, 'formContext': {'hiddenDimensionCodes': hidden}}
+                    row['title'] = visible_title(row)
+                    row.pop('headers', None)
+                    for field in ('dimensions', 'dimensionNames'):
+                        if isinstance(row.get(field), dict):
+                            row[field] = {code: name for code, name in row[field].items() if code not in hidden}
+                    if 'DATATIME' in hidden:
+                        for field in ('dataPeriod','period','executionPeriod','selectionDataPeriod','periodExpression'):
+                            row.pop(field, None)
+                    fact = row
+                projected.append(fact)
+            items = projected
         def mapping(fact,key):
             return fact.get(key) if isinstance(fact.get(key),dict) else {}
         def dimension_display(fact, key, include_code=False):
@@ -414,6 +432,17 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
 
     def business_scope(item):
         if not isinstance(item,dict): return item
+        hidden = hidden_dimensions(item)
+        if hidden and value.get('reviewStage') != 'CALCULATION':
+            item = dict(item)
+            for key in ('effectiveDimensions', 'fixedDimValMap'):
+                if isinstance(item.get(key), dict):
+                    item[key] = {code: member for code, member in item[key].items() if code not in hidden}
+            if isinstance(item.get('grain'), list):
+                item['grain'] = [dim for dim in item['grain'] if dim not in hidden]
+            if 'DATATIME' in hidden:
+                for key in ('period', 'executionPeriod', 'dataPeriodSelection'):
+                    item.pop(key, None)
         # Retain selected and excluded business rows and real aggregation rules;
         # omit repeated column schemas and transport receipts.
         return {key:child for key,child in item.items() if key in (
@@ -503,7 +532,7 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
              '、'.join(locations[ref] for ref in o.get('formulaRefs', []) if ref in locations)
              or ('已采用空结果' if o.get('empty') else '来源边界' if o.get('boundaryRefs')
                  else '仅供探索' if o.get('exploratory') else '')] for o in objectives])
-        lines.extend(['依据用户原问核对各对象。构成引用该对象的来源公式结果，确认的来源边界按实际材料说明。', ''])
+        lines.extend(['coverage 的 objective 填本表编号。已展示构成时，evidenceRefs 从同一行的“可核对的材料”选择实际位置；遗漏构成如实标记 MISSING。', ''])
     elif material_choices:
         heading('AI 本次选择的分析材料', 3)
         roles = {'PRIMARY': '主体', 'REFERENCE': '对照', 'STRUCTURE': '结构依据'}
@@ -526,6 +555,8 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
         part = value['metadataPartition']
         lines.extend([f"本次为元数据审核第 {part['index']} / {part['count']} 段；完整数值结果仍在下方。其他段的定义未重复列出，不代表不存在。",''])
     confirmed = business_conditions(value.get('queryIntent') or (value.get('computationIntent') or {}).get('queryIntent'))
+    if value.get('attainmentBasis'):
+        section('同口径表列预算、实际及完成率', value['attainmentBasis'], 3)
     if confirmed: section('已确认的业务条件',confirmed,3)
     prior = business_conditions(value.get('previousQueryIntent'))
     if prior and prior != confirmed: section('前轮已确认条件（是否继续适用以本轮要求为准）',prior,3)
@@ -579,6 +610,10 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
         if context: section('本轮继承的查询条件与结果范围',context,3)
 
     heading('二、查询结果与实际输入', 2)
+    if value.get('comparedSourceForms'):
+        lines.append('同一次取数回执中，参与比较的金额分别来自以下业务表。')
+        table(['预算任务', '业务表'], [[escape(row['taskName']), escape(row['formName'])]
+                                 for row in value['comparedSourceForms']])
     if value.get('reportSourceTables'):
         lines.append('下表是本报告来源记录中的名称，可用来核对正文标注的取数口径。')
         table(['预算任务', '业务表'], [[escape(row.get('taskName') or ''), escape(row.get('formName') or '')]
@@ -588,9 +623,10 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
         if source.get('businessTables'): section('查询结果',source['businessTables'],3)
         else:
             for context, group in groupby(source_facts(source),lambda f:f.get('contextRef') or f.get('sourceContextId')):
-                background=business_scope((source.get('contexts') or {}).get(context,{}))
+                source_context = (source.get('contexts') or {}).get(context,{})
+                background=business_scope(source_context)
                 if background: section('本表查询口径',background,3)
-                facts(list(group),3)
+                facts(list(group),3,source_context)
         for actual in source.get('executionScopes',[]):
             background=business_scope(actual)
             if isinstance(background, dict) and 'period' in background and 'executionPeriod' not in background:
@@ -710,8 +746,8 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
         if records_in:
             lines.extend(['脚本字段说明：value 为来源原值，数值字符串按原始精度保留；dimensions 为维度编码，dimensionNames 为名称；'
                           'period 为实际数据时期；headers 为来源标题，unit 为来源单位。缺失字段与来源空值按实际输入区分。',''])
-        extras=[]
-        extra_positions=[]
+        supplemental_fields = {}
+        supplemental_rows = []
         label_separator = None
         if records_in and all(isinstance(record.get('label'), str) and record.get('headers')
                               and all(isinstance(part, str) for part in record['headers']) for record in records_in):
@@ -728,19 +764,28 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
             for field in ('dimensions','dimensionNames'):
                 if field in record and not record[field]: extra[field]=record[field]
             if extra:
-                extras.append({'来源数据行':record.get('ref'),**extra})
-                extra_positions.append(record_index)
-        if extras:
-            # Collapse repeated supplemental descriptions, never source rows.
-            # Input positions keep correlation with the exact code input order.
-            extra_groups=OrderedDict()
-            for record_index,extra in zip(extra_positions,extras):
-                fields={k:v for k,v in extra.items() if k!='来源数据行'}
-                extra_groups.setdefault(_json(fields),(fields,[]))[1].append(record_index)
-            if len(extra_groups)<len(extras):
-                section('脚本输入的附加业务数据',[
-                    {'适用输入行':row_ranges(positions),**fields} for fields,positions in extra_groups.values()],3)
-            else: section('脚本输入的附加业务数据',extras,3)
+                supplemental_rows.append({'适用输入行':record_index, **extra})
+            for key, child in extra.items():
+                # A field can be shared by many inputs whose other fields differ.
+                # Preserve types and every original occurrence, including explicit nulls.
+                groups = supplemental_fields.setdefault(key, {})
+                groups.setdefault(_json(child), (child, []))[1].append(record_index)
+        if supplemental_fields:
+            heading('脚本输入的附加业务数据', 3)
+            lines.append('适用输入行沿用本段脚本的原输入行号。某字段未列到的行表示（字段不存在）。')
+            if not same_values:
+                unlisted = [[str(i), scalar(row['ref'])] for i, row in zip(positions, records_in)
+                            if row.get('ref') and not any(k in row for k in ('value','dimensions','headers','data','rows'))]
+                if unlisted:
+                    table(['输入次序','来源数据行'], unlisted)
+            flattened = [_flat(row) for row in supplemental_rows]
+            if all(row.keys() == flattened[0].keys()
+                   and all(not isinstance(v, (dict, list)) for v in row.values()) for row in flattened):
+                records(flattened, 4)
+            else:
+                for key, groups in supplemental_fields.items():
+                    table(['适用输入行', field_label(key)],
+                          [[row_ranges(indices), scalar(child, True, resolve_reference=False)] for child, indices in groups.values()])
 
     heading('三、计算过程',2)
     if runs:
@@ -754,10 +799,35 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
     else:
         lines.extend(['本阶段没有待审 Python 脚本。使用来源查询结果及已执行的计算结果。',''])
     for item in derived:
+        if isinstance(item, dict) and (proof := item.get('allocationEvidence')):
+            scope = '、'.join((proof.get('memberNames') or {}).values()) or '、'.join(proof.get('annualScopes', {}))
+            lines.extend([f"分月计划「{escape(item.get('label') or '')}」实际核验了 {proof.get('annualMembers')} 个年度项目（{escape(scope)}），"
+                          f"{proof.get('monthlyPositions')} 个分项月值，历史来源 {proof.get('historyPositions')} 个分项月值，"
+                          f"固定安排覆盖 {proof.get('fixedRuleMembers')} 项，分月编制精度为 {proof.get('places', 2)} 位。"
+                          "正文中的月合计和两版差额均应按已交付月表的金额核对。历史实际、年化估算、月均和比例各用自己的精度。", ''])
+            if comparison := proof.get('comparison'):
+                heading('两版分月方案的差额（本版减历史版）', 4)
+                lines.extend([f"两版已按相同年度额度和分项核对 {comparison.get('positions')} 个分项月值。"
+                              + ('历史版按原口径重建' if comparison.get('baselineOrigin') == 'RECONSTRUCTED' else '历史版取自已交付的月表')
+                              + f"（{comparison.get('analysisRef')}）。", ''])
+                members = comparison.get('memberOrder', [])
+                names = proof.get('memberNames') or {}
+                if monthly := comparison.get('monthlyChanges'):
+                    table(['月份', '历史版合计', '本版合计', '合计差额',
+                           *[str(names.get(m, m)) + '差额' for m in members]],
+                          [[r['period'], r['previous'], r['current'], r['difference'], *r['memberDifferences']] for r in monthly])
+                    section('合计差额绝对值最大的月份', comparison['largestMonthlyChanges'], 4)
+                section('单个分项单月的最大差额', comparison.get('largestChanges', []), 4)
         if isinstance(item,dict) and item.get('operator') and item.get('operator') != 'PYTHON':
             rules={k:item[k] for k in ('label','operator','formula','expression','parameters','rule') if k in item}
             section('程序执行的计算规则',rules,3)
             if item.get('inputRefs'): section('inputRefs',item['inputRefs'],4)
+    if components := evidence.get('referencedComponents'):
+        heading('本轮沿用的已交付分项', 3)
+        section('来源、合计及业务坐标', {k: v for k, v in components.items() if k != 'items'}, 4)
+        table(['直接分项', '来源金额', '单位', '取数状态'], [
+            [row['name'], row['value'], row['unit'], row['state']] for row in components['items']])
+        lines.extend(['这些分项来自本轮选中的同口径结果，可核对金额、排序和并列。额外查询失败只影响该次补查。', ''])
     for calculation in evidence.get('referencedCalculations',[]):
         section('精确计算工具的实际输入、运算和结果',output_business_fields(calculation),3)
     for run in runs:
@@ -772,6 +842,7 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
     for index,item in enumerate(outputs,1):
         if not isinstance(item,dict): section(f'结果 {index}',item,3); continue
         result=output_business_fields(item)
+        result.pop('allocationEvidence', None)  # The aligned plan and its comparison are printed above.
         rows, columns = result.get('rows'), result.get('columns')
         if (result.get('outputKind') in ('TABLE', 'CHART_DATA') and columns and rows
                 and all(isinstance(row, dict) and isinstance(row.get('values'), dict) for row in rows)):
@@ -805,9 +876,10 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
                                   for row in review['issues']]
         section('已有计算审查结论',summary,3)
     if value.get('documentTrends'):
-        heading('时期折线图', 3)
+        heading('时期图表' if any(item.get('comparison') for item in value['documentTrends']) else '时期折线图', 3)
         table(['指标', '时期', '期数', '序列数', '核对状态'], [
-            [escape(item['metric'] + ('（'+item['unit']+'）' if item['unit'] else '')),
+            [escape(item['metric'] + ('（'+item['unit']+'）' if item['unit'] else '')
+                    + (' · '+item['comparison'] if item.get('comparison') else '')),
              escape(item['from']+'至'+item['to']), str(item['periods']), str(item['series']),
              '实际图形已核对' if item['measured'] else '已绑定，未实测']
             for item in value['documentTrends']])

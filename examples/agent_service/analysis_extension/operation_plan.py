@@ -37,7 +37,8 @@ def merge_operations(base, supplied, work_plan, fact_refs=()):
     roots = [operation['id'] for operation in supplied]
     roots += [operation_id(ref) for task in work_plan if task.get('kind') == 'COMPUTATION'
               for ref in task.get('refs', [])]
-    roots += [name for name in operations if previous_results.get('derived_' + name, {}).get('calculationValidation') == 'PASS']
+    roots += [name for name in operations if name not in base.get('supersededPreparedChecks', ())
+              and previous_results.get('derived_' + name, {}).get('calculationValidation') == 'PASS']
     ordered, complete, visiting = [], set(), []
 
     def visit(name):

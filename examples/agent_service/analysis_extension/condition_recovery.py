@@ -50,7 +50,13 @@ async def run(capture, agent, input_kwargs, next_handler):
             return None, None
         record = capture.store.get_capture(capture.owner, ref)
         adapter = capture.sources.for_capture(record)
-        return record, adapter.raw_receipt(record['response'])
+        try:
+            return record, adapter.raw_receipt(record['response'])
+        except AnalysisError as exc:
+            if exc.code != 'RECEIPT_UNAVAILABLE':
+                raise
+            # A transport/tool error has no authorized scope-recovery descriptor.
+            return record, None
     record, receipt = saved(first)
     descriptor = scope_recovery(receipt)
     if not descriptor or record.get('originalToolName') != 'execute_budget_query':
@@ -66,6 +72,7 @@ async def run(capture, agent, input_kwargs, next_handler):
             raise AnalysisError('CONDITION_RECOVERY_CYCLE', '历史条件恢复没有前进，已停止重复查询。')
         previous_tier = descriptor['tier']
         events, later, all_recoverable = [], None, True
+        missing_receipts = []
         next_receipt = None
         for request in plans(initial, descriptor):
             if 'groups' in descriptor:
@@ -85,6 +92,8 @@ async def run(capture, agent, input_kwargs, next_handler):
             branch, result = saved(response)
             if branch:
                 probes.append(branch['captureRef'])
+            if not result:
+                missing_receipts.append(response)
             next_plan = scope_recovery(result)
             if next_plan:
                 if later is not None and later != next_plan:
@@ -96,7 +105,13 @@ async def run(capture, agent, input_kwargs, next_handler):
         if all_recoverable and later:
             descriptor, plan_receipt = later, next_receipt
             continue
-        if len(events) == 1:
+        if missing_receipts:
+            from agentscope.message import ToolResultState
+            response = missing_receipts[0].model_copy(deep=True)
+            response.state = ToolResultState.ERROR
+            response.content = [block for event in events for block in event.content]
+            response.metadata['analysisCaptureRefs'] = [ref for e in events if (ref := e.metadata.get('analysisCaptureRef'))]
+        elif len(events) == 1:
             response = events[0]
         else:
             from .query_continuation import combined_response
@@ -104,6 +119,6 @@ async def run(capture, agent, input_kwargs, next_handler):
                                          'CONDITION_FRONTIER_COMPLETED', kind='CONDITIONS')
         # Diagnostic attempts are retained server-side, not appended to audit AI material.
         response.metadata['conditionExecution'] = {'tier': previous_tier, 'branchCount': len(events),
-                                                  'attemptCaptureRefs': probes, 'frontierComplete': True}
+                                                  'attemptCaptureRefs': probes, 'frontierComplete': not missing_receipts}
         yield response
         return

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from agentscope.model import ChatUsage
+from agentscope.message import AssistantMsg, Usage
 from copy import deepcopy
 from analysis_extension.models import AnalysisError
 from analysis_extension.review_control import call_review_model, progress, reserve_review
@@ -24,11 +25,115 @@ class ReviewTelemetryTests(PresentationCase):
             return_value=SimpleNamespace(content=content, usage=usage))),
             state=SimpleNamespace(context=[], reply_id='reply'))
 
+    async def test_reviewer_can_only_name_objectives_in_its_frozen_stage(self):
+        from jsonschema import validate, ValidationError
+        from analysis_extension.review_request import make_review_request
+        base = {'facts': [{'factId': 'september', 'recordTable': '管理费用', 'value': '3660', 'unit': '元'}]}
+        row = {'requirement': '核对九月差额', 'status': 'COVERED', 'location': '九月', 'evidenceRefs': ['表1第1行']}
+        for stage, numbers in [('CALCULATION', []), ('FINAL_BUSINESS', [3, 13])]:
+            with self.subTest(stage=stage):
+                material = {**base, 'reviewStage': stage,
+                            'objectiveCoverage': [{'number': n, 'capability': 'VALUES', 'role': 'PRIMARY',
+                                                   'formulaRefs': [], 'valueRefs': []} for n in numbers]}
+                request = make_review_request(material)
+                valid_row = {**row, 'objective': 13} if numbers else dict(row)
+                good = {'issues': [], 'coverage': [valid_row]}
+                agent = self.model(good)
+                result = await _model_review(agent, REVIEW_PROMPT, request)
+                self.assertEqual(result['coverage'][0]['evidenceRefs'], ['september'])
+                transport = agent.model.generate_structured_output.call_args.kwargs['structured_model']
+                validate(good, transport)
+                validate({'issues': [], 'coverage': [row]}, transport)
+                with self.assertRaises(ValidationError):
+                    validate({'issues': [], 'coverage': [{**row, 'objective': 1}]}, transport)
+                self.assertEqual(request.material, material)
+
+    async def test_reviewer_adds_missing_objectives_without_losing_earlier_findings(self):
+        from jsonschema import validate
+        from analysis_extension.review_coverage import validate_coverage
+        from analysis_extension.review_output import correction_for, correction_request, corrected_verdict, output_correction
+        from analysis_extension.review_request import ReviewRequest
+        from analysis_extension.turn_completion import ANALYSIS_REVIEW_SCHEMA
+        count = 20
+        material = {'objectiveCoverage':[{'number':n,'capability':'DATA_COMPOSITION','formulaRefs':[f'r{n}']} for n in range(1,count+1)],
+                    'derived':[{'derivedId':f'r{n}'} for n in range(1,count+1)]}
+        def row(n):
+            return {'objective':n,'requirement':'费用构成','status':'COVERED','location':'明细','evidenceRefs':[f'r{n}']}
+        original = {'coverage':[row(n) for n in range(1,13)], 'issues':[]}
+        req = ReviewRequest(material, {}, '完整报告正文', {f'结果{n}':f'r{n}' for n in range(1,count+1)})
+        with self.assertRaises(AnalysisError) as caught:
+            validate_coverage(original, material)
+        caught.exception.wire_verdict = original
+        token = output_correction.set(correction_for(caught.exception, {}, None))
+        try:
+            body, schema = correction_request(req, ANALYSIS_REVIEW_SCHEMA)
+            self.assertIn('完整报告正文', body)
+            addition = {str(n):{k:v for k,v in row(n).items() if k!='objective'} for n in range(13,21)}
+            answer = {'objectives':addition, 'issues':[]}
+            validate(answer, schema)
+            merged = corrected_verdict(answer, req)
+            validate(merged, ANALYSIS_REVIEW_SCHEMA)
+            validate_coverage(merged, material)
+            self.assertEqual(merged['coverage'], [row(n) for n in range(1,count+1)])
+            addition['20']['status'] = 'MISSING'
+            with self.assertRaises(AnalysisError):
+                validate_coverage(corrected_verdict(answer, req), material)
+            with self.assertRaises(AnalysisError) as reset:
+                corrected_verdict({'reassess':True},req)
+            self.assertTrue(reset.exception.requires_full_review)
+        finally:
+            output_correction.reset(token)
+
+    def test_corrects_all_objective_and_source_locations_in_one_review(self):
+        from jsonschema import validate, ValidationError
+        from analysis_extension.review_request import ReviewRequest
+        from analysis_extension.review_coverage import validate_coverage
+        from analysis_extension.review_output import correction_for, correction_request, corrected_verdict, output_correction
+        from analysis_extension.turn_completion import ANALYSIS_REVIEW_SCHEMA
+
+        numbers = [1, 2, 3]
+        facts = [f'fact_{i}' for i in range(12)]
+        locations = {f'表1第{i+1}行': ref for i, ref in enumerate(facts)}
+        locations.update({f'结果{n}': f'structure_{n}' for n in numbers})
+        material = {'facts': [{'factId': ref} for ref in facts],
+                    'derived': [{'derivedId': f'structure_{n}'} for n in numbers],
+                    'objectiveCoverage': [{'number': n, 'capability': 'DATA_COMPOSITION',
+                                           'formulaRefs': [f'structure_{n}']} for n in numbers]}
+        request = ReviewRequest(material, {}, '年度额度与逐月历史', locations)
+        base = {'requirement': '核对来源', 'location': '费用表', 'status': 'COVERED'}
+        wire = {'issues': [], 'coverage': [
+            {**base, 'objective': 1, 'evidenceRefs': list(locations)[:12]},
+            {**base, 'objective': 2, 'evidenceRefs': ['表1第1行', '未知构成']},
+            {**base, 'evidenceRefs': ['表1第2行', '未知表行']}]}
+        with self.assertRaises(AnalysisError) as caught:
+            validate_coverage(request.restore_verdict(wire), material)
+        caught.exception.wire_verdict = wire
+        token = output_correction.set(correction_for(caught.exception, {}, None))
+        try:
+            _, schema = correction_request(request, ANALYSIS_REVIEW_SCHEMA)
+            response = {'repairs': {'0': [13], '1': [14], '2': []},
+                        'objectives': {'3': {**base, 'status': 'SOURCE_LIMITED', 'evidenceRefs': []}}, 'issues': []}
+            validate(response, schema)
+            with self.assertRaises(ValidationError):
+                validate({**response, 'repairs': {**response['repairs'], '1': [13]}}, schema)
+            result = request.restore_verdict(corrected_verdict(response, request))
+            validate(result, ANALYSIS_REVIEW_SCHEMA)
+            validate_coverage(result, material)
+            self.assertEqual(result['coverage'][0]['evidenceRefs'], [*facts[:11], 'structure_1'])
+            self.assertEqual(result['coverage'][1]['evidenceRefs'], [facts[0], 'structure_2'])
+            self.assertEqual(result['coverage'][2]['evidenceRefs'], [facts[1]])
+            self.assertEqual(result['coverage'][3]['status'], 'SOURCE_LIMITED')
+            self.assertEqual(wire['coverage'][1]['evidenceRefs'][-1], '未知构成')
+        finally:
+            output_correction.reset(token)
+
     async def test_records_actual_usage_without_guessing_network_or_first_response(self):
         turn = self.turn()
         verdict = {'issues': [], 'coverage': [{'requirement': '本阶段核对', 'status': 'COVERED', 'location': '材料', 'evidenceRefs': []}]}
         agent = self.model(verdict, ChatUsage(123, 9, .01, cache_input_tokens=100,
                                                     metadata={'private': 'do not expose'}))
+        reply = AssistantMsg('reviewer', [], id='reply')
+        agent.state.context.append(reply)
         result = await call_review_model(turn, lambda: _model_review(agent, REVIEW_PROMPT, '{}'),
             phase='DOCUMENT', input_chars=2, round_started=time.perf_counter())
         self.assertEqual(result, verdict)
@@ -39,6 +144,10 @@ class ReviewTelemetryTests(PresentationCase):
         self.assertNotIn('private', str(call))
         self.assertIsNone(call['firstResponseMs'])
         self.assertEqual(call['networkTiming'], 'UNKNOWN')
+        self.assertEqual(reply.usage, Usage(input_tokens=123, output_tokens=9, cache_input_tokens=100))
+        await call_review_model(turn, lambda: _model_review(agent, REVIEW_PROMPT, '{}'),
+            phase='DOCUMENT', input_chars=2, round_started=time.perf_counter())
+        self.assertEqual(reply.usage, Usage(input_tokens=246, output_tokens=18, cache_input_tokens=200))
 
     async def test_review_output_exhaustion_keeps_report_and_releases_the_business_round(self):
         turn = self.turn()

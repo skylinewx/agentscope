@@ -2,6 +2,21 @@
 from ..models import AnalysisError
 
 
+def template_scenario(source):
+    """Return the confirmed value scenario for a budget-cell anchor (never the template's value)."""
+    proof = source.get('scenarioFallback') or {}
+    scene = proof.get('toValue')
+    if (proof.get('kind') == 'BUDGET_CELL_SCENARIO_OVERRIDE' and proof.get('dimensionCode') == 'MD_SCENE'
+            and proof.get('fromValue') == 'BUDGET' and isinstance(scene, str) and scene.strip() and scene != 'BUDGET'):
+        return scene
+    return None
+
+
+def formula_boundary(source):
+    # Older summary-only receipts may lack the actual destination of the override.
+    return bool(source.get('scenarioFallback')) and template_scenario(source) is None
+
+
 def validate_origin(origin):
     proof = origin.get('scenarioFallback')
     if proof is None:

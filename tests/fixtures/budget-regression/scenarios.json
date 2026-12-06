@@ -101,6 +101,23 @@
   },
   "additional": [
     {
+      "id": "CHECK-FEE-ALLOCATION-SOURCES",
+      "origin": "supplemental",
+      "execution": "one-session-in-order",
+      "turns": [
+        {
+          "id": "NAMED-05",
+          "question": "给上海久其编一版 2027 年通讯费及入网费月度预算建议。《管理费用》这七项分别是移动电话费、固定电话费、宽带费、集团专线费、医保专线费、车务终端定位费、报警联网费。先查各项 2027 年预算额度，再分别按各项 2025 年全年的实际月度占比拆成 1—12 月整元，给我七项费用的完整月表。",
+          "rules": ["QUERY-COMPARISON"]
+        },
+        {
+          "id": "NAMED-06",
+          "question": "还是上海久其《管理费用》的这七项和 2027 年的年度额度，再给我一版完整月表。集团专线费 1—3 月一条、4—12 月两条，每条单价相同。报警联网费在 6 月和 12 月各确认一半。移动电话费、固定电话费、宽带费、医保专线费、车务终端定位费分别按自己 2026 年前 11 个月的实际支出拆，12 月权重用各自前 11 个月的月均支出。金额按整元。跟历史版比，绝对变动最大的是哪一项、哪个月，差多少元？",
+          "rules": ["QUERY-COMPARISON"]
+        }
+      ]
+    },
+    {
       "id": "ADDED-SCENARIOS",
       "origin": "additional",
       "execution": "one-session-in-order",
@@ -360,6 +377,62 @@
           "question": "对比一下久其集团2026年利润表的营业收入、营业利润和净利润预算。",
           "rules": ["QUERY-COMPARISON", "TARGET-DISCOVERY"]
         }
+      ]
+    },
+    {
+      "id": "USER-FORECAST-DATA",
+      "origin": "user-session-20261129",
+      "execution": "one-session-in-order",
+      "turns": [
+        {"id":"FORECAST-01","question":"上海久其管理费用里的通讯费及入网费，2026 年全年预计要花多少？","rules":["TARGET-DISCOVERY"]},
+        {"id":"FORECAST-02","question":"这笔数据具体包括哪些费用？","rules":["FORMULA-ARITHMETIC","FORMULA-DISPLAY"]},
+        {"id":"FORECAST-03","question":"看一下这项费用 2026 年 1—11 月的执行情况。预算多少，实际花了多少？给我一个累计数，再画一张逐月对比图。","rules":["QUERY-COMPARISON"]},
+        {"id":"FORECAST-04","question":"哪个月超预算最多？把那个月的费用明细展开看看，主要是哪一项超了？它的预算和实际分别是多少？","rules":["QUERY-COMPARISON"]},
+        {"id":"FORECAST-05","question":"现在要编上海久其 2027 年的月度预算。先查通讯费及入网费各分项的年度额度，再按各项费用在 2025 年全年的实际支出节奏，给我一版 1—12 月的建议数","rules":["QUERY-COMPARISON"]},
+        {"id":"FORECAST-06","question":"再给我一版你的建议。假设 2027 年集团专线从 4 月起由 1 条增到 2 条，每条单价相同。报警联网费改为半年结算，6 月和 12 月各确认一半。其余项目你结合 2026 年前 11 个月的实际支出来判断。按同一套年度额度拆到各月，再告诉我和历史版差别最大的地方。","rules":["QUERY-COMPARISON"]}
+      ]
+    },
+    {
+      "id": "USER-FORECAST-EXPLICIT",
+      "origin": "user-session-20261129",
+      "execution": "one-session-in-order",
+      "turns": [
+        {"id":"EXPLICIT-01","question":"上海久其管理费用里的通讯费及入网费，2026 年全年预计要花多少？","rules":["TARGET-DISCOVERY"]},
+        {"id":"EXPLICIT-02","question":"这笔预计具体包括哪些费用？","rules":["FORMULA-ARITHMETIC","FORMULA-DISPLAY"]},
+        {"id":"SWITCH-BUDGET","question":"改看同一单位、同一年这项费用的预算数，全年合计是多少？","rules":["QUERY-COMPARISON"]}
+      ]
+    },
+    {
+      "id": "USER-FORECAST-SHORT",
+      "origin": "user-session-20261129",
+      "execution": "one-session-in-order",
+      "turns": [
+        {"id":"SHORT-01","question":"上海久其 2026 年的通讯费及入网费的预计数是多少","rules":["TARGET-DISCOVERY"]}
+      ]
+    },
+    {
+      "id": "SCOPE-REVISIT",
+      "origin": "codex-added-boundary-20261129",
+      "execution": "one-session-in-order",
+      "turns": [
+        {"id":"SCOPE-02","question":"查询久其集团 2026 年二级单位的利润表净利润预算，按从大到小排列。","rules":["QUERY-FULL-SORT"]},
+        {"id":"SCOPE-ALL","question":"查询全公司所有单位的26年净利润预算，并降序排列","rules":["QUERY-FULL-SORT"]},
+        {"id":"SCOPE-LAST","question":"按板块口径对数据进行分析","rules":["GROUP-ATTRIBUTE"]},
+        {"id":"SCOPE-BACK","question":"回到前面那 11 家二级单位，按板块分析它们的净利润预算。","rules":["GROUP-ATTRIBUTE"]}
+      ]
+    },
+    {
+      "id": "USER-MONTHLY-ALLOCATION",
+      "origin": "user-session-20261127",
+      "execution": "one-session-in-order",
+      "purpose": "同一会话验证年度取值、构成、实际数、逐月对比及两版预算分解建议。",
+      "turns": [
+        {"id":"MONTHLY-01","question":"上海久其 2026 年管理费用里的通讯费及入网费，全年预算是多少","rules":["TARGET-DISCOVERY"]},
+        {"id":"MONTHLY-02","question":"这笔预算具体包括哪些费用？","rules":["FORMULA-ARITHMETIC","FORMULA-DISPLAY"]},
+        {"id":"MONTHLY-03","question":"看一下这项费用 2026 年 1—11 月的执行情况。预算多少，实际花了多少？给我一个累计数，再画一张逐月对比图。","rules":["QUERY-COMPARISON"]},
+        {"id":"MONTHLY-04","question":"哪个月超预算最多？把那个月的费用明细展开看看，主要是哪一项超了？它的预算和实际分别是多少？","rules":["QUERY-COMPARISON"]},
+        {"id":"MONTHLY-05","question":"现在要编上海久其 2027 年的月度预算。先查通讯费及入网费各分项的年度额度，再按各项费用在 2025 年全年的实际支出节奏，给我一版 1—12 月的建议数","rules":["QUERY-COMPARISON"]},
+        {"id":"MONTHLY-06","question":"再给我一版你的建议。假设 2027 年集团专线从 4 月起由 1 条增到 2 条，每条单价相同。报警联网费改为半年结算，6 月和 12 月各确认一半。其余项目你结合 2026 年前 11 个月的实际支出来判断。按同一套年度额度拆到各月，再告诉我和历史版差别最大的地方。","rules":["QUERY-COMPARISON"]}
       ]
     },
     {

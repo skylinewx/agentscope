@@ -25,6 +25,37 @@ def query_turn(rows):
 
 
 class QueryDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_budget_source_keeps_requery_action_through_publish_recovery(self):
+        from analysis_extension.middleware import AnalysisMiddleware
+        from analysis_extension.publication import recovery_details
+        host = NS(service=NS(owner='owner', store=NS(get_capture=Mock(return_value={}))),
+                  _call_readonly_source=AsyncMock(return_value=([], {'code': 'QUERY_SOURCE_NOT_CURRENT'})))
+        task = {'toolName': 'validate_evidence', 'sourceCaptureRef': 'capture', 'contextId': 'context',
+                'querySessionId': 'session', 'executionId': 'execution', 'evidenceIds': ['receipt'], 'action': 'verify'}
+        with self.assertRaises(AnalysisError) as error:
+            await AnalysisMiddleware._verify_sources(host, None, None, [task])
+        recovery = recovery_details(error.exception.code, error.exception.details)
+        self.assertTrue(recovery['requiresBuild'])
+        self.assertEqual(recovery['nextAction'], 'REBUILD_WITH_CURRENT_SOURCE')
+
+    async def test_expired_receipt_uses_source_recovery_only_if_turn_allows_queries(self):
+        from analysis_extension.middleware import AnalysisMiddleware
+        from analysis_extension.publication import recovery_details
+        native_error = {'code': 'QUERY_CONTEXT_EXPIRED', 'recoveryAction': 'RESTART_CONTEXT'}
+        host = NS(service=NS(owner='owner', store=NS(get_capture=Mock(return_value={}))),
+                  _call_readonly_source=AsyncMock(return_value=([], native_error)))
+        task = {'toolName': 'validate_evidence', 'sourceCaptureRef': 'capture', 'contextId': 'context',
+                'querySessionId': 'session', 'executionId': 'execution', 'evidenceIds': ['receipt'], 'action': 'verify'}
+        with self.assertRaises(AnalysisError) as error:
+            await AnalysisMiddleware._verify_sources(host, None, None, [task])
+        for source_queries, action in ((True, 'REBUILD_WITH_CURRENT_SOURCE'), (False, 'HOST_CLOSEOUT')):
+            with self.subTest(source_queries=source_queries):
+                recovery = recovery_details(error.exception.code, error.exception.details, source_queries=source_queries)
+                self.assertEqual(recovery['nextAction'], action)
+                self.assertTrue(recovery['requiresBuild'])
+                self.assertEqual(recovery['code'], native_error['code'])
+                self.assertEqual(recovery['recoveryAction'], native_error['recoveryAction'])
+
     def test_complete_reply_without_target_declaration_gets_a_table_without_early_finish(self):
         turn, raw = query_turn([fact('first', {'MD_ORG':'01'}, '256')])
         del turn.state['queryTargets']
@@ -198,6 +229,20 @@ class QueryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             raw['status'] = 'PARTIAL'
             self.assertIsNone(source_answer(turn))
 
+    def test_month_order_is_checked_against_the_data_period_in_each_row(self):
+        rows = [fact('one', {'DATATIME': '2030Y0001'}, '200.00'),
+                fact('two', {'DATATIME': '2030Y0002'}, None, valueState='NO_DATA')]
+        turn, raw = query_turn(rows)
+        turn.state['queryIntent'] = {'order': '按月份升序'}
+        with patch('analysis_extension.adapters.budget_v2.receipt_from_capture', return_value=raw):
+            self.assertIsNotNone(source_answer(turn))
+            rows.reverse()
+            self.assertIsNone(source_answer(turn))
+            turn.state['queryIntent']['order'] = '按月份降序'
+            self.assertIsNotNone(source_answer(turn))
+            turn.state['queryIntent']['order'] = '按金额降序'
+            self.assertIsNone(source_answer(turn))
+
     def test_incomplete_rows_cannot_finish_a_query_as_empty_or_as_a_preview(self):
         from analysis_extension.query_empty_result import empty_table_status
         turn, raw = query_turn([])
@@ -255,6 +300,57 @@ class QueryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             search['connectionFingerprint'] = 'another'
             self.assertIsNone(source_answer(turn, at_reply_end=True))
 
+    def test_repaired_empty_cell_supersedes_an_old_draft_and_its_rejected_retry(self):
+        row = fact('old-id', {'MD_ORG':'org-A', 'MD_SCENE':'ACTUAL'}, None, valueState='NO_DATA')
+        row.update(measureCode='amount', dataPeriod='2030N0001')
+        turn, raw = query_turn([row])
+        raw['data']['resultSets'][0]['context']['target'] = {'formBindingKey':'task|form'}
+        turn.state.pop('queryTargets')
+        question = '查机构甲在2030年的业务费实际数'
+        turn.state.update(turnKey='turn', request=question, queryIntent={'metric':'业务费','scenario':'实际数'},
+            queryCaptureRefs=['old','first','sorted'], blocked={'failedToolCallIds':['a','duplicate']},
+            failures={'duplicate':{'error':{'code':'QUERY_EQUIVALENT_FAILURE','details':{'executionId':'failed-execution'}}}})
+        common = {'captureRef':'old','toolCallId':'a','originalToolName':'execute_budget_query','turnKey':'turn',
+                  'connectionFingerprint':'budget','capturedAt':'2030-01-01T00:00:00Z',
+                  'request':{'requestId':'1','question':question,'scope':{'periodCode':'2030N0001'},
+                             'intentDraft':{'targets':[{'id':'t','businessPhrases':[{'text':'业务费'}]}]}},
+                  'response':{'status':'FAILED','executionId':'failed-execution','error':{'code':'QUERY_DRAFT_INCOMPLETE'}}}
+        first = deepcopy(common)
+        first.update(captureRef='first',toolCallId='b',capturedAt='2030-01-01T00:01:00Z',response=raw)
+        first['request']['intentDraft']['sharedConditions'] = [{'text':'实际数','sourceText':'实际数'}]
+        last = deepcopy(first)
+        last.update(captureRef='sorted',toolCallId='c',capturedAt='2030-01-01T00:02:00Z')
+        last['request']['intentDraft']['presentation'] = {'valueOrder':'DESC'}
+        captures = {'old':common,'first':first,'sorted':last}
+        turn.service.store.get_capture = lambda owner, ref: captures[ref]
+        with patch('analysis_extension.adapters.budget_v2.receipt_from_capture', side_effect=lambda c:c['response']):
+            answer = source_answer(turn, at_reply_end=True)
+            self.assertIn('无数据',answer['answer'])
+            self.assertEqual(answer['refs'],['sorted'])
+            self.assertEqual(answer['resolvedBlocker'],turn.state['blocked'])
+            for mapping, field, other in (
+                    (common['request']['scope'], 'periodCode', '2029N0001'),
+                    (last['response']['data']['resultSets'][0]['rows'][0]['dimensions'], 'MD_ORG', 'org-B'),
+                    (turn.state['failures']['duplicate']['error']['details'], 'executionId', 'other-failure')):
+                before = mapping[field]
+                mapping[field] = other
+                self.assertIsNone(source_answer(turn, at_reply_end=True))
+                mapping[field] = before
+
+    def test_a_single_requested_quarter_amount_uses_the_native_grain_and_preserves_monthly_detail(self):
+        from analysis_extension.followup_scope import _inherit_business_request
+        state = {'mode':'DIRECT','followupContext':{'mode':'NEW'}}
+        turn = NS(state=state)
+        req = {'purpose':'QUERY','scope':{'periodRequest':{'kind':'PERIOD','start':{'type':'QUARTER','year':2030,'period':3}}},
+               'intentDraft':{'targets':[{'id':'t','businessPhrases':[{'text':'费用'}]}]}}
+        state['request'] = '这项费用第三季度一共发生多少？'
+        self.assertEqual(_inherit_business_request(turn,{},req)['groupBy'],['季度'])
+        for query in ('第三季度各月分别发生多少？','列出第三季度明细'):
+            state['request']=query
+            self.assertNotIn('groupBy',_inherit_business_request(turn,{},req))
+        state['request']='第三季度合计发生多少？'
+        self.assertEqual(_inherit_business_request(turn,{},{**req,'groupBy':[]})['groupBy'],[])
+
     def test_two_independent_point_values_reach_both_the_reader_and_writer(self):
         turn, raw = query_turn([fact('one', {}, '15.50')])
         data = raw['data']
@@ -294,6 +390,17 @@ class QueryDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MarkdownReportTests(unittest.TestCase):
+    def test_chat_excerpt_uses_reviewed_conclusion_and_frozen_display_binding(self):
+        from analysis_extension.render_evidence import conclusion_excerpt
+        doc = {'markdown': '# 年度\n\n## 一、口径\n\n以年报为准。\n\n## 二、核心结论\n\n**费用完成率 {{rate}}。**\n\n## 后续\n\n待对账。',
+               'html': '<script id="analysis-host-data" type="application/json">{"values":{"rate":{"display":"96.93%"}}}</script>'}
+        self.assertEqual(conclusion_excerpt({'freeDocument': doc}), '**费用完成率 96.93%。**')
+        self.assertEqual(conclusion_excerpt({'freeDocument': {'markdown': '## 口径\n\n仅有口径说明。'}}), '')
+        self.assertEqual(conclusion_excerpt({'freeDocument': {'markdown': '## 核心结论\n\n![比较](charts/x.svg)'}}), '')
+        self.assertEqual(conclusion_excerpt({'freeDocument': {'markdown': '## 核心结论\n\n完成率 {{rate}}。'}}), '')
+        listed = '## 五、结论与关注点\n\n![比较](charts/x.svg)\n\n1. 实际低于年度预算。\n2. 分部门复核。'
+        self.assertEqual(conclusion_excerpt({'freeDocument': {'markdown': listed}}), '实际低于年度预算。')
+
     def test_reviewed_query_numbers_keep_markdown_identifiers_and_precision(self):
         from analysis_extension.report_markdown import format_query_markdown
         evidence = {'sources': [{'facts': [{'title':'发运量','valueType':'DECIMAL_STRING','unit':'吨'}]}]}

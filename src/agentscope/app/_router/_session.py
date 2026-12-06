@@ -654,6 +654,7 @@ async def list_messages(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
     message_bus: MessageBus = Depends(get_message_bus),
+    session_service: SessionService = Depends(get_session_service),
 ) -> ListMessagesResponse:
     """Return persisted messages for a session with cursor-based
     pagination.
@@ -683,6 +684,8 @@ async def list_messages(
         )
 
     # Forward deprecated offset via kwargs so storage can warn.
+    if before is None and offset is None and summary.parked_status == SessionStatus.AWAITING_EXTERNAL_RESULT:
+        await session_service.recover_waiting(summary, user_id, agent_id, session_id)
     extra: dict = {}
     if offset is not None:
         extra["offset"] = offset

@@ -1,8 +1,163 @@
 """Conversation turns and native condition references for budget queries."""
 from copy import deepcopy
+import re
 
 from .models import AnalysisError, digest
 from .budget_dimensions import SYSTEM_DIMENSIONS
+
+
+def _allocation_operands(state, request):
+    """Identify the two dated operands of the declared monthly plan from user evidence."""
+    window = state.get('allocationHistory') or {}
+    periods = window.get('periods') or []
+    if not periods or state.get('mode') not in ('ANALYSIS', 'REPORT') or request.get('selection', 'CELLS') != 'CELLS':
+        return None
+    draft = request.get('intentDraft') or {}
+    targets = draft.get('targets') or []
+    if not targets or draft.get('valueFilter') or not all(t.get('id') for t in targets):
+        return None
+    question = state['request']
+    history_year = int(periods[0][:4])
+    year_pattern = r'(?<!\d)((?:19|20)\d{2})\s*年'
+    year_mentions = list(re.finditer(year_pattern, question))
+    quotes = {int(m[1]): m[0] for m in year_mentions}
+    if len(quotes) != 2 or history_year not in quotes:
+        return None
+    plan_year, = quotes.keys() - {history_year}
+    structured = (request.get('scope') or {}).get('periodRequest') or {}
+    bound = {structured[key]['year'] for key in ('start', 'end') if (structured.get(key) or {}).get('year')}
+    captions = {int(m[1]) for target in targets for m in re.finditer(r'((?:19|20)\d{2})\s*年', target.get('periodText') or '')}
+    own = bound | captions
+    if len(own) != 1:
+        return None
+    if not own <= quotes.keys():
+        from .allocation_evidence import previous_allocation_window
+        previous = previous_allocation_window(state)
+        if not previous or {int(p[:4]) for p in previous['periods']} != own:
+            return None
+        # This call reads the old comparison operand. Both dates in the
+        # current question belong to separate reads, with their original quotes.
+        active = [t['id'] for t in targets]
+        peers = []
+        for year, quote in quotes.items():
+            key = 'otherPeriod' + str(year)
+            while key in active:
+                key += '_'
+            peers.append({'targetId': key, 'periodText': quote, 'terms': []})
+        return {'targetIds': active, 'peers': peers}, '实际'
+    peer = window['quote'] if plan_year in own else quotes[plan_year]
+    peer_id = 'historyPeriod' if plan_year in own else 'planPeriod'
+    active = [t['id'] for t in targets]
+    while peer_id in active:
+        peer_id += '_'
+    peer_year = history_year if plan_year in own else plan_year
+    scenarios = {year: set() for year in quotes}
+    for mention in year_mentions:
+        clause = re.split(r'[，。；！？,;!?\n]|' + year_pattern, question[mention.end():], maxsplit=1)[0]
+        scenarios[int(mention[1])].update(re.findall(r'(?:预算|实际|预计)(?!数?(?:表|任务|系统))(?:数)?', clause))
+    own_scenarios = scenarios[own.pop()]
+    result = {'targetId': peer_id, 'periodText': peer, 'terms': []}
+    if len(scenarios[peer_year]) == 1:
+        result['scenario'] = next(iter(scenarios[peer_year]))
+    return {'targetIds': active, 'peers': [result]}, next(iter(own_scenarios)) if len(own_scenarios) == 1 else None
+
+
+def allocation_period_batch(state, request):
+    """Pass the companion period to native resolution without widening this material read."""
+    operands = _allocation_operands(state, request)
+    return operands[0] if operands else None
+
+
+def annual_allocation_operand(state, request):
+    """Recognize the plan-year quota read separately from the historical observations."""
+    if not _allocation_operands(state, request):
+        return None
+    from .budget_period_selection import annual_caption_year
+    from .allocation_evidence import previous_allocation_window
+    period = (request.get('scope') or {}).get('periodRequest') or {}
+    if period and (period.get('kind') != 'PERIOD' or (period.get('start') or {}).get('type') != 'YEAR'):
+        return None
+    targets = request['intentDraft']['targets']
+    start_year = (period.get('start') or {}).get('year')
+    years = {annual_caption_year(t['periodText']) if t.get('periodText') else start_year for t in targets}
+    if len(years) != 1 or None in years:
+        return None
+    year, = years
+    history = [state['allocationHistory'], previous_allocation_window(state) or {}]
+    if any(p[:4] == str(year) for window in history for p in window.get('periods', [])):
+        return None
+    return year
+
+
+def _bind_allocation_parent(state, request):
+    """Use the separately declared total as a reconciliation row in a complete named-member read."""
+    from .allocation_material import named_plan_requests
+    window = state['allocationHistory']
+    intent = state.get('queryIntent') or {}
+    parent = intent.get('metric')
+    members = set(window.get('requestedMembers') or ())
+    if (len(members) < 2 or not parent or parent in members or parent not in state['request']
+            or window.get('requiredMethod') != 'HISTORY_SHARE' or not window.get('quotaYear')
+            or (request.get('basis') or {}).get('kind') not in (None, 'INTENT')
+            or request.get('purpose', 'QUERY') != 'QUERY'):
+        return
+    scope = request.get('scope') or {}
+    templates = named_plan_requests(state['request'], window, intent)
+    if not any(t['scope']['periodRequest'] == scope.get('periodRequest') and
+               (not scope.get('formNames') or scope['formNames'] == t['scope'].get('formNames'))
+               for t in templates):
+        return
+    draft = request['intentDraft']
+    targets = draft['targets']
+    labels = []
+    for target in targets:
+        phrases = target.get('businessPhrases') or []
+        if not phrases or phrases[0].get('text') not in members | {parent}:
+            return
+        labels.append(phrases[0]['text'])
+    ids = {t['id'] for t in targets}
+    if (len(set(labels)) != len(labels) or not members <= set(labels)
+            or any(s.get('targetIds') and set(s['targetIds']) != ids for s in draft.get('dimensionScopes', []))):
+        return
+    def common(t):
+        return {**{k:v for k,v in t.items() if k not in ('id','businessPhrases')},
+                'businessPhrases':t['businessPhrases'][1:]}
+    first = common(targets[0])
+    if any(common(t) != first for t in targets[1:]):
+        return
+    if parent not in labels:
+        target_id = 'allocationTotal'
+        while target_id in ids:
+            target_id += '_'
+        target = {**deepcopy(first), 'id':target_id}
+        target['businessPhrases'].insert(0, {'text':parent})
+        targets.append(target)
+        for dim in draft.get('dimensionScopes', []):
+            if dim.get('targetIds'):
+                dim['targetIds'].append(target_id)
+    if any(c.get('text') == parent for c in draft.get('sharedConditions', [])):
+        draft['sharedConditions'] = [c for c in draft['sharedConditions'] if c.get('text') != parent]
+
+
+def bind_allocation_scenario(state, request):
+    """Supply the dated scenario operand when a material read only includes the metric and year."""
+    if ((request.get('basis') or {}).get('kind') == 'FACTS'
+            or any(b.get('recoveryExecutionId') for b in (request.get('scope') or {}).get('bindings', []))):
+        return
+    operands = _allocation_operands(state, request)
+    if operands:
+        _bind_allocation_parent(state, request)
+    if not operands or not operands[1]:
+        return
+    draft = request['intentDraft']
+    from .dimension_scopes import concept
+    for target in draft['targets']:
+        explicit_scope = any(concept(s.get('dimensionHint')) == '情景'
+                             and (not s.get('targetIds') or target['id'] in s['targetIds'])
+                             for s in draft.get('dimensionScopes', []))
+        phrases = [*draft.get('sharedConditions', []), *target.get('businessPhrases', [])]
+        if not explicit_scope and not any(re.fullmatch(r'(预算|实际|预计)(?:数|值)?', p.get('text') or '') for p in phrases):
+            target.setdefault('businessPhrases', []).append({'text': operands[1]})
 
 
 def system_scope(record):
@@ -119,11 +274,13 @@ def prepare(turn, request, origin=None):
     if conversation:
         request['conditionContext'] = {'conversationId': conversation, 'turn': number,
                                        'conditions': entries, 'omitted': []}
+        batch = None
         if turn.state.get('comparisonPlan'):
             from .query_comparison import batch_coverage
             batch = batch_coverage(turn.state, request)
-            if batch:
-                request['conditionContext']['comparisonBatch'] = batch
+        batch = batch or allocation_period_batch(turn.state, request)
+        if batch:
+            request['conditionContext']['comparisonBatch'] = batch
         if default_orgs:
             request['conditionContext']['organizationDefaults'] = default_orgs
         if origin and (request.get('basis') or {}).get('kind') != 'FACTS':

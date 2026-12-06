@@ -23,6 +23,14 @@ def fact(ref, period, member, measure, value, role='PRIMARY'):
 
 
 class PublicDisplayTests(TestCase):
+    def test_declared_unit_is_rendered_once_in_a_public_column_title(self):
+        from analysis_extension.formatting import unit_heading
+        self.assertEqual(unit_heading('累计实际（元）','元'), '累计实际（元）')
+        self.assertEqual(unit_heading('执行率 (%)','％'), '执行率 (%)')
+        self.assertEqual(unit_heading('期末余额','万元'), '期末余额（万元）')
+        self.assertEqual(unit_heading('金额（调整后）','元'), '金额（调整后）（元）')
+        self.assertEqual(unit_heading('项目',None), '项目')
+
     def test_shared_coordinate_moves_to_caption_only_if_objects_remain_distinguishable(self):
         def project(coordinates):
             facts, rows = {}, []

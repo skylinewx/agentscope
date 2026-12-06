@@ -13,6 +13,14 @@ from agentscope.model import ChatModelBase, ChatResponse, StructuredResponse
 from agentscope.workspace import WorkspaceBase
 
 
+def reply_presentation(events: list[dict]) -> dict:
+    """Expected answer references for a streamed final model call."""
+    last_call = max(i for i, event in enumerate(events) if event["type"] == "MODEL_CALL_START")
+    refs = [event["block_id"] for event in events[last_call:] if event["type"] == "TEXT_BLOCK_START"]
+    assert refs, "the final model call must emit answer text"
+    return {"presentation": {"answer_block_ids": refs}}
+
+
 class AnyString(str):
     """A helper class for asserting any string value in unit tests."""
 

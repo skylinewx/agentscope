@@ -3,16 +3,29 @@ from copy import deepcopy
 from .capture import leased_mcp_origin
 
 
+_HOST_ARGUMENTS = ('sourceSelection', 'contextText', 'conditionContext', 'requestId', 'purpose', 'question')
+_HOST_EVIDENCE = ('sourceText', 'confirmedSource')
+
+
+def model_arguments(native):
+    """Project a host-built query example onto the same interface shown to the model."""
+    def public_draft(value):
+        if isinstance(value, dict):
+            return {key: public_draft(item) for key, item in value.items() if key not in _HOST_EVIDENCE}
+        if isinstance(value, list):
+            return [public_draft(item) for item in value]
+        return value
+
+    return {key: public_draft(value) if key == 'intentDraft' else deepcopy(value)
+            for key, value in native.items() if key not in _HOST_ARGUMENTS}
+
+
 def model_schema(native):
     schema = deepcopy(native)
     props = schema.get('properties', {})
-    props.pop('sourceSelection', None)
-    props.pop('contextText', None)
-    props.pop('conditionContext', None)
-    props.pop('requestId', None)
-    props.pop('purpose', None)
-    props.pop('question', None)
-    props['objectiveRef'] = {'type': 'string', 'minLength': 1, 'description': '存在多个适用目标时，选择 AnalysisTask 返回的目标引用。'}
+    for key in _HOST_ARGUMENTS:
+        props.pop(key, None)
+    props['objectiveRef'] = {'type': 'string', 'minLength': 1, 'description': '共同查询主项的多个数据构成目标可在同一草稿中带齐各科目并省略此项。单独查询不同用途或依赖范围时选择相应的目标引用。'}
     schema['required'] = [key for key in schema.get('required', []) if key not in (
         'requestId', 'purpose', 'question', 'contextId', 'querySessionId')]
     for key in ('contextId', 'querySessionId'):
@@ -33,10 +46,10 @@ def model_schema(native):
     def strip_evidence(value):
         if isinstance(value, dict):
             fields = value.get('properties', {})
-            for key in ('sourceText', 'confirmedSource'):
+            for key in _HOST_EVIDENCE:
                 fields.pop(key, None)
             if isinstance(value.get('required'), list):
-                value['required'] = [key for key in value['required'] if key not in ('sourceText', 'confirmedSource')]
+                value['required'] = [key for key in value['required'] if key not in _HOST_EVIDENCE]
             for child in value.values():
                 strip_evidence(child)
         elif isinstance(value, list):
@@ -52,7 +65,7 @@ def model_schema(native):
             '更换或解除情景、机构等条件使用 AnalysisTask.intent/scopeEdits，宿主同步释放旧条件及其校验上下文。')
     if 'targets' in draft.get('properties', {}):
         targets = draft['properties']['targets']
-        targets['description'] = targets.get('description', '') + ' 不同指标分别用用户原词；共用的业务条件放 sharedConditions。表名和指标不要拼成一个短语。继续同一指标只改范围/排序/分组时可省略；更换指标必须填写。'
+        targets['description'] = targets.get('description', '') + ' 不同指标分别用用户原词；共用的业务条件放 sharedConditions。完整情景名沿用原词。预算完成情况、预算完成率或预实差异的操作数固定为预算数和实际数。混合查询把计算原词放入对应目标的 businessPhrases；两侧分列时各自写明情景，用 COMPARE.targetIds 关联两侧，其他取数项保留自己的情景。表名和指标不要拼成一个短语。继续同一指标只改范围/排序/分组时可省略；更换指标必须填写。'
     scope['bindings']['description'] += ' 仅选候选时沿用实际执行条件和 selection。同一指标需纠正筛选、时期或共享条件时，可随绑定提交更正，再按新条件取数。换指标请重新提交目标。'
     dimension_scopes = draft.get('properties', {}).get('dimensionScopes')
     if dimension_scopes:

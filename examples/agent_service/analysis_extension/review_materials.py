@@ -10,18 +10,21 @@ def business_query_projection(capture, receipt, source):
     and calculation dependency graph require the original fact projection.
     """
     from .models import digest
+    from .adapters.budget_scenario import formula_boundary, template_scenario
     data = receipt['data']
     contexts, facts = {}, []
     fallback_origins = {origin.get('originId') for origin in data.get('origins', [])
-                        if (origin.get('scenarioFallback') or {}).get('kind') == 'BUDGET_CELL_SCENARIO_OVERRIDE'
+                        if formula_boundary(origin) and (origin.get('scenarioFallback') or {}).get('kind') == 'BUDGET_CELL_SCENARIO_OVERRIDE'
                         and origin['scenarioFallback'].get('formulaStatus') == 'NO_TARGET_CELL'}
+    budget_anchors = {origin.get('originId') for origin in data.get('origins', []) if template_scenario(origin)}
     def target(value):
         return {key: deepcopy(value[key]) for key in
                 ('taskCode', 'formCode', 'organizationCategory') if key in value}
     for result in data.get('resultSets', []):
         actual = result.get('context', {})
         context = {key: deepcopy(actual[key]) for key in
-                   ('taskName', 'formName', 'period', 'periodResolution', 'effectiveDimensions', 'dataPeriodSelection') if key in actual}
+                   ('taskName', 'formName', 'period', 'periodResolution', 'effectiveDimensions', 'dataPeriodSelection',
+                    'hiddenDimensionCodes') if key in actual}
         context['target'] = target(actual.get('target', {}))
         context.update({key: deepcopy(result[key]) for key in
                         ('targetId', 'interpretationId', 'resolvedTerms', 'resolvedTitleTerms', 'grain') if key in result})
@@ -40,6 +43,8 @@ def business_query_projection(capture, receipt, source):
                      'value', 'valueType', 'valueState', 'unit', 'unitBasis', 'originRefs') if key in row}
             if row.get('originRefs') and set(row['originRefs']) <= fallback_origins:
                 fact['formulaStatus'] = 'NO_TARGET_CELL'
+            if row.get('originRefs') and set(row['originRefs']) <= budget_anchors:
+                fact.update(formulaStatus='NOT_CAPTURED', formulaTemplateScenario='BUDGET', scenarioAnchor='BUDGET')
             facts.append({**fact, 'contextRef': context_ref})
     source = deepcopy(source)
     business = source.get('businessQuery', {})
@@ -75,6 +80,29 @@ def business_query_projection(capture, receipt, source):
                             'boundary': '全部业务行、类型、空值状态和执行失败均保留；原生数据及定位参数已校验并完整保存。'}
     source['businessTableView'] = business_table_view(receipt)
     return contexts, facts, source
+
+
+def compared_source_forms(evidence):
+    """Identify distinct business forms that contributed observed values to a single receipt."""
+    compared = []
+    for entry in evidence.get('sources', []):
+        info = entry.get('source') or {}
+        if info.get('projection', {}).get('kind') != 'VERIFIED_BUSINESS_ROWS':
+            continue
+        forms = {}
+        contexts = entry.get('contexts') or {}
+        observed = {fact.get('contextRef') for fact in entry.get('facts', []) if fact.get('valueState') == 'PRESENT'}
+        for ref, context in contexts.items():
+            target = context.get('target') or {}
+            code = target.get('formCode')
+            name = context.get('formName')
+            if ref in observed and code and name:
+                forms[code] = (context.get('taskName') or '', name)
+        if len({name for _, name in forms.values()}) > 1:
+            for form in forms.values():
+                if form not in compared:
+                    compared.append(form)
+    return [{'taskName': task, 'formName': name} for task, name in compared]
 
 
 def business_table_view(receipt):
@@ -126,7 +154,7 @@ def business_table_view(receipt):
 
 def ranked_list_source(evidence):
     """Offer a complete native answer only when one unambiguous business receipt supplies the data."""
-    if evidence.get('pythonRuns') or evidence.get('referencedCalculations'):
+    if evidence.get('pythonRuns') or evidence.get('referencedCalculations') or evidence.get('referencedComponents'):
         return None
     sources = [s for s in evidence.get('sources', []) if (s.get('facts') or s.get('factRows')
                or any(s.get('source', {}).get(key) for key in ('businessTableView', 'gridFiles', 'batchQueries')))]

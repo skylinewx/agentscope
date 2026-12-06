@@ -7,7 +7,7 @@ from analysis_extension.document_checks import require_publication_checks
 from analysis_extension.document_coverage import reference
 from analysis_extension.free_document import compile_document
 from analysis_extension.models import AnalysisError
-from analysis_extension.period_trends import choices, period_code, selected_trends, trend_catalog
+from analysis_extension.period_trends import choices, default_trend, period_code, selected_trends, trend_catalog
 
 
 def observation(p, value, org='甲', **kwargs):
@@ -22,12 +22,244 @@ def artifact(*facts, derived=()):
     return {'facts': list(facts), 'derivedValues': list(derived)}
 
 
+class PartialBudgetPeriodTests(TestCase):
+    def test_an_unread_period_in_another_form_preserves_the_selected_forms_complete_months(self):
+        from copy import deepcopy
+        from analysis_extension.query_empty_result import completed_result_set
+        january, february = '2025Y0001', '2025Y0002'
+        rows = [{'factId':p, 'dimensions':{'DATATIME':p}, 'dataPeriod':p, 'measureCode':'M', 'valueState':'PRESENT',
+                 'valueType':'DECIMAL_STRING', 'value':'2', 'unit':'元', 'originRefs':['source-'+p]} for p in (january, february)]
+        groups = [{'period':p, 'dimensions':{'DATATIME':p}, 'measureCode':'M', 'sourceFactIds':[p], 'sourcePeriods':[p],
+                   'missingPeriods':[], 'method':'NATIVE', 'value':'2', 'unit':'元', 'coverage':'COMPLETE'} for p in (january,february)]
+        target = {'taskCode':'T', 'formCode':'A', 'formBindingKey':'BUDTASK/T|BUDVIEW/A'}
+        result = {'resultSetId':'a', 'context':{'target':target, 'dataPeriodSelection':{'requestedGrain':'Y',
+                  'requestedPeriods':[january,february], 'periodGroups':groups}}, 'rows':rows}
+        other = deepcopy(result)
+        other.update(resultSetId='b', rows=[])
+        other['context']['target'] = {**target,'formCode':'B','formBindingKey':'BUDTASK/T|BUDVIEW/B'}
+        issue = {'code':'PERIOD_GROUP_INCOMPLETE','taskCode':'T','formCode':'B'}
+        receipt = {'status':'PARTIAL','data':{'resultType':'BUDGET_QUERY_RESULT','resultSets':[result,other],'unresolvedGroups':[issue]}}
+        self.assertTrue(completed_result_set(receipt, result))
+        self.assertFalse(completed_result_set(receipt, other))
+        issue.pop('taskCode')
+        self.assertFalse(completed_result_set(receipt, result))
+        issue['taskCode'] = 'T'
+        groups.pop()
+        self.assertFalse(completed_result_set(receipt, result))
+
+    def test_available_subtotal_requires_the_same_calendar_gap_in_the_source_receipt(self):
+        from copy import deepcopy
+        from analysis_extension.budget_period_selection import verified_partial_periods
+        group = {'period':'2024J0004','dimensions':{'DATATIME':'2024J0004'},'measureCode':'amount',
+                 'sourceFactIds':['oct','nov'],'missingPeriods':['2024Y0012'],'method':'SUM',
+                 'value':'7','unit':'元','coverage':'PARTIAL','ruleSource':'form/rule'}
+        rows = [{'factId':ref,'dimensions':{'DATATIME':period},'dataPeriod':period,'valueState':'PRESENT',
+                 'value':amount,'unit':'元','measureCode':'amount','valueType':'DECIMAL_STRING'}
+                for ref,period,amount in [('oct','2024Y0010','3'),('nov','2024Y0011','4')]]
+        result = {'rows':rows,'context':{'dataPeriodSelection':{'requestedGrain':'J',
+                  'requestedPeriods':['2024J0004'],'periodGroups':[group]}}}
+        issue = {'code':'PERIOD_GROUP_INCOMPLETE','diagnostics':deepcopy(group)}
+        receipt = {'status':'PARTIAL','data':{'resultSets':[result],'unresolvedGroups':[issue]}}
+        self.assertTrue(verified_partial_periods(receipt))
+        issue['diagnostics']['missingPeriods'] = ['2024Y0011']
+        self.assertFalse(verified_partial_periods(receipt))
+        issue['code'] = 'SOURCE_UNAVAILABLE'
+        self.assertFalse(verified_partial_periods(receipt))
+
+    def test_confirmed_empty_is_a_completed_read_for_new_and_saved_quarterly_receipts(self):
+        from copy import deepcopy
+        from analysis_extension.budget_period_selection import checked_period_groups, verified_partial_periods
+        from analysis_extension.business_tables import state_markdown
+        period = '2026J0004'
+        oct, nov, dec = ('2026Y0010', '2026Y0011', '2026Y0012')
+        rows = [{'factId': p, 'dataPeriod': p, 'dimensions': {'DATATIME': p}, 'measureCode': 'M',
+                 'valueState': 'NO_DATA' if v is None else 'PRESENT', 'unit': '元', 'valueType': 'DECIMAL_STRING', 'value': v}
+                for p, v in ((oct, '8230'), (nov, '7980'), (dec, None))]
+        group = {'period':period,'dimensions':{'DATATIME':period},'measureCode':'M','sourceFactIds':[oct,nov,dec],
+                 'sourcePeriods':[oct,nov], 'missingPeriods':[dec], 'method':'SUM', 'ruleSource':'budget/form',
+                 'value':'16210', 'unit':'元','coverage':'PARTIAL'}
+        proof = {'requestedGrain':'J','requestedPeriods':[period],'periodGroups':[group]}
+        result = {'rows':rows,'context':{'dataPeriodSelection':proof}}
+        receipt = {'status':'PARTIAL','data':{'resultSets':[result],'unresolvedGroups':[
+                   {'code':'PERIOD_GROUP_INCOMPLETE','diagnostics':deepcopy(group)}]}}
+        self.assertTrue(verified_partial_periods(receipt, require_completed_reads=True))
+        self.assertIn('预算查询已完成', state_markdown(receipt))
+        self.assertNotIn('未解决事项', state_markdown(receipt))
+        rows[-1]['valueState'] = 'NOT_LOADED'
+        self.assertFalse(verified_partial_periods(receipt, require_completed_reads=True))
+        rows[-1]['valueState'] = 'NULL'
+        group.update(coverage='COMPLETE',amountCoverage='SUBTOTAL',noDataPeriods=[dec],unreadPeriods=[])
+        assessed = checked_period_groups(result)[0][0]
+        self.assertTrue(assessed['requestedReadComplete'])
+        self.assertEqual([dec], assessed['noDataPeriods'])
+        rows[-1]['valueState'] = 'NOT_LOADED'
+        with self.assertRaises(AnalysisError):
+            checked_period_groups(result)
+        rows.pop()
+        group.update(sourceFactIds=[oct,nov],missingPeriods=[],noDataPeriods=[])
+        proof['requestedPeriods'] = [oct,nov]
+        self.assertTrue(checked_period_groups(result)[0][0]['requestedReadComplete'])
+
+
 def document(a, ref=None):
     element = f'<div data-analysis-trend="{ref}"></div>' if ref else ''
     return compile_document(a, {'title': '预算分析', 'html': '<html><head></head><body>'+element+'</body></html>'})
 
 
+def scenario_values(scene, label, months, **fields):
+    rows = []
+    for period, value in months:
+        rows.append(observation(period, value, factId=scene+period, inputRole='REFERENCE' if scene == 'ACTUAL' else 'PRIMARY',
+            dimensions={'DATATIME':period, 'MD_SCENE':scene, 'ITEM':'a'},
+            dimensionNames={'ITEM':'线路费', 'MD_SCENE':label}, headers=['线路费', period, label],
+            context={'sourceId':'source', 'snapshotId':'snapshot'}, bindingRef='bound-form', metricKey='measure', **fields))
+    return rows
+
+
 class PeriodTrendTest(TestCase):
+    def test_fully_empty_reference_scene_does_not_hide_the_requested_amount_pair(self):
+        months = [('2026Y0001', '10'), ('2026Y0002', '12')]
+        base = [*scenario_values('BUDGET', '预算数', months), *scenario_values('ACTUAL', '实际数', months)]
+        extra = [dict(f, inputRole='REFERENCE') for f in
+                 scenario_values('OTHER', '另一情景', [('2026Y0001', None), ('2026Y0003', None)])]
+        charts = trend_catalog(artifact(*base, *extra))
+        pair = charts[default_trend(charts)]
+        self.assertEqual(pair['periodComparison'], 'BUDGET_ACTUAL')
+        self.assertEqual([p['code'] for p in pair['periods']], [m for m, _ in months])
+        self.assertEqual([s['label'] for s in pair['series']], ['预算数', '实际数'])
+        for change in ({'value': '0', 'valueState': 'PRESENT'}, {'valueState': 'READ_FAILED'},
+                       {'inputRole': 'PRIMARY'}):
+            with self.subTest(change=change):
+                result = trend_catalog(artifact(*base, {**extra[0], **change}, extra[1]))
+                self.assertFalse(any(chart.get('periodComparison') for chart in result.values()))
+
+    def test_explicit_display_months_limit_the_pair_and_its_lanes_without_rewriting_prior_charts(self):
+        from analysis_extension.period_trends import requested_chart_periods
+        periods = requested_chart_periods({'period':'2024年3—4月'}, '比较 2024 年 3—4 月的预算与实际，画逐月图。')
+        self.assertEqual(periods, ['2024Y0003', '2024Y0004'])
+        self.assertEqual(requested_chart_periods({'period':'2024年3—4月'}, '画 2024 年 3 月至 4 月的对比图。'), periods)
+        for q in ('比较2024年3—4月与去年同期', '截至2024年3—4月累计', '2024年3—4月及6月画图'):
+            self.assertFalse(requested_chart_periods({'period':'2024年3—4月'}, q))
+        rows = [(f'2024Y{n:04}', str(n)) for n in range(2, 6)]
+        source = artifact(*scenario_values('BUDGET','预算数',rows),
+                          *scenario_values('ACTUAL','实际数',[*rows[:2],(rows[2][0],None),rows[3]]))
+        original = trend_catalog(source)
+        scoped = trend_catalog({**source, 'chartPeriods': periods})
+        ref = default_trend(scoped)
+        self.assertNotIn(ref, original)
+        self.assertEqual([p['code'] for p in scoped[ref]['periods']], periods)
+        self.assertEqual([[p['value'] for p in line['points']] for line in scoped[ref]['series']],
+                         [['3','4'],['3',None]])
+        self.assertEqual(len(trend_catalog(source)[default_trend(original)]['periods']), 4)
+        for requested in (['2024Y0005','2024Y0006'], ['2024Y0006','2024Y0007']):
+            self.assertFalse(trend_catalog({**source,'chartPeriods':requested}))
+
+    def test_period_comparison_pairs_by_actual_period_preserves_zero_null_and_sign(self):
+        from analysis_extension.period_trend_scenes import scenes_for_views
+        budget = scenario_values('BUDGET', '预算数', [('2026Y0004','0'),('2026Y0001','-5'),('2026Y0003','10'),('2026Y0002','0')])
+        actual = scenario_values('ACTUAL', '实际数', [('2026Y0005','3'),('2026Y0004','0.00'),('2026Y0002', None),('2026Y0001','-3')])
+        a = artifact(*reversed(actual+budget))
+        charts = trend_catalog(a)
+        ref = default_trend(charts)
+        pair = selected_trends(charts, [ref])[ref]
+        self.assertEqual(pair['periodComparison'], 'BUDGET_ACTUAL')
+        self.assertEqual([s['label'] for s in pair['series']], ['预算数','实际数'])
+        self.assertEqual([p['axisLabel'] for p in pair['periods']], ['1月','2月','3月','4月','5月'])
+        points = {p['periodIndex']:p for p in pair['series'][1]['points']}
+        self.assertTrue(points[0]['aboveBudget'])
+        self.assertLess(points[0]['barPosition'], pair['barAxis']['zero'])
+        self.assertNotIn('barPosition',points[1])
+        self.assertNotIn(2,points)
+        self.assertFalse(points[3]['aboveBudget'])
+        self.assertEqual(points[3]['barPosition'], pair['barAxis']['zero'])
+        self.assertNotIn('aboveBudget',points[4])
+        scene, = scenes_for_views(a,[{'trendRef':ref, 'viewId':'values'}])
+        self.assertEqual(set(scene['rowKeys']),{r['factId'] for r in actual+budget if r['value'] is not None})
+        self.assertEqual([p['rowKey'] for p in scene['primitives'] if p['kind']=='rect' and p['tone']=='negative'], ['ACTUAL2026Y0001'])
+
+    def test_only_unique_counterpart_scope_can_supply_a_grouped_comparison(self):
+        months = [('2025J0004','10'),('2026J0001','10')]
+        b = scenario_values('B', '预算数', months)
+        a = scenario_values('V', '实际值', months)
+        for other in ({'unit':'%'}, {'scale':1000}, {'bindingRef':'another'}, {'periodMode':'YEAR_TO_DATE'},
+                      {'context':{'sourceId':'source','snapshotId':'other'}}, {'metricKey':'other'},
+                      {'formContext':{'hiddenDimensionCodes':['MD_SCENE']}}):
+            with self.subTest(change=other):
+                self.assertFalse(any(c.get('periodComparison') for c in trend_catalog(artifact(*b,*(dict(row,**other) for row in a))).values()))
+        pair = next(c for c in trend_catalog(artifact(*b,*a)).values() if c.get('periodComparison'))
+        from analysis_extension.period_trends import plot_geometry
+        self.assertEqual([p['axisLabel'] for p in plot_geometry(pair)['periods']],['2025年第4季度','2026年第1季度'])
+        for other in (scenario_values('V2','实际数',months), [dict(a[0], factId='conflicting-row')]):
+            self.assertFalse(any(c.get('periodComparison') for c in trend_catalog(artifact(*b,*a,*other)).values()))
+        self.assertFalse(any(c.get('periodComparison') for c in trend_catalog(artifact(b[0],a[0])).values()))
+        nulls = scenario_values('V','实际值',[(p,None) for p,_ in months])
+        pair = next(c for c in trend_catalog(artifact(*b,*nulls)).values() if c.get('periodComparison'))
+        self.assertTrue(all(p['value'] is None for p in pair['series'][1]['points']))
+
+    def test_markdown_selecting_both_source_trends_places_one_pair(self):
+        from analysis_extension.report_markdown import compile_source
+        months = [('2026Y0001','1000.50'),('2026Y0002','0')]
+        a = artifact(*scenario_values('B','预算数',months), *scenario_values('A','实际数',months))
+        charts = trend_catalog(a)
+        pair = default_trend(charts)
+        self.assertIn('逐期预算与实际对比',choices(charts)[0]['Markdown'])
+        for links in ([], list(reversed(charts))):
+            md = '## 执行情况\n\n' + '\n\n'.join(f'![时期趋势](charts/{key}.svg)' for key in links)
+            html, _, sources = compile_source(a, {'title':'费用', 'markdown':md})
+            self.assertEqual(html.count('data-analysis-trend='), 1)
+            self.assertEqual(sources,['charts/' + pair + '.svg'])
+
+    def test_raw_report_and_structured_one_sided_placement_also_include_the_pair(self):
+        from analysis_extension.period_trend_scenes import scenes_for_views
+        periods = [('2026Y0001','0'), ('2026Y0002','0.00')]
+        a = artifact(*scenario_values('B','预算数',periods), *scenario_values('A','实际数',periods))
+        charts = trend_catalog(a)
+        ref = default_trend(charts)
+        source_refs = [k for k in charts if k != ref]
+        compiled = document(a)
+        self.assertEqual(compiled['periodTrendRefs'],[ref])
+        compiled = document(a,source_refs[0])
+        self.assertCountEqual(compiled['periodTrendRefs'], [source_refs[0],ref])
+        scenes = scenes_for_views(a,[{'viewId':'v'+str(i),'trendRef':r} for i,r in enumerate(source_refs)])
+        self.assertEqual(len(scenes),1)
+        self.assertEqual(len(scenes[0]['rowKeys']),4)
+        pair = selected_trends(charts,[ref])[ref]
+        self.assertEqual(pair['barAxis'],{'zero':0,'ticks':[{'label':'0','position':0}]})
+        self.assertTrue(all(p['aboveBudget'] is False for p in pair['series'][1]['points']))
+
+    def test_mark_higher_actual_using_source_decimals(self):
+        b = scenario_values('B', '预算数', [('2026Y0001','9007199254740992.01'),('2026Y0002','1.005')])
+        a = scenario_values('A', '实际值', [('2026Y0002','1.004'),('2026Y0001','9007199254740992.02')])
+        charts = trend_catalog(artifact(*b,*a))
+        ref = default_trend(charts)
+        points = selected_trends(charts,[ref])[ref]['series'][1]['points']
+        self.assertEqual([p['aboveBudget'] for p in points],[True,False])
+
+    def test_comparable_scenarios_include_reference_values_on_the_same_chart(self):
+        from copy import deepcopy
+        rows = []
+        for role, scene, name in [('PRIMARY', 'R', '实际数'), ('REFERENCE', 'F', '滚动预测')]:
+            for index in (1, 2):
+                p = f'2026Y000{index}'
+                rows.append(observation(p, str(index), inputRole=role, factId=scene+p,
+                    dimensions={'DATATIME':p, 'MD_SCENE':scene, 'ITEM':'a'},
+                    dimensionNames={'MD_SCENE':name,'ITEM':'线路费'}, headers=['线路费',p,name],
+                    context={'sourceId':'source','snapshotId':'snap'}, bindingRef='task/form', metricKey='cell-measure'))
+        charts = trend_catalog(artifact(*rows))
+        chosen = default_trend(charts)
+        self.assertEqual({s['label'] for s in charts[chosen]['series']}, {'实际数','滚动预测'})
+        self.assertEqual(document(artifact(*rows),chosen)['valueRefs'], sorted(r['factId'] for r in rows))
+        self.assertEqual(default_trend(trend_catalog(artifact(*reversed(rows)))),chosen)
+        self.assertIsNone(default_trend({**charts,'calc':{'derivedRef':'computed'}}))
+        for alteration in ({'bindingRef':'other'}, {'unit':'%'}, {'metricKey':'other-measure'},
+                           {'context':{'sourceId':'source','snapshotId':'other'}}, {'periodMode':'YEAR_TO_DATE'},
+                           {'inputPurpose':'FORMULA'}, {'dimensions':{'DATATIME':'2026Y0002','ITEM':'b','MD_SCENE':'F'}}):
+            changed = deepcopy(rows)
+            changed[-1].update(alteration)
+            self.assertTrue(all(len(c['series'])==1 for c in trend_catalog(artifact(*changed)).values()))
+        unrelated = [dict(r, factId='other-'+r['factId'], bindingRef='another-form') for r in rows]
+        self.assertIsNone(default_trend(trend_catalog(artifact(*rows,*unrelated))))
+
     def test_actual_quarters_series_refs_exact_order_zero_and_gap(self):
         a = artifact(observation('2026J0003', None), observation('2026J0001', '0'),
                      observation('2026J0004', '-1.005'), observation('2026J0004', '9.01', '乙'),

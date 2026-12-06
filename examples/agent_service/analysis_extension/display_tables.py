@@ -63,10 +63,12 @@ def display_facts(facts):
         if dim_names or 'dimensionNames' in fact:
             row['dimensionNames'] = dim_names
         grain = fact.get('grain') or list((fact.get('rowIdentity') or {}).keys())
+        from .dimension_display import hidden_dimensions
+        hidden = hidden_dimensions(fact)
         raw = str(fact.get('objectLabel') or '').split(' / ')
-        if grain and (not fact.get('objectLabel') or any(str(dims[key]) in raw for key in grain if key in dims)):
-            label = ' / '.join(member_name(row, key) for key in grain if key in dims)
-            if label:
+        if grain and (hidden.intersection(grain) or not fact.get('objectLabel') or any(str(dims[key]) in raw for key in grain if key in dims)):
+            label = ' / '.join(member_name(row, key) for key in grain if key in dims and key not in hidden)
+            if label or hidden.intersection(grain):
                 row['objectLabel'] = label
         result.append(row)
     return result
@@ -76,7 +78,8 @@ def metric_name(fact):
     from .business_tables import actual_headers
     from .formula_labels import is_period_heading
     names = {str(v).strip() for v in (fact.get('dimensionNames') or {}).values()}
-    headers = actual_headers(fact, fact.get('period'))
+    from .dimension_display import visible_headers
+    headers = actual_headers({**fact, 'headers': visible_headers(fact)}, fact.get('period'))
     parts = [s for s in headers if s and s.strip() not in names and not is_period_heading(s, fact)]
     return ' / '.join(parts) or fact.get('measureTitle') or next(
         (s for s in headers if s and not is_period_heading(s, fact)), '查询值')
@@ -93,8 +96,10 @@ def comparison_labels(dataset, facts):
         return
     if any(not set(grain) <= f.get('dimensions', {}).keys() for f in selected):
         return
-    constant = [k for k in grain if len({(f['dimensions'][k], member_name(f, k)) for f in selected}) == 1]
-    changing = [k for k in grain if k not in constant]
+    from .dimension_display import hidden_dimensions
+    visible = [k for k in grain if all(k not in hidden_dimensions(f) for f in selected)]
+    constant = [k for k in visible if len({(f['dimensions'][k], member_name(f, k)) for f in selected}) == 1]
+    changing = [k for k in visible if k not in constant]
     if not constant or not changing:
         return
     names = [' / '.join(member_name(f, k) for k in changing) for f in selected]
@@ -145,7 +150,12 @@ def appendix_tables(artifact):
     for key, facts in groups.items():
         first = facts[0]
         shared = {dim: next(iter(names)) for dim, names in form_fields[key[:2]].items() if len(names) == 1}
-        labels = {**SYSTEM_DIMENSION_LABELS, **shared, **catalogs[key[2], key[3]]}
+        native_labels = defaultdict(set)
+        for fact in facts:
+            for dim, label in (fact.get('dimensionLabels') or {}).items():
+                native_labels[dim].add(label)
+        labels = {**SYSTEM_DIMENSION_LABELS, **shared, **catalogs[key[2], key[3]],
+                  **{dim: next(iter(names)) for dim, names in native_labels.items() if len(names) == 1}}
         scenario = not key[4] and all(scenario_measure(f) for f in facts)
         if (key[4] and all(f.get('cellAddress') for f in facts) and len({f['measureCode'] for f in facts}) == 1
                 and len({f['measureTitle'] for f in facts}) > 1):
@@ -154,6 +164,7 @@ def appendix_tables(artifact):
             # metric produces a diagonal table full of artificial missing cells.
             from .formula_labels import short_caption
             facts = [{**f, 'sourceTitle': short_caption(f['measureTitle']), 'measureTitle': '来源值'} for f in facts]
+            _name_form_rows(facts)
         context = {**(first.get('formContext') or {}), 'formName': key[6], 'taskName': key[5]}
         context['period'] = context.get('period') or key[7]
         table = BusinessTable('T' + str(len(result) + 1), context, '', '', labels, scenario, facts)
@@ -173,17 +184,41 @@ def conditions(table, *, excluded_dimensions=()):
     if table.context.get('taskName'):
         fixed.append(('任务', table.context['taskName']))
     period = data_periods(table)
-    if period:
+    if period and 'DATATIME' not in table.hidden_dimensions:
         fixed.append(('数据时期', period))
     anchor = table.facts[0] if table.facts else {'dimensions': table.fixed, 'dimensionNames': table.context.get('dimensionNames') or {}}
-    for key in sorted(table.fixed.keys() - {'DATATIME'} - set(excluded_dimensions)):
+    for key in sorted(table.fixed.keys() - {'DATATIME'} - set(excluded_dimensions) - table.hidden_dimensions):
         fixed.append((field_name(table.labels, key), member_name(anchor, key)))
+    for key, extent in table.context.get('filterRanges', {}).items():
+        if key not in excluded_dimensions and key not in table.hidden_dimensions:
+            fixed.append((field_name(table.labels, key), extent))
     titles = {f.get('sourceTitle') for f in table.facts}
     if len(titles) == 1 and next(iter(titles)):
         title = next(iter(titles))
         if title not in {value for _, value in fixed}:
             fixed.append(('来源标题', title))
     return fixed
+
+
+def _name_form_rows(facts):
+    """Resolve source headers within each observed form column before rendering the period grid."""
+    from .dimension_display import form_member_names, hidden_dimensions
+    columns = defaultdict(list)
+    for fact in facts:
+        if fact.get('bindingRef') and fact.get('column') is not None:
+            columns[fact['bindingRef'], fact.get('modelCode'), fact['column'],
+                    fact['dimensions'].get('DATATIME')].append(fact)
+    for cells in columns.values():
+        keys = set().union(*(cell['dimensions'] for cell in cells))
+        varying = [key for key in keys if len({cell['dimensions'].get(key) for cell in cells}) > 1]
+        if len(varying) != 1 or varying[0] in SYSTEM_DIMENSION_LABELS or varying[0] in hidden_dimensions(cells[0]):
+            continue
+        dim = varying[0]
+        names = form_member_names(cells, dim)
+        for cell in cells:
+            code = cell['dimensions'].get(dim)
+            if names.get(code) and names[code] != code and member_name(cell, dim) == '名称待确认':
+                cell['dimensionNames'] = {**cell['dimensionNames'], dim: names[code]}
 
 
 def _title_dimension(table):
@@ -216,7 +251,7 @@ def visible_table(table, rows=None, columns=None):
     titles = {f.get('sourceTitle') for f in table.facts}
     show_titles = len(titles) > 1
     represented = _title_dimension(table) if show_titles else None
-    dimensions = [k for k in table.dimensions if k != represented]
+    dimensions = [k for k in table.display_dimensions if k != represented]
     headers = [field_name(table.labels, k) for k in dimensions] + names
     if show_titles:
         headers.insert(0, '来源标题')
@@ -298,12 +333,12 @@ def aligned_filter_view(data, tables):
     if len(set(headings)) != len(headings) or len(first.rows) != batches[0].get('rowCount'):
         return None
     fixed = conditions(first, excluded_dimensions=varying)
-    headers = [field_name(first.labels, k) for k in first.dimensions] + headings
+    headers = [field_name(first.labels, k) for k in first.display_dimensions] + headings
     rows = []
     for row in first.rows:
         f = next(iter(row['cells'].values()))
         identity = tuple(f['dimensions'][k] for k in entity_dims)
-        labels = [row.get('publicLabels', {}).get(k) or member_name(f, k) for k in first.dimensions]
+        labels = [row.get('publicLabels', {}).get(k) or member_name(f, k) for k in first.display_dimensions]
         rows.append(labels + [cell_text(records[identity], grouped=True) for records in by_table])
     return fixed, headers, rows
 

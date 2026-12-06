@@ -470,6 +470,20 @@ class ResultPartitionTests(TestCase):
         self.assertEqual(grid_value({'rawValueJson':'null'}),None)
         self.assertEqual(grid_value({'rawValueJson':'0'}),0)
 
+    def test_typed_budget_form_amount_is_identical_for_formula_and_python_grid(self):
+        from analysis_extension.grid_contract import grid_value
+        from analysis_extension.adapters.budget_v2 import cell_value
+        cell = {'modelCode': 'FORM_A', 'measureCode': 'VALUE', 'key': '3:5', 'rawValueJson': '"115,440.00"'}
+        types = {'cells': {}, 'measures': {'FORM_A': {'VALUE': 'DECIMAL_STRING'}}}
+        self.assertEqual(cell_value(cell, value_type='DECIMAL_STRING')[:2], ('115440.00', 'PRESENT'))
+        self.assertEqual(grid_value(cell, types=types), '115440.00')
+        self.assertEqual(grid_value({**cell, 'modelCode': 'FORM_B'}, types=types), '115,440.00')
+        types['cells']['3:5'] = 'STRING'
+        self.assertEqual(grid_value(cell, 'grouped-dot', types), '115,440.00')
+        self.assertEqual(cell_value(cell, 'grouped-dot', 'STRING')[:2], ('115,440.00', 'PRESENT'))
+        for value in ('11,54.00', '115.440,00'):
+            self.assertNotEqual(cell_value({**cell, 'rawValueJson': '"'+value+'"'}, value_type='DECIMAL_STRING')[1], 'PRESENT')
+
     def test_grid_compression_is_lossless_for_missing_null_zero_and_dimensions(self):
         from analysis_extension.query_result_evidence import pack_source_rows, source_cells
         for dimensions in ([{'period':'y','org':'a'}, {'period':'y','org':'b'}],

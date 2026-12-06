@@ -17,7 +17,8 @@ def require_unchanged(service, expected):
 def _current_report(state, ref):
     if ref == state.get('adoptedReportRef') or ref in state.get('buildRefs', ()):
         return True
-    if state.get('mode') == 'REPORT':
+    if (state.get('mode') == 'REPORT' or state.get('mode') == 'ANALYSIS'
+            and any(item.get('analysisRef') == ref for item in state.get('allocationBaselines', ()))):
         from .conversation_context import selected_contexts
         reports = {item['analysisRef'] for item in selected_contexts(state) if item.get('analysisRef')}
         return reports == {ref}
@@ -33,6 +34,13 @@ def _direct_query_error(state):
 
 def validate_analysis(service, artifact, *, repairing=False):
     turn = service.turn
+    if turn:
+        from .followup_scope import regroup_subject, validate_primary
+        from .source_views import validate_current_amounts
+        if regroup_subject(turn):
+            validate_primary(turn, artifact)
+        else:
+            validate_current_amounts(turn.state, artifact)
     ref = artifact['analysisRef']
     if (repairing and turn and turn.state.get('mode') == 'DIRECT'
             and (turn.state.get('queryCaptureRefs') or turn.state.get('queryResultRefs'))

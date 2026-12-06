@@ -2,6 +2,7 @@
 from collections import Counter
 import re
 
+from .budget_query import entry_precision
 from ..models import AnalysisError, Limits, digest, decimal_text, decimal_value
 
 
@@ -154,7 +155,7 @@ def catalog(capture, receipt, step_id, table, path, selections, max_facts):
         if ranges is not None and not any(name in names and (indices is None or index in indices) for names, indices in ranges):
             continue
         origin = origins[row['targetRef']]; context = origin['context']
-        from .budget_scenario import headers as scenario_headers
+        from .budget_scenario import formula_boundary, headers as scenario_headers
         headers = scenario_headers(origin, row['dimensionNames'])
         raw, kind = row['value'], row['valueType']
         value = decimal_text(decimal_value(raw)) if raw is not None and kind == 'DECIMAL_STRING' else raw
@@ -165,7 +166,7 @@ def catalog(capture, receipt, step_id, table, path, selections, max_facts):
             'sourcePointer': f'{path}/data/cellResults/{index}/value', 'bindingRef': context['target']['formBindingKey'],
             'formContext': context, 'expression': (origin.get('scenarioFallback') or {}).get('queryExpression', origin['runtimeCellExp']),
             'selectionObservationId': origin['selectionObservationId'],
-            'selectionCellKey': origin['selectionCellKey'], 'formulaStatus': 'NO_TARGET_CELL' if origin.get('scenarioFallback') else 'NOT_CAPTURED',
+            'selectionCellKey': origin['selectionCellKey'], 'formulaStatus': 'NO_TARGET_CELL' if formula_boundary(origin) else 'NOT_CAPTURED',
             'scenarioFallback': origin.get('scenarioFallback'), 'measureCode': name,
             'sourceMeasureCode': row['measureCode'], 'queryMetricName': name,
             'metricKey': digest([origin['cellExp'], context['target']['viewId']]), 'headers': headers,
@@ -176,7 +177,7 @@ def catalog(capture, receipt, step_id, table, path, selections, max_facts):
             'selectionDataPeriod': row['dimensions'].get('DATATIME'), 'value': value,
             'valueState': 'NO_VALUE' if row['valueState'] == 'NULL_VALUE' else row['valueState'], 'sourceValueState': row['valueState'],
             'valueType': kind, 'precision': 'decimal_string' if kind == 'DECIMAL_STRING' else 'source_typed',
-            'unit': row.get('unit') if kind == 'DECIMAL_STRING' else None, 'calcType': None, 'aggregation': None,
+            **entry_precision(row, origin), 'unit': row.get('unit') if kind == 'DECIMAL_STRING' else None, 'calcType': None, 'aggregation': None,
             'readAt': table.get('readAt'), 'evidenceIds': evidence_ids, 'tableDigest': table_digest})
         if len(facts) > max_facts:
             raise AnalysisError('FACT_LIMIT', '精确结果超过本次分析容量，完整回执仍可按引用读取。')

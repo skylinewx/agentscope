@@ -42,7 +42,7 @@ def _data_rows(table, rows, dimensions):
 def _member_examples(table, members, totals):
     # A display name is paired with its own code in the actual inputs. Never
     # infer a dimension's name from a member or from another dimension's dictionary.
-    dimensions = sorted(table.dimensions, key=lambda dim: (dim not in totals, dim == 'DATATIME', dim))
+    dimensions = sorted(table.display_dimensions, key=lambda dim: (dim not in totals, dim == 'DATATIME', dim))
     for dim in dict.fromkeys([*dimensions, *sorted(totals)]):
         values = members[dim]
         keys = []
@@ -61,7 +61,7 @@ def _table_material(table, role, preferred_groups, single_input_table):
     for fact in table.facts:
         properties.update(fact.get('propertyDimensions') or [])
         for dim, code in fact.get('inputMemberCodes', {}).items():
-            if isinstance(code, str):
+            if isinstance(code, str) and dim not in table.hidden_dimensions:
                 name = (fact.get('dimensionNames') or {}).get(dim)
                 if name or code not in members[dim]:
                     members[dim][code] = name or ('合计' if code == BUDGET_TOTAL_MEMBER else '')
@@ -72,14 +72,14 @@ def _table_material(table, role, preferred_groups, single_input_table):
     axis = mixed[0] if len(mixed) == 1 and all(
         isinstance(f['inputMemberCodes'].get(mixed[0]), str) and f['inputMemberCodes'][mixed[0]]
         for f in table.facts) else None
-    dimensions = sorted(table.dimensions, key=lambda dim: (dim != 'DATATIME', dim not in preferred_groups, dim))
+    dimensions = sorted(table.display_dimensions, key=lambda dim: (dim != 'DATATIME', dim not in preferred_groups, dim))
     rows = sorted(table.rows, key=lambda row: tuple(str(row['dimensions'].get(dim) or '') for dim in dimensions))
     yield '## 查询结果'
     yield ''
     yield table.scope()
     if role:
         yield '资料用途为' + escape(role) + '。'
-    periods = actual_periods(table.facts)
+    periods = actual_periods(table.facts) if 'DATATIME' not in table.hidden_dimensions else ''
     yield ('实际数据时期为' + escape(periods) + '。' if periods else '') + f'本表共 {len(rows)} 行、{len(table.facts)} 个来源值。'
     yield ''
     yield '### Python 输入'
@@ -175,7 +175,8 @@ def render_input_material(service, prepared, artifact, input_ref, max_chars):
         labels = dimension_labels(data.get('dimensionCatalog') or [], models=source_models(entries))
         # Metric field aliases may differ between batches. Use their verified
         # source codes as columns; remove only source-bound header decorations.
-        table = BusinessTable('', {'taskName': task, 'formName': form, 'period': period}, '', '', labels, False, entries)
+        context = {**(entries[0].get('formContext') or {}), 'taskName': task, 'formName': form, 'period': period}
+        table = BusinessTable('', context, '', '', labels, False, entries)
         fields = defaultdict(dict)
         for row in table.rows:
             for column_id, cell in row['cells'].items():

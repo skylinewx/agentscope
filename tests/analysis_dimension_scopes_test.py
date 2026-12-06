@@ -14,6 +14,97 @@ def scope(identifier='departments', hint='部门', text='所有部门'):
 
 
 class DimensionScopeTests(TestCase):
+    def test_distinct_month_windows_cannot_share_one_wider_native_query(self):
+        from analysis_extension.followup_scope import prepare_request
+        from analysis_extension.query_comparison import requests
+
+        periods = ['2024年2—4月', '2025年2—4月']
+        turn = SimpleNamespace(state={'request': '比较' + '和'.join(periods) + '的运营费用'})
+        origin = {'originalToolName': 'execute_budget_query'}
+        targets = [{'id': str(i), 'periodText': p, 'businessPhrases': [{'text': '运营费用'}]}
+                   for i,p in enumerate(periods)]
+        broad = {'kind': 'RANGE', 'start': {'type': 'MONTH', 'year': 2024, 'period': 2},
+                 'end': {'type': 'MONTH', 'year': 2025, 'period': 4}}
+        for scope in ({}, {'periodRequest': broad}):
+            with self.assertRaises(AnalysisError) as caught:
+                prepare_request(turn, origin, {'scope': scope, 'intentDraft': {'targets': targets}})
+            self.assertEqual(caught.exception.code, 'COMPARISON_PERIOD_SCOPE_MISMATCH')
+            items = [{'id': p['targetId'], 'terms': ['运营费用'], 'periodText': p['periodText'],
+                      'periodRequest': p['periodRequest']} for p in caught.exception.details['periods']]
+            batches = list(requests({'items': items, 'groups': [['0','1']], 'shared': []}))
+            self.assertEqual(len(batches), 2)
+            for index, (_, wire) in enumerate(batches):
+                r = wire['scope']['periodRequest']
+                self.assertEqual((r['start']['year'], r['end']['year']), (2024 + index, 2024 + index))
+                self.assertEqual((r['start']['period'], r['end']['period']), (2,4))
+
+    def test_shared_comparison_member_selects_the_same_confirmed_business_role_in_each_period(self):
+        from analysis_extension.query_comparison import bind_shared_member_choices, remove_repeated_member_conditions
+
+        def confirmed(name, dimension, code):
+            return {'ambiguousScope': True, 'appliesToAllTargets': False, 'conditionId': code,
+                    'draft': {'id': code, 'dimensionHint': dimension, 'sourceText': name,
+                              'selector': {'type': 'VALUES', 'members': [name]}},
+                    'confirmedSource': {'scopeId': code, 'contextId': 'context',
+                                        'executionId': 'execution', 'querySessionId': 'session'},
+                    'bindings': [{'dimCode': dimension, 'valueDomain': 'directory',
+                                  'condition': {'dimCode': dimension, 'values': [code]}}]}
+
+        north = confirmed('北区', 'REGION', 'N')
+        south = confirmed('南区', 'REGION', 'S')
+        question = '比较北区这项费用的两年同期金额'
+        state = {'request': question, 'inheritedDimensionScopes': [north, south]}
+        draft = {'targets': [{'id': 'a', 'businessPhrases': [{'text': '维护费用'}]}],
+                 'sharedConditions': [{'text': '北区'}, {'text': '实际数'}]}
+        request = {'question': question, 'intentDraft': deepcopy(draft)}
+        bind_shared_member_choices(state, request)
+        remove_repeated_member_conditions(request)
+        result = inherit(SimpleNamespace(state=deepcopy(state)), request)['intentDraft']
+        selected, = result['dimensionScopes']
+        self.assertEqual((selected['dimensionHint'], selected['sourceText'], selected['selector']),
+                         ('REGION', '北区', {'type': 'VALUES', 'members': ['北区']}))
+        self.assertEqual(result['sharedConditions'], [{'text': '实际数'}])
+
+        for title, history, wording, shared in [
+                ('未点名', [north, south], '比较两年同期的费用', ['北区']),
+                ('两个共同成员', [north, south], '比较北区与南区的费用', ['北区', '南区']),
+                ('同名不同维度', [north, south, confirmed('北区', 'PROJECT', 'P')], question, ['北区']),
+                ('同名不同成员', [north, south, confirmed('北区', 'REGION', 'N2')], question, ['北区'])]:
+            with self.subTest(title):
+                probe = {'intentDraft': {**draft, 'sharedConditions': [{'text': t} for t in shared]}}
+                bind_shared_member_choices({'request': wording, 'inheritedDimensionScopes': history}, probe)
+                self.assertNotIn('dimensionScopes', probe['intentDraft'])
+        prior = {'id': 'declared', 'targetIds': ['a'], 'dimensionHint': 'REGION',
+                 'selector': {'type': 'VALUES', 'members': ['南区']}}
+        prepared = {'intentDraft': {**deepcopy(draft), 'dimensionScopes': [prior]}}
+        bind_shared_member_choices(state, prepared)
+        self.assertEqual(prepared['intentDraft']['dimensionScopes'], [prior])
+        for basis in ('MEMBERS', 'FACTS'):
+            fixed = {'basis': {'kind': basis, 'sourceRef': 'prior'}, 'intentDraft': deepcopy(draft)}
+            bind_shared_member_choices(state, fixed)
+            self.assertNotIn('dimensionScopes', fixed['intentDraft'])
+
+    def test_public_selectors_match_each_explicit_current_target_against_its_own_prior_member(self):
+        names=('通讯项目','车辆项目')
+        records=[{'conditionId':name,'appliesToAllTargets':False,
+                  'draft':{'id':name,'dimensionHint':'费用科目','sourceText':name,'selector':{'type':'VALUES','members':[name]}},
+                  'bindings':[{'dimCode':'FEE','valueDomain':'EXPENSE'}]} for name in names]
+        history=snapshot({'dimensionScopeCaptures':{'batch':records}},['batch'])
+        turn=SimpleNamespace(state={'inheritedDimensionScopes':history})
+        scopes=[{'id':name,'targetIds':['t'+str(i)],'dimensionHint':'费用科目','selector':{'type':'VALUES','members':[name]}}
+                for i,name in enumerate(names)]
+        targets=[{'id':'t'+str(i),'businessPhrases':[{'text':name}]} for i,name in enumerate(names)]
+        query={'question':'分别查通讯项目和车辆项目','intentDraft':{'targets':targets,'dimensionScopes':scopes}}
+        self.assertEqual(inherit(turn,deepcopy(query))['intentDraft']['dimensionScopes'],scopes)
+        wrong=deepcopy(query)
+        wrong['intentDraft']['dimensionScopes'][1]['targetIds']=['t0']
+        with self.assertRaises(AnalysisError):
+            inherit(turn,wrong)
+        missing=deepcopy(query)
+        missing['question']='继续查这两项'
+        with self.assertRaises(AnalysisError):
+            inherit(turn,missing)
+
     def test_replacing_a_metric_with_its_bound_scenario_in_the_label_keeps_the_cohort_and_scenario(self):
         from analysis_extension.dimension_scopes import condition_history, retained_scopes
 
@@ -201,6 +292,29 @@ class DimensionScopeTests(TestCase):
                 result = inherit(turn, {'intentDraft': {}})
                 self.assertNotIn(removed, [item['dimensionHint'] for item in result['intentDraft']['dimensionScopes']])
                 self.assertIn(field, _changes(turn))
+
+    def test_named_member_in_direct_form_requires_requested_and_effective_member_on_the_same_observation(self):
+        draft = {**scope(text='研发部'), 'selector': {'type':'VALUES','members':['研发部']}}
+        condition = {'dimCode':'DEPT','values':['A']}
+        dims = {'DEPT':'A'}
+        context = {'target':{'formBindingKey':'b'},'requestedDimensions':dims,'effectiveDimensions':dims}
+        form = {'runtime':{'context':context,'observation':{'observationId':'obs'}},'disposition':'SUCCEEDED'}
+        origin = {'originId':'o','sourceType':'FORM_RUNTIME','stepId':'s','runtime':{'observationId':'obs','cell':'3:4'}}
+        row = {'dimensions':dims,'valueState':'NO_DATA','originRefs':['o']}
+        request = {'question':'研发部预算','intentDraft':{'dimensionScopes':[draft]},'purpose':'PREPARE_MATERIALS'}
+        data = {'scopeVerification':{'bindingComplete':True},'targets':[{'id':'t'}],
+                'scopeResolution':[{**draft,'dimCode':'DEPT','status':'RESOLVED','targetId':'t','binding':'b','condition':condition}],
+                'origins':[origin],'stepResults':[{'stepId':'s','operation':'FORM_VIEW_QUERY','formResults':[form]}],
+                'resultSets':[{'targetId':'t','context':context,'rows':[row]}]}
+        validate_execution(request,data)
+        for group,key,bad in [(context,'requestedDimensions',{}),(context,'effectiveDimensions',{'DEPT':'B'}),
+                              (row,'dimensions',{'DEPT':'B'}),(origin['runtime'],'observationId','other'),
+                              (form,'disposition','FAILED')]:
+            original = group[key]
+            group[key] = bad
+            with self.assertRaises(AnalysisError):
+                validate_execution(request,data)
+            group[key] = original
 
     def test_singleton_scope_checks_exact_request_and_native_result_instead_of_requiring_range_protocol(self):
         draft = {**scope(text='研发部'), 'selector': {'type': 'VALUES', 'members': ['研发部']}}

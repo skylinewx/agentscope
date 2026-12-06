@@ -56,10 +56,13 @@ result = [{'amount': sum(dec.Decimal(item) for item in chain(items))}]
                 validate_code(code)
 
     async def test_missing_container_never_runs_libraries_on_host(self):
-        with patch('analysis_extension.execution_runner.backend_factory', DockerBackend), patch('analysis_extension.execution_environment.prepare', AsyncMock(side_effect=AnalysisError('PYTHON_ENVIRONMENT_UNAVAILABLE', 'offline'))):
+        diagnostic = AnalysisError('PYTHON_ENVIRONMENT_UNAVAILABLE', '缺少当前版本的计算镜像', {'image': 'required'})
+        with patch('analysis_extension.execution_runner.backend_factory', DockerBackend), patch('analysis_extension.execution_environment.prepare', AsyncMock(side_effect=diagnostic)):
             with self.assertRaises(AnalysisError) as caught:
                 await execute_python('import pandas as pd\nresult=[{}]', [], 10)
         self.assertEqual(caught.exception.code, 'PYTHON_ENVIRONMENT_UNAVAILABLE')
+        self.assertEqual(str(caught.exception), str(diagnostic))
+        self.assertEqual(caught.exception.details, diagnostic.details)
 
 @unittest.skipUnless(os.environ.get('RUN_ANALYSIS_LIBRARY_TESTS') == '1', '真实 Docker 分析库回归需显式启用')
 class IsolatedLibraryTests(unittest.IsolatedAsyncioTestCase):

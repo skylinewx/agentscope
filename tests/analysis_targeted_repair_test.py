@@ -99,6 +99,20 @@ class TextRepairTests(TestCase):
         with self.assertRaises(AnalysisError):
             repair_request(saved, 'different:1', [edit('甲', '新')])
 
+    def test_rebinding_preserves_bound_values_and_requires_a_replacement_per_unknown(self):
+        saved = {'analysisRef': 'a:1', 'document': {'html': '<p>{{known}} {{x}} {{y}} {{analysisPartialReason}}</p>',
+                                                    'bindings': [{'key': 'known', 'valueRef': 'a'}]}}
+        before = deepcopy(saved)
+        bindings = {'op': 'replace', 'path': '/document/bindings', 'value': [{'key': 'resolved', 'valueRef': 'b'}]}
+        for change in (edit('{{known}}', '{{resolved}}'), edit('{{x}} {{y}}', '{{resolved}}'),
+                       edit('{{x}}', '{{undeclared}}'), edit('{{analysisPartialReason}}', '{{resolved}}')):
+            with self.subTest(change=change), self.assertRaises(AnalysisError):
+                repair_request(saved, 'a:1', [change, bindings])
+        for path in ('/document/datasets/0', '/presentation', '/document/missing'):
+            with self.subTest(path=path), self.assertRaises(AnalysisError):
+                repair_request(saved, 'a:1', [{'op': 'replace', 'path': path, 'value': []}])
+        self.assertEqual(saved, before)
+
     def test_text_cannot_change_tags_attributes_scripts_or_insert_markup(self):
         source = '<p title="属性">文字</p><script>脚本</script><p>跨<b>标签</b></p>'
         for old in ('属性', '脚本', '跨标签'):

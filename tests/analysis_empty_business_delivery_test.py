@@ -8,6 +8,28 @@ from analysis_business_query_test import business_fixture
 
 
 class EmptyBusinessDeliveryTests(TestCase):
+    def test_empty_filter_describes_only_its_own_executed_range(self):
+        from analysis_extension.business_tables import empty_filter_context
+        ctx = {'baseContext': 'ns', 'target': {'formCode': 'A'}, 'period': '2026N0001',
+               'effectiveDimensions': {'MD_ORG': 'loading-org', 'MD_CURRENCY': 'CNY'}}
+        result = {'targetId': 't', 'context': ctx, 'rows': []}
+        def batch(action, form, size):
+            summary = {'batchId': action, 'logicalTargetColumns': {'t': 'M'}, 'status': 'SUCCEEDED',
+                       'rangeSummary': {'dimensions': [{'dimCode': 'MD_ORG', 'memberCount': size}]}}
+            executed = {'batchId': action, 'disposition': 'SUCCEEDED', 'metrics': [
+                {'name': 'M', 'context': {**ctx, 'target': {'formCode': form}}}]}
+            return summary, executed
+        first, a = batch('a', 'A', 11)
+        second, b = batch('b', 'B', 51)
+        data = {'targets': [{'id': 't'}], 'valueFilter': {'batches': [first, second]},
+                'stepResults': [{'batchResults': [a, b]}]}
+        actual = empty_filter_context(data, result, ctx)
+        self.assertEqual(actual['filterRanges'], {'MD_ORG': '11 个成员'})
+        self.assertEqual(actual['effectiveDimensions'], {'MD_CURRENCY': 'CNY'})
+        data['stepResults'] = [{'batchResults': [b]}]
+        self.assertEqual(empty_filter_context(data, result, ctx), ctx)
+        self.assertEqual(ctx['effectiveDimensions']['MD_ORG'], 'loading-org')
+
     def test_all_source_nulls_are_delivered_as_cells_and_never_hide_a_value_or_an_error(self):
         capture, receipt = business_fixture()
         data = receipt['data']

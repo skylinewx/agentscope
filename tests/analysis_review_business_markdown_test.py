@@ -107,6 +107,23 @@ class ReviewBusinessMarkdownTests(unittest.TestCase):
         self.assertNotIn('输入第 1 至 1 行与第 1 段', body)
         self.assertIn('27', body)
 
+    def test_sparse_supplemental_values_keep_types_and_exact_input_positions(self):
+        shared = {'依赖': ['甲项', '乙项']}
+        rows = [{'ref':str(i), 'value':str(i), '分组':i} for i in range(6)]
+        for i in (0, 2, 3):
+            rows[i]['构成路径'] = shared
+        for i, value in enumerate([None, 0, '0', False, {}]):
+            rows[i]['原值'] = value
+        material = {'pythonRuns':[{'code':'result = inputs', 'inputRecords':rows}]}
+        wire = make_review_request(material).markdown
+        tables = parsed_tables(wire)
+        trace = next(t for t in tables if t[0] == ['适用输入行', '构成路径'])
+        self.assertEqual(trace[1:], [['1、3—4', '{"依赖":["甲项","乙项"]}']])
+        actual = next(t for t in tables if t[0] == ['适用输入行', '原值'])
+        self.assertEqual(actual[1:], [['1','null（来源空值）'], ['2','0'], ['3','"0"'],
+                                      ['4','false'], ['5','{}']])
+        self.assertIn('（字段不存在）', wire)
+
     def test_role_material_choices_remain_model_plan_without_replacing_user_request(self):
         material = {'userRequest': '解释异常对象的形成并与全体比较',
                     'analysisRequirement': {'origin': 'MODEL_PLAN', 'materials': [
@@ -220,6 +237,7 @@ class ReviewBusinessMarkdownTests(unittest.TestCase):
                        {'ref':'c','custom':{'x':'','note':'z'}}]}]}
         request=make_review_request(material)
         rows=next(table for table in parsed_tables(request.markdown) if 'custom.x' in table[0])
+        self.assertIn([['输入次序','来源数据行'], ['1','a'], ['2','b'], ['3','c']], parsed_tables(request.markdown))
         self.assertTrue(all(len(row)==len(rows[0]) for row in rows))
         self.assertIn('"1"',rows[1]); self.assertIn('1',rows[2]); self.assertIn('""',rows[3])
         self.assertIn('null（来源空值）',rows[2])

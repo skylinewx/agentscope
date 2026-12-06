@@ -51,16 +51,16 @@ def _conditions(table, target_label):
     effective = context.get('effectiveDimensions') or {}
     dimensions = fact.get('dimensions') or {}
     period = data_periods(table)
-    if period:
+    if period and 'DATATIME' not in table.hidden_dimensions:
         conditions['period'] = ('数据时期', dimensions.get('DATATIME') or fact.get('dataPeriod') or period, period)
     for code, member in dimensions.items():
-        if code != 'DATATIME':
+        if code != 'DATATIME' and code not in table.hidden_dimensions:
             conditions[('dimension', code)] = (field_name(table.labels, code),
                                                member, member_name(fact, code))
     loading_fields = {field['code']: field for field in (context.get('dimensions') or [])
                       if isinstance(field, dict) and field.get('code')}
     for code, member in effective.items():
-        if code in dimensions or code == 'DATATIME' or member is None:
+        if code in dimensions or code in table.hidden_dimensions or code == 'DATATIME' or member is None:
             continue
         field = loading_fields.get(code, {})
         label = field_name(table.labels, code)

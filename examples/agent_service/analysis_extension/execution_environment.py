@@ -15,7 +15,7 @@ from .numeric_policy import NUMERIC_POLICY
 
 ROOT = Path(__file__).resolve().parent
 ENVIRONMENT = ROOT / 'python-environment'
-WORKER_FILES = ('isolated_worker.py', 'python_program.py', 'python_sdk.py', 'execution_protocol.py', 'numeric_policy.py')
+WORKER_FILES = ('isolated_worker.py', 'python_program.py', 'python_sdk.py', 'execution_protocol.py', 'numeric_policy.py', 'budget_allocation.py')
 _ready = {}
 
 
@@ -101,6 +101,8 @@ class DockerBackend:
         policy = ExecutionPolicy.configured()
         try:
             environment = await asyncio.wait_for(prepare(), policy.prepare_seconds)
+        except AnalysisError:
+            raise
         except (OSError, asyncio.TimeoutError, ValueError) as error:
             raise AnalysisError('PYTHON_ENVIRONMENT_UNAVAILABLE', '分析环境准备检查失败，原输入保留。') from error
         gate = Admission(policy, environment['capacity'])

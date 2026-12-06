@@ -1317,80 +1317,78 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         self,
     ) -> None:
         """Read cache is kept when the same file is still read in context."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            file_path = os.path.join(temp_dir, "test.txt")
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write("content\n")
-
-            model = MockModel(context_size=100)
-            agent = Agent(
-                name="Friday",
-                system_prompt="".join(["0" for _ in range(20 * 4)]),
-                model=model,
-                context_config=ContextConfig(
-                    trigger_ratio=0.7,
-                    reserve_ratio=0.6,
-                ),
-                state=AgentState(
-                    session_id="123",
-                    context=[
-                        AssistantMsg(
-                            "Friday",
-                            [
-                                ToolCallBlock(
-                                    id="read-call-1",
-                                    name="Read",
-                                    input=json.dumps(
-                                        {"file_path": file_path},
-                                    ),
+        # The mock token budget is fixed, so use a workspace path with fixed length.
+        file_path = "/workspace/test.txt"
+        model = MockModel(context_size=100)
+        agent = Agent(
+            name="Friday",
+            system_prompt="".join(["0" for _ in range(20 * 4)]),
+            model=model,
+            context_config=ContextConfig(
+                trigger_ratio=0.7,
+                reserve_ratio=0.6,
+            ),
+            state=AgentState(
+                session_id="123",
+                context=[
+                    AssistantMsg(
+                        "Friday",
+                        [
+                            ToolCallBlock(
+                                id="read-call-1",
+                                name="Read",
+                                input=json.dumps(
+                                    {"file_path": file_path},
                                 ),
-                            ],
-                            id="1",
-                        ),
-                        UserMsg(
-                            "User",
-                            "".join(["2" for _ in range(30 * 4)]),
-                            id="2",
-                        ),
-                        AssistantMsg(
-                            "Friday",
-                            [
-                                ToolCallBlock(
-                                    id="read-call-2",
-                                    name="Read",
-                                    input=json.dumps(
-                                        {"file_path": file_path},
-                                    ),
+                            ),
+                        ],
+                        id="1",
+                    ),
+                    UserMsg(
+                        "User",
+                        "".join(["2" for _ in range(30 * 4)]),
+                        id="2",
+                    ),
+                    AssistantMsg(
+                        "Friday",
+                        [
+                            ToolCallBlock(
+                                id="read-call-2",
+                                name="Read",
+                                input=json.dumps(
+                                    {"file_path": file_path},
                                 ),
-                            ],
-                            id="3",
-                        ),
-                    ],
-                ),
-                toolkit=Toolkit(),
-            )
-            await agent.state.tool_context.cache_file(
-                file_path=file_path,
-                lines=["content\n"],
-            )
+                            ),
+                        ],
+                        id="3",
+                    ),
+                ],
+            ),
+            toolkit=Toolkit(),
+        )
+        await agent.state.tool_context.cache_file(
+            file_path=file_path,
+            lines=["content\n"],
+            mtime=1.0,
+        )
 
-            model.set_structured_response(
-                StructuredResponse(
-                    content={
-                        "task_overview": "1",
-                        "current_state": "2",
-                        "important_discoveries": "3",
-                        "next_steps": "4",
-                        "context_to_preserve": "5",
-                    },
-                ),
-            )
+        model.set_structured_response(
+            StructuredResponse(
+                content={
+                    "task_overview": "1",
+                    "current_state": "2",
+                    "important_discoveries": "3",
+                    "next_steps": "4",
+                    "context_to_preserve": "5",
+                },
+            ),
+        )
 
-            await agent.compress_context()
+        await agent.compress_context()
 
-            self.assertIsNotNone(
-                await agent.state.tool_context.get_cache(file_path),
-            )
+        self.assertIsNotNone(
+            await agent.state.tool_context.get_cache(file_path, mtime=1.0),
+        )
 
     async def test_context_compression_clears_unreferenced_read_cache(
         self,

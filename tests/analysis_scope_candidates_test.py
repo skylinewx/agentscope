@@ -8,6 +8,50 @@ from analysis_extension.capture import ReceiptCapture
 from analysis_extension.business_tables import model_text
 
 
+class ReleasedFormSubjectTest(TestCase):
+    def test_initial_business_slice_survives_reclassification_while_explicit_subsets_remain_available(self):
+        from analysis_extension.scope_candidates import check_released_form_subject
+        subject = '服务计划'
+        question = '看看甲部门今年的服务计划'
+        origin = {'resourceId':'budget','serverName':'ontology','connectionFingerprint':'local'}
+        old = {'question':question,'contextId':'ctx','scope':{'formNames':[subject]},
+               'intentDraft':{'targets':[{'id':'a','businessPhrases':[{'text':subject}]}]}}
+        failed = {'originalToolName':'execute_budget_query','turnKey':'turn','request':old,**origin,
+                  'response':{'status':'FAILED','error':{'code':'QUERY_SCOPE_SELECTION_REQUIRED'}}}
+        turn = SimpleNamespace(state={'mode':'DIRECT','request':question,'turnKey':'turn','queryCaptureRefs':['cap'],
+                               'intentDecisions':{'form':{'operation':'CLEAR'}}},service=Mock())
+        turn.service.store.get_capture.return_value = failed
+        turn.service.sources.for_capture.return_value.raw_receipt.side_effect = lambda r:r
+        request = {'contractVersion':'2.0','contextId':'ctx','scope':{'periodCode':'2028N0001'},
+                   'intentDraft':{'targets':[{'id':'a','businessPhrases':[{'text':'用量'}]},
+                                              {'id':'b','businessPhrases':[{'text':'单价'}]}],
+                                  'dimensionScopes':[{'id':'dept','targetIds':['a','b'],'dimensionHint':'部门',
+                                                      'selector':{'type':'VALUES','members':['甲部门']}}]}}
+        with self.assertRaises(AnalysisError) as caught:
+            check_released_form_subject(turn,origin,request)
+        self.assertEqual(caught.exception.code,'QUERY_BUSINESS_SUBJECT_NARROWED')
+        next_request = caught.exception.details['nextQuery']
+        self.assertEqual(next_request['intentDraft']['targets'],[{'id':'a','businessPhrases':[{'text':subject}]}])
+        self.assertEqual(next_request['intentDraft']['dimensionScopes'][0]['targetIds'], ['a'])
+        self.assertEqual(next_request['scope'],request['scope'])
+        check_released_form_subject(turn,origin,next_request)
+        for context,query,previous in (
+            ({'request':'只看服务计划的用量和单价'},request,{}),
+            ({}, {**request,'scope':{'formCodes':['verified']}}, {}),
+            ({},request,{'turnKey':'older'}),
+            ({},request,{'response':{'status':'SUCCEEDED','data':{'complete':True}}}),
+        ):
+            with self.subTest(context=context,override=previous):
+                turn.service.store.get_capture.return_value = {**failed,**previous}
+                check_released_form_subject(SimpleNamespace(state={**turn.state,**context},service=turn.service),origin,query)
+
+        turn.state['queryCaptureRefs'].append('broad')
+        broad = {**failed, 'request':{**next_request, 'question':question},
+                 'response':{'status':'SUCCEEDED', 'data':{'complete':True}}}
+        turn.service.store.get_capture.side_effect = lambda _, ref: {'cap':failed, 'broad':broad}[ref]
+        check_released_form_subject(turn, origin, request)
+
+
 class ExpandedTargetSearchTest(IsolatedAsyncioTestCase):
     async def test_searches_only_the_unlocated_quote_once_and_returns_real_choices(self):
         from analysis_extension.query_recovery import expand_targets

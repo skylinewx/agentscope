@@ -9,7 +9,7 @@ def concept(value):
     value = re.sub(r'\s+', '', str(value)).casefold()
     if value in ('单位', '机构', '组织机构', '公司', '企业', '组织', '集团', 'md_org'):
         return '组织机构'
-    if value in ('情景', '场景', 'md_scene'):
+    if value in ('情景', '场景', '本期情景', 'md_scene'):
         return '情景'
     if value in ('时期', '期间', 'datatime'):
         return '时期'
@@ -17,6 +17,12 @@ def concept(value):
 
 
 STANDARD_FIELDS = {'组织机构': 'population', '情景': 'scenario', '时期': 'period'}
+
+
+def scenario_name(value):
+    """Match the budget application's three standard scenario captions and codes."""
+    plain = (value or '').strip().upper().removesuffix('数').removesuffix('值')
+    return {'FORECAST': '预计', '预计完成': '预计', 'ACTUAL': '实际', 'BUDGET': '预算'}.get(plain, plain)
 
 
 def current_organization(scope, question):
@@ -282,7 +288,8 @@ def snapshot(state, captures):
         for record in state.get('dimensionScopeCaptures', {}).get(ref, []):
             key = scope_identity(record)
             choices = by_concept.setdefault(key, {})
-            selector = record.get('conditionId') or digest(record['draft']['selector'])
+            selector = (record.get('conditionId') or (record.get('confirmedSource') or {}).get('scopeId')
+                        or digest(record['draft']['selector']))
             if selector not in choices or (record.get('confirmedTurn') or 0) > (choices[selector].get('confirmedTurn') or 0):
                 choices[selector] = record
     result = []
@@ -321,7 +328,213 @@ def _new_query_scopes(records, scopes, question):
             for role, record in applicable]
 
 
-def inherit(turn, request):
+def _confirmed_scenario_operand(scope, records, question):
+    """Resolve an explicitly chosen operand to one previously returned dimension member."""
+    selector = scope.get('selector') or {}
+    members = selector.get('members') or []
+    if (scope.get('confirmedSource') or concept(scope.get('dimensionHint')) != '情景'
+            or set(selector) != {'type', 'members'} or selector.get('type') != 'VALUES' or len(members) != 1):
+        return None
+    member = members[0]
+    if not isinstance(member, str) or not member:
+        return None
+    name = scenario_name(member)
+    if member not in question and (not name or name not in question):
+        return None
+    matches = []
+    identities = set()
+    for record in records:
+        proof = record.get('confirmedSource') or {}
+        if not all(proof.get(key) for key in ('executionId', 'querySessionId', 'contextId', 'scopeId')):
+            continue
+        old = record['draft']['selector']
+        if old != selector:
+            continue
+        bindings = record.get('bindings') or []
+        if not bindings or any(
+                b.get('dimCode') != 'MD_SCENE' or not b.get('valueDomain')
+                or len(b.get('condition', {}).get('values', [])) != 1
+                or not isinstance(b['condition']['values'][0], str) or not b['condition']['values'][0]
+                for b in bindings):
+            continue
+        identities.update((b['valueDomain'], b['condition']['values'][0]) for b in bindings)
+        matches.append(record)
+    if len(identities) == 1:
+        return max(matches, key=lambda r: r.get('confirmedTurn') or 0)
+
+
+def names_multiple_confirmed_scenarios(records, question):
+    """A previous scalar cannot describe both requested operands of one native scenario domain."""
+    choices = {}
+    for record in records:
+        role = scope_identity(record)
+        if {code for code, _ in role} != {'MD_SCENE'}:
+            continue
+        choices.setdefault(role, []).append(record)
+    for group in choices.values():
+        names = set()
+        for record in group:
+            scope = record['draft']
+            if _confirmed_scenario_operand(scope, group, question):
+                names.add(scenario_name(scope['selector']['members'][0]))
+                if len(names) > 1:
+                    return True
+    return False
+
+
+def _current_scope_coverage(records, scopes, targets, question, target_phrases=None):
+    """Map current, evidenced choices to their metadata role and target, before applying history."""
+    roles = {}
+    for record in records:
+        roles.setdefault(scope_identity(record), []).append(record)
+    covered = {}
+    for scope in scopes:
+        hint = concept(scope.get('dimensionHint'))
+        matches = [role for role, rows in roles.items() if any(hint in _scope_aliases(row) for row in rows)]
+        if len(matches) != 1:
+            continue
+        role = matches[0]
+        selector = scope.get('selector') or {}
+        proof = scope.get('confirmedSource')
+        quote = scope.get('sourceText') or ''
+        # Native scenario selectors can arrive without a quote. The language binder
+        # anchors their actual member words in the question after scope inheritance.
+        if not quote and {code for code, _ in role} == {'MD_SCENE'}:
+            quote = question
+        same = [r for r in roles[role] if r['draft']['selector'] == selector]
+        # The public tool accepts selectors without sourceText. A named target can
+        # supply the verbatim evidence for its own previously confirmed member.
+        selected_ids = scope.get('targetIds') or []
+        members = selector.get('members') or []
+        if (not quote and not proof and same and target_phrases and selected_ids and len(members) == 1
+                and members[0] in question and all(members[0] in target_phrases.get(t, ()) for t in selected_ids)):
+            quote = members[0]
+        if proof:
+            valid = any(r.get('confirmedSource') == proof for r in same)
+        else:
+            terms = selector_evidence(selector)
+            valid = (set(selector) == {'type', 'members'} and selector['type'] == 'VALUES'
+                     and terms and quote and quote in question and (
+                         all(term and term in quote for term in terms)
+                         or any(r['draft'].get('sourceText') == quote for r in same)))
+            # Request inheritance checks the operands before the native proofs are attached.
+            if not valid and {code for code, _ in role} == {'MD_SCENE'}:
+                valid = _confirmed_scenario_operand(scope, same, question) is not None
+        if valid:
+            selected = set(scope.get('targetIds') or targets)
+            if selected <= targets:
+                for target in selected:
+                    covered.setdefault(role, {}).setdefault(target, []).append(scope)
+    return covered
+
+
+def scenario_target_choices(records, draft, question):
+    """Current scenario operands belong to their own targets; the native resolver chooses the member codes."""
+    roles = {}
+    for record in records:
+        role = scope_identity(record)
+        if {code for code, _ in role} == {'MD_SCENE'}:
+            roles.setdefault(role, set()).update(selector_evidence(record['draft']['selector']))
+    if len(roles) != 1:
+        return {}
+    role, historical = next(iter(roles.items()))
+    selected = set()
+    targets = {t['id'] for t in draft.get('targets', [])}
+    scopes = _current_scope_coverage([r for r in records if scope_identity(r) == role],
+                                     draft.get('dimensionScopes', []), targets, question)
+    selected.update(scopes.get(role, {}))
+    for target in draft.get('targets', []):
+        for phrase in [*draft.get('sharedConditions', []), *target.get('businessPhrases', [])]:
+            text = phrase.get('text') or ''
+            quote = phrase.get('sourceText') or question
+            if not text or not quote or quote not in question:
+                continue
+            # These are the budget domain's operand words, not configured scenario members.
+            operand = re.fullmatch(r'(预算|实际|预计)(?:数|值)?', text)
+            if (text in historical and text in quote) or (operand and operand[1] in quote):
+                selected.add(target['id'])
+                break
+    return {role: selected} if selected else {}
+
+
+def _form_metric_locators(turn, records, request):
+    """A form-qualified metric resolves its own row in that form's value domain."""
+    from .condition_context import SYSTEM_DIMENSIONS, _metric_target_labels
+    scope, draft = request.get('scope') or {}, request.get('intentDraft') or {}
+    if not (scope.get('formNames') or scope.get('formCodes')) or (request.get('basis') or {}).get('kind', 'INTENT') != 'INTENT':
+        return set()
+    targets = [{p['text'] for p in target.get('businessPhrases', []) if p.get('text')}
+               for target in draft.get('targets', [])]
+    terms = set.intersection(*targets) if targets else set()
+    candidates = {}
+    for record in records:
+        selector = record['draft']['selector']
+        members = selector.get('members') or []
+        if (set(selector) != {'type', 'members'} or selector['type'] != 'VALUES' or len(members) != 1
+                or members[0] not in terms or not record.get('captureRef') or not record.get('conditionId')):
+            continue
+        bindings = record.get('bindings') or []
+        if not bindings or any(not b.get('valueDomain') or b.get('dimCode') in SYSTEM_DIMENSIONS
+                               or set(b.get('condition', {})) != {'dimCode', 'values'}
+                               or len(b['condition']['values']) != 1 for b in bindings):
+            continue
+        keys = {(b['valueDomain'], b['condition']['values'][0]) for b in bindings}
+        candidates.setdefault((record['captureRef'], members[0]), {})[record['conditionId']] = keys
+
+    locators = set()
+    for (ref, term), conditions in candidates.items():
+        keys = set.union(*conditions.values())
+        if len({domain for domain, _ in keys}) < 2:
+            continue
+        try:
+            capture = turn.service.store.get_capture(turn.service.owner, ref)
+        except AnalysisError as error:
+            if error.code != 'NOT_FOUND':
+                raise
+            continue
+        data = turn.service.sources.for_capture(capture).raw_receipt(capture['response']).get('data') or {}
+        headers = _metric_target_labels(data)
+        for target in data.get('targets', []):
+            for clause in target.get('allOf', []):
+                if clause.get('term') != term:
+                    continue
+                choices = {(m.get('baseDataCode'), m.get('objectCode')) for m in clause.get('anyOf', [])}
+                if (choices == keys and len(choices) == len({domain for domain, _ in choices})
+                        and any((domain, member) in choices and target.get('label') in labels
+                                for (_, domain, member), labels in headers.items())):
+                    locators.update(conditions)
+    return locators
+
+
+def _legacy_projected_scopes(turn, records, axes):
+    """Find projected scopes whose older session index kept only the original receipt reference."""
+    candidates = {}
+    for record in records:
+        ref = record.get('captureRef')
+        scope_id = (record.get('confirmedSource') or {}).get('scopeId')
+        if ref and scope_id and not record.get('bindings'):
+            candidates.setdefault(ref, set()).add(scope_id)
+    matched = set()
+    for ref, scope_ids in candidates.items():
+        try:
+            capture = turn.service.store.get_capture(turn.service.owner, ref)
+        except AnalysisError as error:
+            if error.code != 'NOT_FOUND':
+                raise
+            continue
+        if not capture.get('response'):
+            continue
+        receipt = turn.service.sources.for_capture(capture).raw_receipt(capture['response'])
+        resolutions = (receipt.get('data') or {}).get('scopeResolution', [])
+        for scope_id in scope_ids:
+            codes = {item.get('dimCode') for item in resolutions
+                     if item.get('id') == scope_id and item.get('status') == 'RESOLVED'}
+            if len(codes) == 1 and codes <= axes:
+                matched.add((ref, scope_id))
+    return matched
+
+
+def inherit(turn, request, *, current_scenarios=None):
     context = turn.state.get('followupContext', {})
     if context.get('mode', 'CONTINUE') not in ('CONTINUE', 'NEW'):
         return request
@@ -354,6 +567,24 @@ def inherit(turn, request):
     independent = new_context or (intent_basis and named_targets and not context.get('contextRefs')
                                   and not turn.state.get('adoptedInputs'))
     applicable = _new_query_scopes(previous, scopes, request.get('question', '')) if independent else previous
+    if cohort:
+        replaced = _legacy_projected_scopes(turn, applicable, cohort)
+        applicable = [r for r in applicable
+                      if (r.get('captureRef'), (r.get('confirmedSource') or {}).get('scopeId')) not in replaced]
+    form_locators = _form_metric_locators(turn, applicable, request)
+    applicable = [r for r in applicable if r.get('conditionId') not in form_locators]
+    for item in current:
+        known = _confirmed_scenario_operand(item, applicable, question)
+        if known and not changes.intersection(_scope_aliases(known)):
+            item.update(confirmedSource=deepcopy(known['confirmedSource']), sourceText=known['draft']['sourceText'])
+    target_ids = {t['id'] for t in targets} or {'*'}
+    target_phrases = {t['id']: {p.get('text') for p in t.get('businessPhrases', [])} for t in targets}
+    coverage = _current_scope_coverage(applicable, current, target_ids, question, target_phrases)
+    if current_scenarios is None:
+        current_scenarios = scenario_target_choices(applicable, draft, question)
+    for role, chosen in current_scenarios.items():
+        for target in chosen & target_ids:
+            coverage.setdefault(role, {}).setdefault(target, [])
     for record in applicable:
         if record.get('scopeField') == 'period':
             continue
@@ -371,6 +602,21 @@ def inherit(turn, request):
         if (record.get('appliesToAllTargets') and '组织机构' in aliases
                 and any(current_organization(item, request.get('question', '')) for item in scopes)):
             continue
+        role = scope_identity(record)
+        explicit = coverage.get(role, {})
+        if any(len(choices) > 1 for choices in explicit.values()):
+            raise AnalysisError('FOLLOWUP_DIMENSION_SCOPE_CONFLICT', '同一取值目标的维度范围存在重复声明。',
+                                {'dimensionHint': old['dimensionHint'], 'targetIds': sorted(explicit)})
+        if record.get('ambiguousScope'):
+            unresolved = target_ids - explicit.keys()
+            if not unresolved:
+                continue
+            candidates = [{'sourceText': r['draft']['sourceText'], 'selector': r['draft']['selector'],
+                           'source': r.get('confirmedSource'), 'targetIds': r['draft'].get('targetIds', [])}
+                          for r in applicable if scope_identity(r) == role]
+            raise AnalysisError('FOLLOWUP_DIMENSION_SCOPE_AMBIGUOUS',
+                '这些取值目标在同一维度有不同范围。请按目标选择已有来源，或填写本轮原话支持的范围。',
+                {'dimensionHint': old['dimensionHint'], 'targetIds': sorted(unresolved), 'choices': candidates})
         proof = record.get('confirmedSource') or {}
         if proof and not (proof.get('contextId') and proof.get('querySessionId')):
             capture = turn.service.store.get_capture(turn.service.owner, record['captureRef'])
@@ -378,10 +624,17 @@ def inherit(turn, request):
             if not receipt.get('context', {}).get('contextId') or not receipt.get('querySessionId'):
                 raise AnalysisError('SOURCE_CONTEXT_UNAVAILABLE', '历史范围缺少原始查询凭据，需要重新确认该范围。')
             proof.update(contextId=receipt['context']['contextId'], querySessionId=receipt['querySessionId'])
-        if record.get('ambiguousScope'):
-            raise AnalysisError('FOLLOWUP_DIMENSION_SCOPE_AMBIGUOUS',
-                '所选历史结果在同一维度上具有不同范围，请选择来源或明确本轮范围，不能丢弃条件。',
-                {'dimensionHint': old['dimensionHint']})
+        if explicit and (record.get('appliesToAllTargets') or explicit.keys() >= target_ids):
+            uncovered = target_ids - explicit.keys()
+            if not uncovered:
+                continue
+            item = deepcopy(old)
+            item.update(targetIds=sorted(uncovered), id=record.get('conditionId') or old['id'])
+            if proof.get('executionId'):
+                item['confirmedSource'] = deepcopy(proof)
+            scopes.append(item)
+            inherited_text.extend(selector_evidence(old['selector']))
+            continue
         matches = [item for item in current if concept(item.get('dimensionHint')) in aliases and
                    (not (item.get('confirmedSource') or {}).get('scopeId') or not record.get('conditionId')
                     or item['confirmedSource']['scopeId'] == record['conditionId'])
@@ -445,6 +698,8 @@ def validate_execution(request, data):
     targets = {target['id']: target for target in data.get('targets', [])}
     origins = {origin['originId']: origin for origin in data.get('origins', [])}
     batches = {batch['batchId']: batch for step in data.get('stepResults', []) for batch in step.get('batchResults', [])}
+    forms = {step['stepId']: step.get('formResults', []) for step in data.get('stepResults', [])
+             if step.get('operation') == 'FORM_VIEW_QUERY' and step.get('stepId')}
     for result in data.get('resultSets', []):
         target = targets.get(result.get('targetId'), {})
         logical_id = target.get('logicalTargetId', str(target.get('id', '')).split(':', 1)[0])
@@ -476,6 +731,10 @@ def validate_execution(request, data):
                             valid = False
                     if not valid:
                         raise AnalysisError('BUDGET_QUERY_SCOPE_UNVERIFIED', '模型绑定改变了用户要求的范围类型。')
+                    if any(_exact_form_scope(condition, binding_key, form, row, origin)
+                           for ref in row.get('originRefs', []) for origin in [origins.get(ref, {})]
+                           if origin.get('sourceType') == 'FORM_RUNTIME' for form in forms.get(origin.get('stepId'), [])):
+                        continue
                     if request.get('purpose') == 'PREPARE_MATERIALS':
                         proof = data.get('scopeVerification', {})
                         coordinate = {'binding': binding_key, 'targetId': result.get('targetId'),
@@ -498,6 +757,22 @@ def validate_execution(request, data):
                         raise AnalysisError('BUDGET_QUERY_SCOPE_UNVERIFIED',
                             '实际批量请求没有执行已声明的维度范围，不能用默认维值代替全部或下级。',
                             {'scopeId': draft['id'], 'dimCode': binding['dimCode']})
+
+
+def _exact_form_scope(condition, binding, form, row, origin):
+    members = condition.get('values')
+    if (set(condition) != {'dimCode', 'values'} or not isinstance(members, list)
+            or len(members) != 1 or form.get('disposition') != 'SUCCEEDED'):
+        return False
+    runtime = form.get('runtime') or {}
+    source = origin.get('runtime') or {}
+    context = runtime.get('context') or {}
+    dim, member = condition['dimCode'], members[0]
+    return (member is not None and bool(source.get('cell')) and bool(source.get('observationId'))
+            and source['observationId'] == (runtime.get('observation') or {}).get('observationId')
+            and binding == (context.get('target') or {}).get('formBindingKey')
+            and all(mapping.get(dim) == member for mapping in
+                    (context.get('requestedDimensions') or {}, context.get('effectiveDimensions') or {}, row.get('dimensions') or {})))
 
 
 def _exact_scope_admitted(expected, batch, row, origin):

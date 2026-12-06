@@ -2,6 +2,7 @@
 import json
 from collections import Counter, defaultdict, deque
 from copy import deepcopy
+from itertools import islice
 from time import perf_counter
 from uuid import uuid4
 
@@ -14,15 +15,39 @@ from .review_encoding import pack_review_records
 def artifact_closeout_records(artifact):
     """Keep all business facts and local checks; omit repeated transport/provenance details."""
     from .display_tables import display_facts
+    from .dimension_display import hidden_dimensions, visible_title
     from .review_revision import formula_review_trace
     from .formula_check_summary import summarize
     fields = ('factId', 'sourceContextId', 'objectId', 'objectLabel', 'objectLabelState', 'sourceObjectId',
               'objectModelCode', 'inputRole', 'inputMemberships', 'headers', 'measureCode', 'period', 'dataPeriod', 'executionPeriod',
               'dimensions', 'effectiveDimensions', 'dimensionNames', 'value', 'valueType', 'valueState',
               'unit', 'unitBasis', 'scale', 'scaleBasis', 'precision', 'formula', 'formulaStatus', 'expression',
-              'taskName', 'formName', 'cellAddress')
-    facts = [{key: deepcopy(fact[key]) for key in fields if key in fact}
-             for fact in display_facts(artifact.get('facts', []))]
+              'taskName', 'formName', 'cellAddress', 'bindingRef', 'sourceMeasureCode', 'modelCode', 'formulaTarget')
+    cohort_sources = {}
+    for source in artifact.get('sourceContexts', []):
+        coordinate = source.get('dataContext') or {}
+        if source.get('source') and source.get('sourceContextId') and coordinate.get('sourceId') and coordinate.get('snapshotId'):
+            cohort_sources[source['sourceContextId']] = digest([source['source'],
+                {k: v for k, v in coordinate.items() if k != 'asOf'}])
+    scopes = {(scope.get('captureRef'), scope.get('batchId')): scope for scope in
+              (artifact.get('scope') or {}).get('sourceScopes', []) if scope.get('captureRef')}
+    facts = []
+    for fact in display_facts(artifact.get('facts', [])):
+        row = {key: deepcopy(fact[key]) for key in fields if key in fact}
+        if source_key := cohort_sources.get(fact.get('sourceContextId')):
+            row['cohortSource'] = source_key
+        if title := visible_title(fact):
+            row['title'] = title
+        if 'grain' in fact:
+            row['grain'] = list(fact['grain'])
+        row.pop('headers', None)
+        if hidden := hidden_dimensions(fact):
+            row['hiddenDimensionCodes'] = sorted(hidden)
+        scope = scopes.get((fact.get('captureRef'), fact.get('batchId')), {})
+        if labels := scope.get('dimensionLabels'):
+            row['dimensionLabels'] = {dim: labels[dim] for dim in fact.get('dimensions', {})
+                                      if dim in labels and dim not in hidden}
+        facts.append(row)
     computed = deepcopy(artifact.get('derivedValues', []))
     for value in computed:
         if value.get('operator') == 'FORMULA_CHECK' and value.get('formulaTrace'):
@@ -60,6 +85,33 @@ def query_closeout_facts(sources):
     return facts
 
 
+def current_sources_on_timeout(turn):
+    """Scope a confirmed budget timeout to the turn that actually made the failed call."""
+    cited = set((turn.state.get('blocked') or {}).get('failedToolCallIds', []))
+    if not cited:
+        return None
+    current = set()
+    timed_out = False
+    for ref in turn.state.get('queryCaptureRefs', []):
+        try:
+            capture = turn.service.store.get_capture(turn.service.owner, ref)
+        except AnalysisError:
+            continue  # Missing evidence cannot identify the blocker or supply a current value.
+        if capture.get('turnKey') != turn.state['turnKey']:
+            continue
+        current.add(ref)
+        if capture.get('toolCallId') not in cited or capture.get('originalToolName') != 'execute_budget_query':
+            continue
+        try:
+            receipt = turn.service.sources.for_capture(capture).raw_receipt(capture['response'])
+        except AnalysisError:
+            continue
+        if receipt.get('status') in ('PARTIAL', 'FAILED') and any(
+                group.get('code') == 'SOURCE_TIMEOUT' for group in (receipt.get('data') or {}).get('unresolvedGroups', [])):
+            timed_out = True
+    return current if timed_out else None
+
+
 def closeout_material(turn, evidence=None, artifact=None):
     """保留身份和条件；有容量边界时明确材料不全，禁止伪装成全量分析。"""
     material = {'userRequest': turn.state.get('request'), 'goal': turn.state.get('goal'),
@@ -92,6 +144,11 @@ def closeout_material(turn, evidence=None, artifact=None):
                                      **delivery_projection(run)}
                                     for run in evidence.get('pythonRuns', [])
                                     if any(output.get('derivedId') in roots for output in run.get('outputs', []))]
+    from .forecast_delivery import closing_source_facts
+    selected = closing_source_facts(turn.state, facts, material['contexts'])
+    if len(selected) < len(facts):
+        material['projection'] = '已按本轮取值目标筛选全年预计、已结账月份实际及剩余月份预计的来源行。'
+    facts = selected
     # Source-only delivery never prints unreviewed scripts or their results.
     # They remain in the artifact, and must not displace the source rows here.
     material['unreviewedCalculationCount'] = sum(value.get('operator') != 'FORMULA_CHECK' for value in computed)
@@ -126,7 +183,9 @@ def closeout_material(turn, evidence=None, artifact=None):
             if group:
                 pending.append(group)
 
-    for field, records in (('computed', computed), ('facts', round_robin())):
+    rows = round_robin()
+    # Keep an actual source row from each business context and value state before large check traces.
+    for field, records in (('facts', islice(rows, len(groups))), ('computed', computed), ('facts', rows)):
         for record in records:
             value = json_values(record)
             size = len(json.dumps(value, ensure_ascii=False)) + 2

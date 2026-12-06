@@ -15,6 +15,22 @@ import analysis_source_boundary_test as source_fixtures
 
 
 class ReportReviewDeliveryTests(PresentationCase):
+    def test_exact_range_finding_uses_quoted_numbers_and_preserves_other_advice(self):
+        from analysis_extension.formula_check_summary import normalize_review_issue
+        for statement, value, low, high, claim, expected in (
+            ('价格995.11元处于995.81—1,040.43元的区间', '995.11', '995.81', '1040.43', 'INSIDE_CLOSED', 'BLOCKING'),
+            ('价格995.81元处于995.81—1,040.43元的区间', '995.81', '995.81', '1040.43', 'INSIDE_CLOSED', 'ADVISORY'),
+            ('变动−2落在−4至−2区间之外', '-2', '-4', '-2', 'OUTSIDE_CLOSED', 'BLOCKING'),
+            ('价格995.11元接近常规水平', '995.11', '995.81', '1040.43', 'INSIDE_CLOSED', 'ADVISORY'),
+        ):
+            finding = {'code': 'ANSWER_MISMATCH', 'severity': 'ADVISORY', 'statement': statement,
+                       'evidenceRefs': ['fact-1'], 'rangeCheck': dict(value=value, lower=low, upper=high, claim=claim)}
+            with self.subTest(statement=statement):
+                self.assertEqual(normalize_review_issue(finding, {'documentText': statement})['severity'], expected)
+                self.assertEqual(normalize_review_issue(finding, {'documentText': '另一版报告'})['severity'], 'ADVISORY')
+                self.assertEqual(normalize_review_issue({**finding, 'rangeCheck': None},
+                                                        {'documentText': statement})['severity'], 'ADVISORY')
+
     async def prepare(self):
         capture, selectors, scope = source_fixtures.SourceBoundaryTests.json_capture(self)
         built = await self.service.build([capture], selectors, scope, [], 'data')
@@ -167,6 +183,46 @@ class ReportReviewDeliveryTests(PresentationCase):
         await self.service.publish(analysisRef=self.ref, requestKey='resume-again', resumeReview=True)
         self.assertEqual(len(calls), 1)
 
+    async def test_recheck_reads_the_published_markdown_after_a_local_revision(self):
+        from analysis_extension.render_evidence import bound_markdown
+        request = await self.prepare()
+        document = request['document']
+        document.pop('html')
+        document['markdown'] = '开头的费用为 {{value}}。\n\n已修正中间段。\n\n末段保留原数据。'
+        excerpt = '局部核对：已修正中间段。'
+
+        async def pending(_artifact):
+            material = {'reviewStage':'FINAL_BUSINESS', 'documentTextBasis':'VERIFIED_MARKDOWN',
+                        'revisionFocus':{'scope':'MARKDOWN_DELTA','previousIssues':[]}, 'documentText':excerpt}
+            record = begin_review(self.turn, self.ref, 'delta', [material], REVIEW_PROMPT)
+            record['parts'][0].update(status='UNAVAILABLE', failure={'code':'HOST_WAIT_TIMEOUT'})
+            save_review(self.turn, record)
+            raise AnalysisError('REVIEW_UNAVAILABLE', '局部审查中断')
+
+        self.service.preview_reviewer = pending
+        await self.service.publish(**request, previewOnly=True)
+        await self.service.publish_available_report(self.ref, 'REVIEW_LIMIT')
+        frozen = self.store.get_analysis(OWNER, self.ref)
+        complete_text = bound_markdown(frozen['freeDocument'], frozen.get('partialReason'))
+        self.assertNotIn('{{value}}', complete_text)
+        received = []
+
+        async def reviewer(_prompt, payload):
+            received.append(payload)
+            return with_coverage({'issues':[]})
+
+        self.service.material_reviewer = reviewer
+        self.service.turn = TurnCompletion(self.service, current_turn(AgentState(), UserMsg('user', '继续上次审查')))
+        await self.service.publish(analysisRef=self.ref, requestKey='resume-delta', reviewAction='RESUME')
+        self.assertEqual([review_material(p)['documentText'] for p in received], [excerpt])
+        self.service.turn = TurnCompletion(self.service, current_turn(AgentState(), UserMsg('user', '复核整份报告')))
+        await self.service.publish(analysisRef=self.ref, requestKey='review-full', reviewAction='REVIEW')
+        self.assertEqual(len(received), 2)
+        self.assertEqual(review_material(received[1])['documentText'], complete_text)
+        self.assertNotIn('revisionFocus', review_material(received[1]))
+        self.assertIn('末段保留原数据。', received[1].markdown)
+        self.assertEqual(self.store.get_analysis(OWNER, self.ref), frozen)
+
     async def test_view_resume_and_fresh_business_review_have_distinct_costs_and_goals(self):
         request = await self.prepare()
         self.service.preview_reviewer = self.partial_review
@@ -178,13 +234,13 @@ class ReportReviewDeliveryTests(PresentationCase):
             return with_coverage({'issues': []})
         self.service.material_reviewer = reviewer
         self.service.turn = TurnCompletion(self.service, current_turn(AgentState(), UserMsg('user', '继续未完成的审查')))
-        for n, action in enumerate(('VIEW', 'RESUME', 'RESUME')):
+        for n, action in enumerate(('VIEW', 'REVIEW', 'REVIEW', 'RESUME')):
             await self.service.publish(analysisRef=self.ref, requestKey=str(n), reviewAction=action)
         self.assertEqual(len(calls), 1)
         for goal in ('复核整篇报告的趋势', '复核全年金额'):
             self.service.turn = TurnCompletion(self.service, current_turn(AgentState(), UserMsg('user', goal)))
             before = len(calls)
-            await self.service.publish(analysisRef=self.ref, requestKey='fresh', reviewAction='RECHECK')
+            await self.service.publish(analysisRef=self.ref, requestKey='fresh', reviewAction='REVIEW')
             fresh = calls[before:]
             self.assertEqual(len(fresh), 2)
             for payload in fresh:

@@ -494,11 +494,15 @@ class ConditionContextTests(TestCase):
 
 
 class ConditionRecoveryTests(IsolatedAsyncioTestCase):
-    async def exercise(self, results, *, initial_code='DIMENSION_SCOPE_UNRESOLVED'):
+    async def exercise(self, results, *, initial_code='DIMENSION_SCOPE_UNRESOLVED', no_receipt=False):
         records, requests = {}, []
         descriptor = {'tier': 1, 'dropAll': [], 'chooseFrom': ['product', 'region'], 'chooseCount': 1}
         initial = request()
-        adapter = SimpleNamespace(raw_receipt=lambda response: response)
+        def read(receipt):
+            if not receipt or no_receipt and not requests:
+                raise AnalysisError('RECEIPT_UNAVAILABLE', '工具连接未返回预算回执')
+            return receipt
+        adapter = SimpleNamespace(raw_receipt=read)
         def event(req, receipt):
             ref = str(len(records))
             records[ref] = {'captureRef': ref, 'request': deepcopy(req), 'response': receipt,
@@ -529,6 +533,16 @@ class ConditionRecoveryTests(IsolatedAsyncioTestCase):
             {'status': 'FAILED', 'error': {'code': 'DIMENSION_SCOPE_UNRESOLVED'}, 'data': {'conditionRecovery': next_tier}}])
         self.assertEqual([r['conditionContext']['omitted'] for r in requests], [['product'], ['region']])
         self.assertTrue(output[0].metadata['conditionExecution']['frontierComplete'])
+
+    async def test_transport_error_does_not_abort_the_reply_or_relax_the_scope(self):
+        requests, output = await self.exercise([], no_receipt=True)
+        self.assertEqual([], requests)
+        self.assertEqual('0', output[0].metadata['analysisCaptureRef'])
+        requests, output = await self.exercise([{'status':'SUCCEEDED'}, {}])
+        self.assertEqual(2, len(requests))
+        self.assertEqual(ToolResultState.ERROR, output[0].state)
+        self.assertFalse(output[0].metadata['conditionExecution']['frontierComplete'])
+        self.assertEqual(2, len(output[0].metadata['analysisCaptureRefs']))
 
     async def test_dependency_failure_never_triggers_further_relaxation(self):
         requests, _ = await self.exercise([

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 import re
 
+from .budget_query import entry_precision
 from ..business_tables import actual_headers
 from ..models import AnalysisError, decimal_text, decimal_value, digest, exact_loads, json_values
 from ..sources import SourceAdapter, source_context, combined_context
@@ -283,15 +284,18 @@ def validate_form_request(capture, receipt, step_id, form):
 
 
 def cell_value(cell, number_format=None, value_type=None):
+    from ..grid_contract import budget_numeric_text
     if cell.get("issue"):
         return None, "FAILED", "unavailable"
+    if ((cell.get('formulaStructure') or {}).get('scenarioSource') or {}).get('valueState') == 'NO_DATA':
+        return None, 'NO_DATA', 'raw_json'
     raw = cell.get("rawValueJson")
     if raw is None:
         display = cell.get("displayValue")
         if display in (None, ""):
             return None, "NO_VALUE", "unavailable"
         try:
-            return decimal_text(decimal_value(display)), "PRESENT", "display_only"
+            return decimal_text(decimal_value(budget_numeric_text(display, number_format, value_type))), "PRESENT", "display_only"
         except AnalysisError:
             return None, "NOT_APPLICABLE", "display_only"
     try:
@@ -305,14 +309,21 @@ def cell_value(cell, number_format=None, value_type=None):
                     return str(value), 'PRESENT', 'source_typed'
                 return None, 'FAILED', 'source_type_mismatch'
             return value, 'PRESENT', 'source_typed'
-        if isinstance(value, str) and number_format == "grouped-dot" and re.fullmatch(r"-?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", value):
-            value = value.replace(",", "")
+        value = budget_numeric_text(value, number_format, value_type)
         return decimal_text(decimal_value(value)), "PRESENT", "raw_json" if isinstance(raw, str) else "typed_value"
     except AnalysisError as exc:
         return None, "FAILED" if exc.code != "NOT_NUMERIC" else "NOT_APPLICABLE", exc.code
 
 
+def _form_dimension_labels(receipt, form, cells):
+    from ..budget_dimensions import dimension_labels, source_models
+    models = source_models(cells)
+    catalog = receipt.get('data', {}).get('dimensionCatalog', []) if models else []
+    return dimension_labels(catalog, models=models, context=form)
+
+
 def catalog(capture, *, grid_selection=None):
+    from ..grid_contract import cell_type
     receipt = receipt_from_capture(capture)
     from .budget_query import runtime_value_types, runtime_dimension_names, cell_dimension_names
     value_types = runtime_value_types(receipt)
@@ -339,6 +350,7 @@ def catalog(capture, *, grid_selection=None):
             if grid_selection.get('includeFormulaDependencies'):
                 wanted.update((form.get('formulaGraph') or {}).get('cellKeys', []))
             cells = [cell for cell in captured_cells(capture, form) if cell.get('key') in wanted]
+        field_labels = _form_dimension_labels(receipt, form, cells)
         for cell in cells:
             # The native full-form receipt also contains headers and index cells.
             # They remain available in the grid and in each data cell's headers;
@@ -347,7 +359,7 @@ def catalog(capture, *, grid_selection=None):
                                         and (cell.get('mapType') == 'ZB' or cell.get('formula') is not None)):
                 continue
             oid = (form.get("runtime") or {}).get("observation", {}).get("observationId")
-            value_type = value_types.get((oid, cell.get('key')))
+            value_type = cell_type(value_types.get(oid), cell)
             value, state, precision = cell_value(cell, capture.get("numberFormat"), value_type)
             source = budget_source_context(capture, receipt)
             items.append({"factId": fact_id(source['sourceContextId'], oid, cell.get('key')),
@@ -359,7 +371,7 @@ def catalog(capture, *, grid_selection=None):
                           "observationExhausted": (form.get('page') or {}).get('observationExhausted'),
                           "executionId": receipt.get('executionId'),
                           "stepId": step_id, "bindingRef": context.get("target", {}).get("formBindingKey"),
-                          "dimensionModels": dimension_models(form),
+                          "dimensionModels": dimension_models(form), "dimensionLabels": field_labels,
                           "effectiveDimensions": context.get("effectiveDimensions", {}),
                           "period": cell.get('dimensions', {}).get('DATATIME', context.get('period')),
                           "executionPeriod": context.get('period'), "periodResolution": context.get('periodResolution'),
@@ -368,13 +380,17 @@ def catalog(capture, *, grid_selection=None):
                           "dimensions": cell.get("dimensions", {}), "displayValue": cell.get("displayValue"),
                           "dimensionNames": cell_dimension_names(dimension_names, oid, cell.get('key'),
                               {**context.get('effectiveDimensions', {}), **cell.get('dimensions', {})}),
-                          "unit": cell.get("unit") if value_type in (None, 'DECIMAL_STRING') else None,
+                          **entry_precision(cell), "unit": cell.get("unit") if value_type in (None, 'DECIMAL_STRING') else None,
                           "value": value, "valueState": state, "precision": precision, "valueType": value_type,
                           "formula": cell.get("formula"), "cellAddress": source_address(cell, cells),
+                          **({"scenarioFormula": cell["formulaStructure"]["scenarioSource"]}
+                             if (cell.get("formulaStructure") or {}).get("scenarioSource") else {}),
                           "formulaStructure": cell.get("formulaStructure"),
                           "formulaTarget": cell.get('key') in (form.get('formulaGraph') or {}).get('targetKeys', [])})
     from .budget_batch import catalog as batch_catalog
     items.extend(batch_catalog(capture))
+    from .budget_query import attach_period_rules
+    attach_period_rules(receipt, items)
     from ..formula_arithmetic import BUDGET_FORMULA
     for item in items:
         item['formulaArithmetic'] = BUDGET_FORMULA
@@ -496,6 +512,7 @@ def selected_form(capture, receipt, selection):
 
 
 def adapt_forms(captures: dict[str, dict], selections: list[dict], scope_request: dict, max_facts: int) -> dict:
+    from ..grid_contract import cell_type
     if not selections:
         raise AnalysisError("EMPTY_SELECTION", "需要选择实际捕获的对象和单元格。")
     receipts = {ref: receipt_from_capture(value) for ref, value in captures.items()}
@@ -587,6 +604,7 @@ def adapt_forms(captures: dict[str, dict], selections: list[dict], scope_request
             cells = [*matched.values(), *index_cells]
         else:
             matched = {c["key"]: c for c in cells if c.get("key") in keys}
+        field_labels = _form_dimension_labels(receipt, form, matched.values())
         if set(keys) != set(matched):
             raise AnalysisError("CELL_NOT_CAPTURED", "尚未完整捕获所选单元格，请补页或检查定位；不要按连续行号补造 cellKeys 或因此删除本题主体。",
                                 {'captureRef': ref, 'stepId': sid, 'observationId': oid,
@@ -627,10 +645,10 @@ def adapt_forms(captures: dict[str, dict], selections: list[dict], scope_request
                              'captureRef': ref, 'stepId': sid, 'cellKey': key, 'nextSection': 'inventory'})
             if outside_scope:
                 continue
-            value_type = value_types[ref].get((oid, key))
+            value_type = cell_type(value_types[ref].get(oid), cell)
             if value_type not in (None, 'DECIMAL_STRING'):
                 raise AnalysisError('NON_NUMERIC_MEASURE', '文本、日期和布尔指标可直接查询展示，不能作为金额参与数值分析。')
-            value, state, precision = cell_value(cell, capture.get("numberFormat"))
+            value, state, precision = cell_value(cell, capture.get("numberFormat"), value_type)
             model = dimension_models(form).get(member_dimension)
             if member in member_models and member_models[member] != model:
                 raise AnalysisError('MEMBER_IDENTITY_CONFLICT', '同一对象编码对应不同来源模型，须拆分分析范围，不能合并展示。')
@@ -651,6 +669,7 @@ def adapt_forms(captures: dict[str, dict], selections: list[dict], scope_request
                     "cellAddress": source_address(cell, cells),
                     "measureCode": cell.get("measureCode"), "headers": actual_headers(cell, context.get("period")) or [c["displayValue"] for c in cells if c.get("row") == cell.get("row") and c.get("displayValue") and cell_value(c, capture.get("numberFormat"))[1] == "NOT_APPLICABLE"],
                     "dimensions": effective, "dimensionModels": dimension_models(form), "modelCode": cell.get("modelCode"),
+                    "dimensionLabels": field_labels,
                     "dimensionNames": cell_dimension_names(dimension_names[ref], oid, key, effective),
                     "formContext": json_values(context),
                     "period": effective.get("DATATIME", context.get("period")),
@@ -660,13 +679,14 @@ def adapt_forms(captures: dict[str, dict], selections: list[dict], scope_request
                     "formName": form.get("formName"), "taskName": form.get("taskName"),
                     "rawValueJson": cell.get("rawValueJson"), "displayValue": cell.get("displayValue"),
                     "value": value, "valueState": state, "precision": precision,
-                    "unit": cell.get("unit"), "scale": "1" if cell.get("unit") else None,
+                    **entry_precision(cell), "unit": cell.get("unit"), "scale": "1" if cell.get("unit") else None,
                     "scaleBasis": "source_unit_label" if cell.get("unit") else None,
                     "formula": cell.get("formula"), "formulaStructure": cell.get("formulaStructure"),
                     "formulaTarget": key in graph.get('targetKeys', []), "readAt": form.get("readAt"),
                     "entryType": observation.get("entryType"),
                     "expression": cell.get("cellExp"),
-                    "formulaStatus": ('CAPTURED' if cell.get('formula') else 'NOT_CONFIGURED'
+                    "formulaStatus": ('CAPTURED' if cell.get('formula') else 'NOT_CAPTURED'
+                                      if (cell.get('formulaStructure') or {}).get('status') == 'FORMULA_STRUCTURE_NOT_CAPTURED' else 'NOT_CONFIGURED'
                                       if observation.get('entryType') == 'INPUT_VO' else 'NOT_CAPTURED'),
                     "evidenceIds": [e["evidenceId"] for e in receipt.get("evidence", []) if e.get("kind") == "FORM_RUNTIME" and e.get("fact", {}).get("observation", {}).get("observationId") == oid]}
             if fid in facts_by_observation:
@@ -798,6 +818,19 @@ def fact_id(context_id, observation_id, cell_key):
 
 
 def adapt(captures, selections, scope_request, max_facts):
+    from .budget_query import attach_period_rules
+    result = _adapt(captures, selections, scope_request, max_facts)
+    by_capture = {}
+    for fact in result['facts']:
+        for ref in fact.get('captureRefs') or ([fact['captureRef']] if fact.get('captureRef') else []):
+            by_capture.setdefault(ref, []).append(fact)
+    for ref, facts in by_capture.items():
+        if captures[ref].get('originalToolName') == 'execute_budget_query':
+            attach_period_rules(receipt_from_capture(captures[ref]), facts)
+    return result
+
+
+def _adapt(captures, selections, scope_request, max_facts):
     """按真实来源形状分派；表格结果与网格事实可共同参与同一分析。"""
     from .budget_batch import adapt as adapt_batch
     table_selections = [selection for selection in selections if 'batchId' in selection]

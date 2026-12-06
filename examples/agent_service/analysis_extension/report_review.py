@@ -202,6 +202,19 @@ async def resume_review(service, analysis_ref, action='RESUME'):
         return await _review_frozen_report(service, analysis_ref, action)
 
 
+def restore_review_document(material, artifact):
+    """A fresh assessment reads the published version, even if its last edit was reviewed as a delta."""
+    focus = material.pop('revisionFocus', {})
+    if (focus.get('scope') == 'MARKDOWN_DELTA'
+            or material.get('documentTextBasis') == 'VERIFIED_MARKDOWN' and material.get('documentText')):
+        from .models import AnalysisError
+        from .render_evidence import bound_markdown
+        document = artifact.get('freeDocument') or {}
+        if not document.get('markdown'):
+            raise AnalysisError('REVIEW_MATERIAL_UNAVAILABLE', '未找到该已发布版本的 Markdown 全文，无法完成整份报告复核。')
+        material['documentText'] = bound_markdown(document, artifact.get('partialReason'))
+
+
 async def _review_frozen_report(service, analysis_ref, action):
     import time
     from jsonschema import validate
@@ -217,26 +230,50 @@ async def _review_frozen_report(service, analysis_ref, action):
     record = service.store.get_report_review(service.owner, delivery.get('reviewRef', ''))
     if not record or service.turn is None or (action != 'VIEW' and not service.material_reviewer):
         raise AnalysisError('REVIEW_UNAVAILABLE', '当前未配置可用的审查恢复入口。')
+    if action == 'REVIEW':
+        from .review_control import progress
+        previous = progress(service.turn).get('resumedReportRefs', {}).get(analysis_ref, {})
+        # Repeat an incomplete review in this turn without starting a second business review.
+        resumed_here = (previous.get('reviewRef') == record['reviewRef']
+                        and previous.get('contentDigest') == delivery['contentDigest']
+                        and previous.get('action') == 'RESUME')
+        pending = any(part['status'] not in ('PASS', 'REVISE') for part in record['parts'])
+        action = 'RESUME' if pending or resumed_here else 'RECHECK'
     if action == 'VIEW':
         return _review_result(service, artifact, record, action)
+    from .allocation_evidence import report_comparison_view
+    from .allocation_display import verify_report_tables
+    review_view, _ = report_comparison_view(service, artifact)
+    verify_report_tables(review_view, (artifact.get('freeDocument') or {}).get('html') or '')
     from .review_business_projection import report_source_tables
     source_tables = report_source_tables(artifact.get('facts', []))
     from .review_budget import ReviewBudgetConfig
     previous_semantics = record.get('reviewSemanticConfig') or ReviewBudgetConfig(**record.get('reviewConfig', {})).semantic_identity()
     config_changed = (previous_semantics != service.review_budget.semantic_identity()
                       or record.get('reviewPolicy') != digest(REVIEW_PROMPT))
-    if config_changed:
+    from .allocation_evidence import allocation_review_evidence
+    comparisons = {v['derivedId']: allocation_review_evidence(v) for v in review_view.get('derivedValues', [])
+                   if (v.get('allocationEvidence') or {}).get('comparison')}
+    computation = next((part.get('computationKey') for part in record['parts'] if part.get('computationKey')), None)
+    material = None
+    comparison_changed = False
+    if computation and (config_changed or comparisons):
+        from .review_encoding import unpack_review_records
+        original = service.store.get_review_material(service.owner, 'review_source_' + computation)
+        material = unpack_review_records(json.loads(original['payload']))
+        for item in material.get('derived') or []:
+            evidence = comparisons.get(item.get('derivedId'))
+            if evidence and item.get('allocationEvidence') != evidence:
+                item['allocationEvidence'] = evidence
+                comparison_changed = True
+    if config_changed or comparison_changed:
         history = deepcopy(record.get('priorPolicyReviews', []))
         history.append({key: deepcopy(record.get(key)) for key in
                         ('reviewConfig', 'reviewPolicy', 'status', 'parts', 'calculationReview', 'updatedAt')})
-        computation = next((part.get('computationKey') for part in record['parts'] if part.get('computationKey')), None)
         if computation:
             from .turn_completion import analysis_review_payloads, _review_json
             from .computation_review import computation_key, calculation_material
-            from .review_encoding import unpack_review_records
             from .review_budget import use_budget
-            original = service.store.get_review_material(service.owner, 'review_source_' + computation)
-            material = unpack_review_records(json.loads(original['payload']))
             new_key = computation_key(material, REVIEW_PROMPT, service.review_budget)
             service.store.save_review_material(service.owner, 'review_source_' + new_key,
                                                REVIEW_PROMPT, _review_json(material))
@@ -246,6 +283,10 @@ async def _review_frozen_report(service, analysis_ref, action):
                 if previous['kind'] == 'CALCULATION': continue
                 frozen = service.store.get_review_material(service.owner, previous['materialRef'])
                 final_material = review_material(frozen['payload'])
+                restore_review_document(final_material, artifact)
+                for item in final_material.get('derived') or []:
+                    if item.get('derivedId') in comparisons:
+                        item['allocationEvidence'] = comparisons[item['derivedId']]
                 final_material.update(computationKey=new_key,
                                       calculationReview={'status': 'PENDING', 'materialKey': new_key})
                 payloads.append(make_review_request(final_material))
@@ -273,7 +314,7 @@ async def _review_frozen_report(service, analysis_ref, action):
                     original_ref = part.setdefault('originalBusinessMaterialRef', part['materialRef'])
                     original = service.store.get_review_material(service.owner, original_ref)
                     material = review_material(original['payload'])
-                    material.pop('revisionFocus', None)
+                    restore_review_document(material, artifact)
                     material['businessReviewRequest'] = service.turn.state['request']
                     payload = make_review_request(material)
                     prompt = REVIEW_PROMPT if config_changed else original['prompt']
@@ -331,11 +372,9 @@ async def _review_frozen_report(service, analysis_ref, action):
                     source_material = review_material(payload)
                     if source_material.get('reportSourceTables') != source_tables:
                         payload = make_review_request({**source_material, 'reportSourceTables': source_tables})
-                if config_changed:
-                    # Old revision focus assumes the earlier policy completed
-                    # review. A new policy/profile must examine the whole body.
+                if config_changed and part['kind'] != 'CALCULATION':
                     value = review_material(payload)
-                    value.pop('revisionFocus', None)
+                    restore_review_document(value, artifact)
                     payload = make_review_request(value)
                 prompt = REVIEW_PROMPT if config_changed else material['prompt']
                 key = part_key(part, payload, prompt)
@@ -392,6 +431,33 @@ def review_policy_identity(record):
     return [record.get('reviewPolicy'), record.get('reviewSemanticConfig')]
 
 
+def document_revision(service, artifact, metadata):
+    """Identify the exact published text, source inputs, and outstanding edits for this question."""
+    import re
+    state = service.turn.state
+    request = state.get('request', '')
+    if metadata.get('semanticReview') != 'REVISE':
+        return None
+    if state.get('adoptedReportRef') and (
+            re.search(r'(?:不要|无需|不用|禁止|先不)(?:修改|修订|改写|订正)', request)
+            or not re.search(r'修改|修订|订正|改写|改正|纠正|更正|改一下', request)):
+        return None
+    frozen = artifact.get('freeDocument') or {}
+    if not frozen.get('markdown') or frozen.get('contentDigest') != metadata.get('contentDigest'):
+        return None
+    from .document_repair import attach_text_targets
+    document = {key: frozen[key] for key in ('title', 'markdown', 'bindings', 'datasets') if key in frozen}
+    issues = [item for item in (metadata.get('review') or {}).get('issues', ()) if item.get('severity') != 'ADVISORY']
+    if not issues:
+        return None
+    result = {'analysisRef': artifact['analysisRef'], 'findings': attach_text_targets(issues, document, frozen),
+              'nextAction': 'AnalysisPublish', 'requiresBuild': False,
+              'instruction': '在已登记的 Markdown 上订正审核指出的事实，沿用已有数据和计算。提交修订后的 document 和 finalize=true，并交付新版本。'}
+    if service.delivery and hasattr(service.delivery, 'save_edit_source'):
+        result['documentEditSource'] = service.delivery.save_edit_source(frozen['markdown'], markdown=True)
+    return result
+
+
 def _review_result(service, artifact, record, action):
     analysis_ref, delivery = artifact['analysisRef'], artifact['reportDelivery']
     metadata = current_delivery(service.store, service.owner, delivery)
@@ -409,8 +475,10 @@ def _review_result(service, artifact, record, action):
                     performed = previous.get('action') or action
             receipts[analysis_ref] = {**identity, 'action': performed}
         progress(service.turn, remember)
+    revision = document_revision(service, artifact, metadata) if action != 'VIEW' else None
     return {'analysisRef': analysis_ref, 'publicationState': 'PUBLISHED', 'reportDelivery': metadata,
-            'reviewAction': action, 'reviewNotice': status_text(metadata), 'delivery': registered}
+            'reviewAction': action, 'reviewNotice': status_text(metadata), 'delivery': registered,
+            **({'documentRevision': revision} if revision else {})}
 
 
 def choose_candidate(service, artifact):

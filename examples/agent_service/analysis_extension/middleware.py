@@ -20,7 +20,7 @@ from .capture import leased_mcp_origin
 from .models import AnalysisError, digest
 from .actions import readonly_capability
 from .turn_completion import (TurnCompletion, current_turn, candidate_text, review_answer,
-    review_query_answer, query_evidence, issue, REVIEW_PROMPT, QUERY_REVIEW_PROMPT, MONEY_UNIT_POLICY)
+    review_query_answer, query_evidence, issue, REVIEW_PROMPT, QUERY_REVIEW_PROMPT, MONEY_UNIT_POLICY, SUPPLEMENTAL_ANALYSIS_POLICY)
 
 
 def _format_query_events(events, evidence):
@@ -104,9 +104,33 @@ class AnalysisMiddleware(MiddlewareBase):
                 raise AnalysisError('PREPARATION_TURN_CHANGED', '当前提问已切换，原提问的材料保持独立。')
             return await self._call_readonly_source(agent, turn, capture, tool_name, arguments)
         self.service.budget_preparation.runner = prepare_source if preview_turn is not None else None
-        async def comparison_read(turn, arguments):
+        async def allocation_operands(turn, origin, snapshot, request):
+            from .execution_policy import require
+            require(turn, 'sourceQueries', 'execute_budget_query')
+            refs, error = await prepare_source(turn, origin, 'get_context',
+                {'contractVersion': '2.0', 'action': 'open', **snapshot})
+            if error or not refs:
+                raise AnalysisError('ALLOCATION_SOURCE_UNAVAILABLE', '未取得分月编制所用预算来源的上下文。', error)
+            saved = self.service.store.get_capture(self.service.owner, refs[-1])
+            session = self.service.sources.for_capture(saved).raw_receipt(saved['response']).get('session') or {}
+            ctx = session.get('context') or {}
+            if not ctx.get('contextId') or not session.get('querySessionId') or any(ctx.get(k) != v for k, v in snapshot.items()):
+                raise AnalysisError('QUERY_CONTEXT_MISMATCH', '本轮未打开历史版对应的预算快照。')
+            if self.service.turn is not turn or turn is not preview_turn:
+                raise AnalysisError('TASK_TURN_CHANGED', '当前提问已经切换。')
+            args = {**request, 'contextId': ctx['contextId'], 'querySessionId': session['querySessionId']}
+            refs, error = await self._call_readonly_source(agent, turn, origin, 'execute_budget_query', args, allocation_operand=True)
+            if error or not refs:
+                raise AnalysisError('ALLOCATION_SOURCE_UNAVAILABLE', '分月编制所需的预算或实际取数尚未成功。', error)
+            return self.service.store.get_capture(self.service.owner, refs[-1])
+        self.service.allocation_reader = allocation_operands if preview_turn is not None else None
+        async def repeat_read(turn, origin, arguments):
             if turn is not preview_turn or self.service.turn is not turn:
                 raise AnalysisError('TASK_TURN_CHANGED', '当前提问已经切换。')
+            args = await self.query_contexts.bind(turn, origin, arguments, prepare_source)
+            return await self._call_readonly_source(agent, turn, origin, 'execute_budget_query', args, public_query=True)
+        self.service.requery_reader = repeat_read if preview_turn is not None else None
+        async def comparison_read(turn, arguments):
             available = await agent.toolkit._get_available_tools(agent.state.tool_context.activated_groups)
             origins = [origin for registration in available.values()
                        if (origin := leased_mcp_origin(registration.tool, self.capture.resource_ids))
@@ -114,9 +138,7 @@ class AnalysisMiddleware(MiddlewareBase):
                        and readonly_capability(registration.tool, origin, self.capture.sources)]
             if len(origins) != 1:
                 raise AnalysisError('QUERY_SOURCE_SELECTION', '请在已授权连接中选择本次比较的数据来源。')
-            origin = origins[0]
-            args = await self.query_contexts.bind(turn, origin, arguments, prepare_source)
-            return await self._call_readonly_source(agent, turn, origin, 'execute_budget_query', args, public_query=True)
+            return await repeat_read(turn, origins[0], arguments)
         self.service.comparison_reader = comparison_read if preview_turn is not None else None
         self.capture.bind_query_context = (lambda origin, request: self.query_contexts.bind(
             preview_turn, origin, request, prepare_source)) if preview_turn is not None else None
@@ -157,7 +179,7 @@ class AnalysisMiddleware(MiddlewareBase):
                 if isinstance(event, ReplyEndEvent) and self.service.turn is not None:
                     if event.finished_reason == ReplyFinishedReason.COMPLETED:
                         status = await self._check_end(agent, candidate_events)
-                        if self.service.turn.state.get('hostCloseout') and status['status'] in ('DIRECT', 'READY', 'PARTIAL'):
+                        if self.service.turn.state.get('hostCloseout') and status['status'] in ('DIRECT', 'READY', 'PARTIAL', 'BLOCKED'):
                             # 完成检查发生在模型正文之后；事实摘要使用宿主文本替换未经确认的候选。
                             if not any(item.block_id == self.service.turn.state.get('streamedQueryBlock') for item in candidate_events):
                                 block = TextBlock(text=self.service.turn.state['hostCloseout']['answer'])
@@ -206,11 +228,17 @@ class AnalysisMiddleware(MiddlewareBase):
                             else str(event.finished_reason))}
                         if self.service.turn.state.get('analysisRef'):
                             status['analysisRef'] = self.service.turn.state['analysisRef']
+                        if (event.finished_reason == ReplyFinishedReason.ERROR and event.error
+                                and event.error.type in (ErrorType.CONNECTION, ErrorType.UPSTREAM)):
+                            status.update(reason='UPSTREAM_INTERRUPTED', semanticReview='NOT_REVIEWED')
+                            terminal_error = event.error
                         self.service.turn.state['lastCheck'] = status
                         event.metadata['analysisCompletion'] = status.copy()
                         candidate_events.clear()
                     # 通过检查后才发布正文；失败、取消、迭代耗尽和等待状态均不泄露草稿。
-                    if event.finished_reason == ReplyFinishedReason.COMPLETED and status['status'] not in ('INCOMPLETE', 'WAITING'):
+                    if (event.finished_reason == ReplyFinishedReason.COMPLETED
+                            and (status['status'] in ('DIRECT', 'READY', 'PARTIAL')
+                                 or status['status'] == 'BLOCKED' and self.service.turn.state.get('hostCloseout'))):
                         from .followup_scope import remember_subject
                         from .turn_completion import candidate_text
                         closeout = self.service.turn.state.get('hostCloseout') or {}
@@ -219,14 +247,14 @@ class AnalysisMiddleware(MiddlewareBase):
                             delivered.append_event(item)
                         self.service.turn.state['deliveredAnswer'] = (closeout.get('answer') or
                             '\n'.join(block.text for block in delivered.content if isinstance(block, TextBlock)) or candidate_text(agent))
-                        remember_subject(self.service.turn, status)
-                        from .condition_context import confirm_reused
-                        try:
-                            await confirm_reused(self.service.turn, prepare_source)
-                        except AnalysisError as failure:
-                            # Keep the completed financial answer and its original native evidence.
-                            self.service.turn.state['conditionSelectionError'] = failure.as_dict()
-                            event.metadata['conditionSelectionError'] = failure.as_dict()
+                        if status['status'] != 'BLOCKED':
+                            remember_subject(self.service.turn, status)
+                            from .condition_context import confirm_reused
+                            try:
+                                await confirm_reused(self.service.turn, prepare_source)
+                            except AnalysisError as failure:
+                                self.service.turn.state['conditionSelectionError'] = failure.as_dict()
+                                event.metadata['conditionSelectionError'] = failure.as_dict()
                         approved_ids = {item.block_id for item in candidate_events
                                         if isinstance(item, (TextBlockStartEvent, DataBlockStartEvent))}
                         # 模型内部 Msg 与 SSE 文本块的 ID 不同；按实际发布事件还原，
@@ -241,7 +269,12 @@ class AnalysisMiddleware(MiddlewareBase):
                         if terminal_error is not None:
                             # 失败也交付宿主生成的状态说明；不放出未通过核验的模型草稿。
                             from .turn_completion import terminal_summary_text
-                            block = TextBlock(text=terminal_summary_text(self.service.turn.state, status))
+                            answer = terminal_summary_text(self.service.turn.state, status)
+                            if status.get('reason') == 'UPSTREAM_INTERRUPTED':
+                                safe = self._verified_source_summary('UPSTREAM_INTERRUPTED')
+                                answer = '模型服务连接中断，本轮分析未完成。' + ('\n\n' + safe['answer'] if safe else '')
+                            block = TextBlock(text=answer)
+                            self.service.turn.state['deliveredAnswer'] = answer
                             approved_ids, approved_blocks = {block.id}, [block]
                             terminal_summary = True
                             yield TextBlockStartEvent(reply_id=event.reply_id, block_id=block.id)
@@ -317,6 +350,10 @@ class AnalysisMiddleware(MiddlewareBase):
         await self.service.authorize()
         pending = agent.state.middle_context.get('background_tools_v1', {})
         if pending:
+            if any(item.get('tool') == 'AnalysisPublish' for item in pending.values()):
+                from copy import deepcopy
+                checkpoint = {'turn': deepcopy(turn.state), 'pending': deepcopy(pending)}
+                await asyncio.to_thread(self.service.store.watch_publication, self.service.owner, turn.state['turnKey'], checkpoint)
             return {'status': 'WAITING', 'issues': [], 'pendingToolCallIds': list(pending)}
         turn.recover_background_evidence()
         if turn.state.get('hostCloseout'):
@@ -336,6 +373,26 @@ class AnalysisMiddleware(MiddlewareBase):
                 return {k: v for k, v in saved.items() if k != 'answer'}
         await self._register_reviewed_export()
         status = turn.check()
+        if status['status'] == 'BLOCKED':
+            from .review_control import progress
+            from .turn_completion import terminal_summary_text
+            from .direct_query_delivery import source_answer
+            result = await asyncio.to_thread(source_answer, turn, at_reply_end=True)
+            if result and result.get('emptyStatus') and result.get('resolvedBlocker'):
+                turn.state.pop('blocked', None)
+                saved = {'status': 'DIRECT', 'semanticReview': 'NOT_REVIEWED', 'issues': [],
+                         'reason': result['emptyStatus'], 'deliveryStatus': result['emptyStatus'],
+                         'answer': result['answer'], 'deliveredCaptureRefs': result['refs']}
+                progress(turn, lambda item: item.update(closeout=saved))
+                turn.state['hostCloseout'] = saved
+                return {k: v for k, v in saved.items() if k != 'answer'}
+            safe = self._verified_source_summary('BLOCKED')
+            saved = {**safe, 'status': 'BLOCKED', 'semanticReview': 'NOT_REVIEWED',
+                     'reason': 'BLOCKER_CONFIRMED', 'issues': [],
+                     'answer': safe.get('answer') or terminal_summary_text(turn.state, status)}
+            progress(turn, lambda item: item.update(closeout=saved))
+            turn.state['hostCloseout'] = saved
+            return {k: v for k, v in saved.items() if k != 'answer'}
         if status['status'] not in ('DIRECT', 'READY', 'PARTIAL'):
             return status
         if status.get('analysisRef') and turn.state.get('adoptedReportRef'):
@@ -344,10 +401,16 @@ class AnalysisMiddleware(MiddlewareBase):
                 return {key: value for key, value in turn.state['hostCloseout'].items() if key != 'answer'}
         if status.get('analysisRef'):
             saved_artifact = self.service.store.get_analysis(self.service.owner, status['analysisRef'])
-            if saved_artifact.get('reportDelivery', {}).get('mode') in ('PENDING_REVIEW', 'REQUIRES_REVISION'):
+            if saved_artifact.get('reportDelivery'):
                 from .report_review import current_delivery, review_summary
                 metadata = current_delivery(self.service.store, self.service.owner, saved_artifact['reportDelivery'])
-                if metadata['semanticReview'] != 'PASS':
+                if metadata['mode'] in ('PENDING_REVIEW', 'REQUIRES_REVISION') and metadata['semanticReview'] != 'PASS':
+                    from .report_review import document_revision
+                    from .review_control import closeout_reason
+                    if (turn.state.get('nudges', 0) < 3 and not closeout_reason(turn)
+                            and (revision := document_revision(self.service, saved_artifact, metadata))):
+                        return {**status, 'status': 'INCOMPLETE', 'semanticReview': 'REVISE',
+                                'issues': [issue('DOCUMENT_SEMANTIC_ERRORS', revision['instruction'], **revision)]}
                     delivery = self.service.turn.state.get('delivery', {})
                     result = {**status, 'status': 'PARTIAL', 'semanticReview': metadata['semanticReview'],
                               'reportDelivery': metadata, 'issues': [],
@@ -365,6 +428,9 @@ class AnalysisMiddleware(MiddlewareBase):
                         'issues': [issue(exc.code, str(exc))], 'recoveryAction': 'REVIEW_SAVED_EVIDENCE'}
             if artifact is None:
                 return status
+            if artifact.get('missingFollowupAmount'):
+                return {**status, 'status':'INCOMPLETE', 'issues':[issue('FOLLOWUP_SOURCE_MISMATCH',
+                    '已有回执属于上一口径。沿用已确认的机构、表样和科目，按本轮时期及情景重新取数。')]}
             from .query_empty_result import empty_query_answer
             empty = empty_query_answer(artifact)
             if empty:
@@ -518,6 +584,32 @@ class AnalysisMiddleware(MiddlewareBase):
         checkpoints = progress(turn).get('publicationWaits', {})
         return all(checkpoints.get(calls.get(call_id), {}).get('workReady') is True for call_id in pending)
 
+    def _verified_source_summary(self, reason):
+        from .fact_closeout import summarize
+        from .model_closeout import closeout_material, current_sources_on_timeout
+        turn = self.service.turn
+        timeout = {}
+        try:
+            current = current_sources_on_timeout(turn) if reason == 'BLOCKED' else None
+            if current is not None:
+                message = '预算服务取数超时，本轮所需的数据尚未取齐。'
+                window = turn.state.get('allocationHistory') or {}
+                if window.get('quotaYear'):
+                    message += f'本次未能完成 {window["quotaYear"]} 年的月度预算方案。'
+                timeout = {'deliveryStatus': 'SOURCE_TIMEOUT', 'answer': message}
+            evidence = query_evidence(turn) or {}
+            if timeout:
+                evidence = {'sources': [s for s in evidence.get('sources', []) if s.get('captureRef') in current]}
+            material = closeout_material(turn, evidence=evidence)
+        except AnalysisError:
+            return timeout
+        if not material.get('facts'):
+            return timeout
+        result = summarize(material, reason)
+        if timeout:
+            result['answer'] = timeout['answer'] + '\n\n' + result['answer']
+        return result
+
     async def _register_reviewed_export(self):
         """Finish the normal REPORT export for an explicitly reviewed, frozen document."""
         from .report_review import current_delivery
@@ -557,7 +649,7 @@ class AnalysisMiddleware(MiddlewareBase):
         else:
             state['report'] = report
 
-    def _approved_delivery(self, status=None):
+    def _approved_delivery(self, status=None, *, seal=False):
         """直接交付当前已审查页面，避免另写一遍表格和结论再审查。"""
         turn = self.service.turn
         if (turn.state.get('deliveryMode') != 'DOCUMENT'
@@ -599,20 +691,37 @@ class AnalysisMiddleware(MiddlewareBase):
             _, reviewed = document_review(turn, artifact)
             if reviewed is None or any(item.get('severity') != 'ADVISORY' for item in reviewed['issues']):
                 return None
+        from .render_evidence import conclusion_excerpt
         parts = [artifact.get('partialReason')]
         prior_refs = [*resumed, turn.state.get('adoptedReportRef')]
         if saved_delivery and any(ref and ref.partition(':')[0] == artifact['analysisRef'].partition(':')[0] for ref in prior_refs):
             from .report_review import current_delivery, review_summary
             metadata = current_delivery(self.service.store, self.service.owner, saved_delivery)
+            from .report_review import document_revision
+            if document_revision(self.service, artifact, metadata):
+                return None
             if exact_resume and receipt.get('action') == 'RECHECK' and metadata.get('semanticReview') == 'REVISE':
                 return None
-            parts.append(review_summary(metadata))
+            if metadata['semanticReview'] == 'PASS':
+                parts.insert(0, conclusion_excerpt(artifact))
+            summary = review_summary(metadata)
+            if exact_resume and receipt.get('action') == 'VIEW':
+                summary = '以下是原报告已保存的审核结论。' + summary
+            parts.append(summary)
             answer = '\n\n'.join(filter(None, [*parts, delivery['markdown']]))
             turn.state['hostCloseout'] = {**status, 'answer': answer, 'issues': [],
                 'status': status['status'] if metadata['semanticReview'] == 'PASS' else 'PARTIAL',
                 'semanticReview': metadata['semanticReview'], 'reportDelivery': metadata}
             return answer
-        return '\n\n'.join(filter(None, [*parts, delivery['markdown']]))
+        answer = '\n\n'.join(filter(None, [conclusion_excerpt(artifact), *parts, delivery['markdown']]))
+        if seal and same_turn_review and saved_delivery.get('contentDigest'):
+            # Only the host-generated excerpt and registered link are covered by this immutable document review.
+            from .report_review import current_delivery
+            metadata = current_delivery(self.service.store, self.service.owner, saved_delivery)
+            if metadata['semanticReview'] == 'PASS':
+                turn.state['hostCloseout'] = {**status, 'answer': answer, 'issues': [],
+                    'semanticReview': 'PASS', 'reportDelivery': metadata}
+        return answer
 
     async def on_prepare_model_input(self, agent, input_kwargs):
         from .model_materials import current_turn_input
@@ -646,6 +755,8 @@ class AnalysisMiddleware(MiddlewareBase):
             self.budget_tool_names = await configure(agent.toolkit, self.capture.resource_ids)
         turn = self.service.turn
         if turn is not None:
+            from .publication_recovery import recover_publications
+            await recover_publications(agent, turn)
             turn.recover_background_evidence()
             if self._waiting_for_publication(agent):
                 # 返回内部 WAITING，由消息队列在真实结果到达后恢复；不调用模型轮询。
@@ -654,7 +765,8 @@ class AnalysisMiddleware(MiddlewareBase):
                 return
             if not agent.state.middle_context.get('background_tools_v1'):
                 from .direct_query_delivery import source_answer, deliver
-                if turn.state.get('queryTargets') or (turn.state.get('mode') == 'DIRECT' and turn.state.get('materialQueryObjectives')):
+                if turn.state.get('queryTargets') or (turn.state.get('mode') == 'DIRECT' and
+                        (turn.state.get('materialQueryObjectives') or turn.state.get('forecastFollowup'))):
                     await self.service.authorize()
                     result = await asyncio.to_thread(source_answer, turn)
                     if result is not None:
@@ -662,7 +774,8 @@ class AnalysisMiddleware(MiddlewareBase):
                             yield event
                         return
                 await self._register_reviewed_export()
-                answer = self._empty_scenario_analysis() or self._approved_delivery()
+                answer = ((turn.state.get('hostCloseout') or {}).get('answer')
+                          or self._empty_scenario_analysis() or self._approved_delivery(seal=True))
                 if answer is not None:
                     block = TextBlock(text=answer)
                     yield TextBlockStartEvent(reply_id=agent.state.reply_id, block_id=block.id)
@@ -739,7 +852,12 @@ class AnalysisMiddleware(MiddlewareBase):
     def _empty_scenario_analysis(self):
         """Finish a proven empty fallback before another model call can change its scenario."""
         turn = self.service.turn
-        if (turn.state.get('mode') not in ('ANALYSIS', 'REPORT') or turn.state.get('analysisRef')
+        # An empty historical series is a valid input to monthly planning. The
+        # annual quota and the requested recommendation still need to be delivered.
+        from .forecast_delivery import monthly_advice_requested
+        if (turn.state.get('mode') not in ('ANALYSIS', 'REPORT') or turn.state.get('allocationHistory')
+                or monthly_advice_requested(turn.state)
+                or turn.state.get('analysisRef')
                 or turn.state.get('backgroundEvidenceErrors')):
             return None
         if turn.state.get('hostCloseout'):
@@ -878,7 +996,9 @@ class AnalysisMiddleware(MiddlewareBase):
             if artifact.get('partialReason') and (artifact.get('freeDocument') or
                     artifact.get('hostSummary', {}).get('content') == 'REVIEWED_ANALYSIS'):
                 prefix += ' ' + artifact['partialReason']
-            status['answer'] = prefix + '\n\n' + delivery['markdown']
+            from .render_evidence import conclusion_excerpt
+            excerpt = conclusion_excerpt(artifact) if status.get('semanticReview') == 'PASS' else ''
+            status['answer'] = '\n\n'.join(filter(None, [excerpt, prefix, delivery['markdown']]))
         except (AnalysisError, OSError) as error:
             cause = error.as_dict() if isinstance(error, AnalysisError) else issue('DELIVERY_UNAVAILABLE', '交付文件暂不可读。')
             status = {'status': 'INCOMPLETE',
@@ -901,9 +1021,13 @@ class AnalysisMiddleware(MiddlewareBase):
             _, error = await self._call_readonly_source(agent, turn, capture, 'validate_evidence',
                                                         {**arguments, 'contractVersion': '2.0'})
             if error:
+                if error.get('code') == 'QUERY_SOURCE_NOT_CURRENT':
+                    raise AnalysisError('EVIDENCE_VERIFICATION_FAILED', '预算服务已切换来源，当前草稿的取数回执无法在该来源核验。',
+                                        {**error, 'nextAction': 'REBUILD_WITH_CURRENT_SOURCE',
+                                         'repairHint': '从当前可用预算来源重新打开查询上下文，沿用已确认的指标、期间、机构和情景重新取数，取得新回执后重建并发布。'})
                 raise AnalysisError('EVIDENCE_VERIFICATION_FAILED', '来源核验未完成，已完成的核验凭据保留。', error)
 
-    async def _call_readonly_source(self, agent, turn, capture, tool_name, arguments, *, public_query=False):
+    async def _call_readonly_source(self, agent, turn, capture, tool_name, arguments, *, public_query=False, allocation_operand=False):
         """核验和材料准备共用真实工具、权限及捕获边界，将来源错误与已完成结果一起返回。"""
         from .actions import source_identity
         from agentscope.permission import PermissionBehavior
@@ -943,7 +1067,9 @@ class AnalysisMiddleware(MiddlewareBase):
         capture_runtime.turn_key_provider = lambda: turn.state['turnKey']
         capture_runtime.query_cache_provider = lambda: turn.state.setdefault('sourceQueryCache', {})
         condition_read = tool_name == 'execute_budget_query' and 'selected' in (arguments.get('conditionContext') or {})
-        if condition_read:
+        if condition_read or allocation_operand:
+            # The host supplied an exact operand from the verified plan and current user window.
+            # Reapplying the conversational default period would change that selection.
             capture_runtime.request_preparer = lambda origin, request: request
         else:
             capture_runtime.request_preparer = lambda origin, request: prepare_request(
@@ -1118,7 +1244,7 @@ FORMULA_CHECK 默认 LOCAL，明确逐层才 RECURSIVE。executionStatus 表示�
 数据准确、计算有依据、解释言之有理即可。合理推断及建议说明必要条件，不逐句另查证明唯一成因。只修有依据的数值、范围、口径、关键遗漏、编造事实或实质矛盾；措辞、标题和可选补充不阻断。审查意见不是来源事实，不改变原值迎合意见。
 仅改展示使用现有 analysisRef 和编辑源，服务生成下一修订并复用事实计算；输入、范围、必要计算变化才 Build。已发布且 delivery.registered=true 时直接原样输出 delivery.markdown，状态有歧义才查 status，不重复整份结果。
 """
-        prompt += '\n' + MONEY_UNIT_POLICY
+        prompt += '\n' + MONEY_UNIT_POLICY + '\n' + SUPPLEMENTAL_ANALYSIS_POLICY
         if self.service.delivery is not None and self.service.delivery.allow_reports:
             prompt += ('\n已启用报告能力：页面按 report-generation 复用已确认模板，以 bindings/datasets 绑定真实值。'
                        '综合报告覆盖用户明确选定的全部主题。普通报告页面登记即可交付；仅用户明确下载或导出时调用 AnalysisRenderReport，'

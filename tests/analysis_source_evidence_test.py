@@ -12,6 +12,49 @@ from analysis_extension.query_attempts import prepare, logical_request
 
 
 class SourceEvidenceTest(TestCase):
+    def test_batch_formula_labels_belong_to_the_value_scenario_even_for_empty_cells(self):
+        from analysis_extension.adapters.budget_query import runtime_dimension_names, cell_dimension_names
+        coordinate = {'observationId': 'budget-grid', 'cell': '3:4'}
+        origins = [{'originId': 'template', 'sourceType': 'FORM_RUNTIME', 'runtime': coordinate},
+                   {'originId': 'actual', 'sourceType': 'BATCH_QUERY', 'runtime': coordinate, 'scenarioFallback': {'template': True}}]
+        formula = {'templateObservationId': 'budget-grid', 'observationId': 'target-grid', 'valueScenario': 'FORECAST'}
+        def row(origin, scene, name):
+            return {'valueState': 'EMPTY', 'originRefs': [origin], 'dimensions': {'MD_SCENE': scene, 'MD_ORG': 'A'},
+                    'dimensionNames': {'MD_SCENE': name, 'MD_ORG': '上海久其'}}
+        result = {'analysis': {'scenarioFormula': formula}, 'rows': [row('actual', 'FORECAST', '预计数'),
+                   row('template', 'BUDGET', '预算数'), row('actual', 'ACTUAL', '错误来源')]}
+        ix = runtime_dimension_names({'data': {'origins': origins, 'resultSets': [result]}})
+        self.assertEqual(cell_dimension_names(ix, 'target-grid', '3:4', {'MD_ORG': 'A','MD_SCENE': 'FORECAST'}),
+                         {'MD_ORG': '上海久其','MD_SCENE': '预计数'})
+        self.assertEqual(cell_dimension_names(ix, 'budget-grid', '3:4', {'MD_SCENE': 'BUDGET'}), {'MD_SCENE': '预算数'})
+        self.assertEqual(cell_dimension_names(ix, 'target-grid', '3:4', {'MD_SCENE': 'ACTUAL'}), {})
+        self.assertEqual(cell_dimension_names(ix, 'other-form', '3:4', {'MD_ORG': 'A'}), {})
+
+    def test_composition_query_reuses_independent_subjects_without_splitting_account_names(self):
+        from analysis_extension.objectives import prepare_composition_query
+        a, b = '通讯费及入网费', '车辆费用'
+        q = f'{a}和{b}的全年预计分别由哪些分项组成？请分别给出预计的合计和分项金额。'
+        state = {'request': q, 'queryIntent': {'metric': a + '、' + b}, 'objectives': [
+            {'capability': 'DATA_COMPOSITION', 'question': s + '全年预计由哪些分项组成'} for s in (a, b)]}
+        draft = {'targets': [{'id': 't1', 'businessPhrases': [{'text': a}], 'periodText': '2026年'}],
+                 'dimensionScopes': [{'targetIds': ['t1'], 'dimensionHint': '组织机构'}]}
+        request = {'intentDraft': deepcopy(draft)}
+        self.assertTrue(prepare_composition_query(state, request))
+        result = request['intentDraft']
+        self.assertEqual([t['businessPhrases'][0]['text'] for t in result['targets']], [a, b])
+        self.assertEqual(result['dimensionScopes'][0]['targetIds'], ['t1', 't2'])
+        self.assertIn('合计和分项金额', result['presentation']['statistics'])
+        self.assertTrue(prepare_composition_query(state, request))
+        self.assertEqual(len(result['targets']), 2)
+        state['objectives'][1]['question'] = b + '去年实际由哪些分项组成'
+        request = {'intentDraft': deepcopy(draft)}
+        self.assertFalse(prepare_composition_query(state, request))
+        self.assertEqual(request['intentDraft'], draft)
+        state['objectives'].pop()
+        state['queryIntent']['metric'] = a
+        self.assertFalse(prepare_composition_query(state, request))
+        self.assertEqual([t['businessPhrases'][0]['text'] for t in request['intentDraft']['targets']], [a])
+
     def test_runtime_labels_follow_the_selected_member_of_each_dimension(self):
         from analysis_extension.adapters.budget_query import runtime_dimension_names, cell_dimension_names
         rows = [{'dimensions': {'D': code}, 'dimensionNames': {'D': name}, 'originRefs': ['origin']}
@@ -105,6 +148,31 @@ class SourceEvidenceTest(TestCase):
                     self.assertEqual(result['intentDraft']['sharedConditions'], [])
                     self.assertEqual([p['text'] for p in result['intentDraft']['targets'][0]['businessPhrases']], ['净利润', '预算'])
                     self.assertFalse(result['intentDraft'].get('dimensionScopes'))
+
+    def test_legacy_member_projection_preserves_the_other_scope_in_the_same_receipt(self):
+        turn, capture, _ = self.fixture()
+        turn.state['request'] = '按分类分析这些项目'
+        turn.state['previousQueryIntent']['population'] = '久其集团'
+        capture['response'] = {'fixture': 'native-receipt'}
+        draft = capture['request']['intentDraft']
+        project = deepcopy(turn.state['inheritedDimensionScopes'][0])
+        project['draft'].update(id='project', dimensionHint='项目',
+                                selector={'type': 'VALUES', 'members': ['示例项目']})
+        project['confirmedSource']['scopeId'] = 'project'
+        turn.state['inheritedDimensionScopes'].append(project)
+        draft['dimensionScopes'].append(project['draft'])
+        capture['request']['question'] += '，范围为示例项目'
+        draft['sharedConditions'] = [{'text': s, 'sourceText': s} for s in ('示例项目', '久其集团')]
+        receipt = turn.service.sources.for_capture.return_value.raw_receipt.return_value
+        receipt['data']['resultSets'][0]['targetId'] = 't'
+        receipt['data']['scopeResolution'] = [
+            {'id': 'org', 'status': 'RESOLVED', 'dimCode': 'MD_ORG'},
+            {'id': 'project', 'status': 'RESOLVED', 'dimCode': 'MD_PROJECT'}]
+        result = self.prepare(turn, capture, {'purpose': 'QUERY', 'groupBy': ['分类'],
+            'basis': {'kind': 'MEMBERS', 'memberDimensions': ['MD_PROJECT']}})
+        self.assertIn('久其集团', result['contextText'])
+        self.assertNotIn('示例项目', result['contextText'])
+        self.assertEqual([s['confirmedSource']['scopeId'] for s in result['intentDraft']['dimensionScopes']], ['org'])
 
     def test_expanding_to_all_releases_old_root_instead_of_forcing_hierarchy(self):
         turn, capture, _ = self.fixture()

@@ -16,6 +16,40 @@ from analysis_extension.turn_completion import TurnCompletion, current_turn
 
 
 class IdentityGroupingTests(PresentationCase):
+    def test_period_read_on_selected_form_survives_unread_alternative_but_not_an_unread_requested_form(self):
+        from analysis_extension.actions import source_identity
+        from analysis_extension.grouping_policy import selected_period_requirements
+        ref, period = 'cap-months', '2026Y0001'
+        capture, _, _, _ = self.fixture()
+        capture['captureRef'] = ref
+        point = {'dimensions': {'DATATIME': period}, 'measureCode': 'JE', 'value': '100', 'unit': '元'}
+        row = dict(point, factId='amount', dataPeriod=period, valueState='PRESENT')
+        group = dict(point, period=period, method='NATIVE', sourceFactIds=['amount'], missingPeriods=[],
+                     sourcePeriods=[period], noDataPeriods=[], unreadPeriods=[], amountCoverage='FULL_PERIOD', coverage='COMPLETE')
+        forms = [{'targetId': 'cost', 'context': {'target': {'formBindingKey': code, 'formCode': code, 'taskCode':'T'},
+                  'dataPeriodSelection': {'requestedPeriods': [period], 'requestedGrain': 'Y',
+                                          'periodGroups': [group] if code=='A' else []}}, 'rows':[row] if code=='A' else []}
+                 for code in ('A','B')]
+        status = {'A':'SUPPORTED','B':'PARTIAL'}
+        receipt = {'status':'PARTIAL','data':{'resultSets':forms, 'targets':[{'id':'cost','scope':{}}],
+                   'unresolvedGroups':[{'code':'PERIOD_GROUP_INCOMPLETE','taskCode':'T','formCode':'B'}],
+                   'grouping':[{'binding':code, 'basis':'DATA_PERIOD','groupBy':{'dimCode':'DATATIME'},
+                                'groupingKeyword':'月份','status':value} for code,value in status.items()]}}
+        reqs = [{'captureRef':ref,'bindingRef':code,'keyword':'月份','candidates':[{'dimCode':'DATATIME'}],
+                 'source':list(source_identity(capture)), 'context':{}} for code in status]
+        artifact = {'scope':{'inputGroups':[{'sourceRef':'selected-form-rows','complete':False}]},
+                    'facts':[{'captureRefs':[ref], 'bindingRef':'A'}]}
+        self.assertEqual(selected_period_requirements(capture, receipt, reqs, artifact), {0,1})
+        for change in ('both_selected', 'named_both', 'another_target', 'unread_here', 'no_scope'):
+            with self.subTest(change=change):
+                saved, choice = deepcopy(receipt), deepcopy(artifact)
+                if change=='both_selected': choice['facts'].append({'captureRefs':[ref],'bindingRef':'B'})
+                elif change=='named_both': saved['data']['targets'][0]['scope']['formCodes']=['A','B']
+                elif change=='another_target': saved['data']['resultSets'][1]['targetId']='second-cost'
+                elif change=='unread_here': saved['data']['unresolvedGroups'][0]['formCode']='A'
+                else: choice['scope']={}
+                self.assertEqual(selected_period_requirements(capture, saved, reqs, choice), set())
+
     def fixture(self, fixed=True):
         _, selection, scope, _ = batch_fixture(aggregate=False)
         capture, receipt = business_fixture()

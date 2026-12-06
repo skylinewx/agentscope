@@ -36,7 +36,14 @@ addEventListener('DOMContentLoaded', () => {
             const graph = node.waterfall;
             const brief = node.expressionTree?.kind === 'ref' && node.localStatus === 'MATCH'
                 && /^[-+]?0+(?:\.0+)?$/.test(node.values.localDifference?.value) && node.values.sourceValue?.value != null;
-            append(box, 'p', name(node) + ' = ' + node.displayExpression + (brief ? '　' + node.values.sourceValue.display + unit : ''));
+            if (node.periodTrend) {
+                const chart = node.periodTrend;
+                const verify = renderPeriodPlot(append(box, 'div'), chart);
+                if (!periodPlots.has(chart.trendRef)) periodPlots.set(chart.trendRef, []);
+                periodPlots.get(chart.trendRef).push(verify);
+            } else {
+                append(box, 'p', name(node) + ' = ' + node.displayExpression + (brief ? '　' + node.values.sourceValue.display + unit : ''));
+            }
             if (graph && graph.steps.length >= 3) {
                 const steps = append(box, 'div', '', 'wf-steps');
                 const rows = graph.steps.map((step, stepIndex) => {
@@ -52,11 +59,15 @@ addEventListener('DOMContentLoaded', () => {
                     return {element, track, zero, stepIndex, labelElement};
                 });
                 bindHorizontalWaterfall(rows, {setKey, nodeRef: node.factRef});
-            } else if (!brief) {
+            } else if (!brief && !node.periodTrend) {
                 for (const item of node.operands)
                     append(box, 'p', name(item) + '　' + (item.value == null ? '空值' : item.display));
             }
             const nulls = node.operands.filter(item => item.nullAsZero).map(name);
+            for (const item of node.unresolvedOperands || []) {
+                const reason = item.reason === 'AMBIGUOUS_CELL' ? '对应多个来源单元格' : '尚未定位来源单元格';
+                append(box, 'p', item.address + ' ' + reason + '，本层金额尚未复算。');
+            }
             if (nulls.length) append(box, 'p', nulls.join('、') + '来源为空，按 0 参与本层运算。');
             const describe = (label, field) => label + ' ' + (field?.value == null ? '空值' : field.display);
             if (!brief) append(box, 'p', [describe('来源值', node.values.sourceValue), describe('本层复算', node.values.localValue),
@@ -65,7 +76,8 @@ addEventListener('DOMContentLoaded', () => {
             const detail = append(box, 'details');
             append(detail, 'summary', '查看来源公式与科目全称');
             append(detail, 'p', (node.headers || []).join(' / ') + ' = ' + node.sourceExpression);
-            for (const item of node.operands) append(detail, 'p', (item.headers || []).join(' / '));
+            for (const item of node.operands) append(detail, 'p', (item.headers || []).join(' / ') +
+                (node.periodTrend ? '　' + (item.value == null ? '空值' : item.display) : ''));
         }
     }
 });

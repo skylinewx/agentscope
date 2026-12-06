@@ -10,6 +10,7 @@ literal assertions) of the Redis backend's tests so both backends
 stay behavioural equivalents.
 """
 
+import asyncio
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
@@ -211,6 +212,29 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
     # Credentials
     # ------------------------------------------------------------------
+
+    async def test_queue_poll_during_creation_preserves_committed_queue(self) -> None:
+        from agentscope.app.storage._model._message_queue import MessageQueueRecord
+        from agentscope.app.storage._sql._mappers import _from_record
+        from agentscope.app.storage._sql._tables import MessageQueueRow
+
+        queue = MessageQueueRecord(id="new-session", user_id="user-1", agent_id="agent-1")
+        started = asyncio.Event()
+
+        async def poll():
+            started.set()
+            return await self.storage.list_message_queues()
+
+        async with self.storage._session() as writer:
+            writer.add(_from_record(MessageQueueRow, queue))
+            await writer.flush()
+            reader = asyncio.create_task(poll())
+            await started.wait()
+            # Give the background scan an opportunity to close its read transaction before commit.
+            await asyncio.wait({reader}, timeout=0.15)
+            await writer.commit()
+        await reader
+        self.assertIsNotNone(await self.storage.get_message_queue(queue.user_id, queue.id))
 
     async def test_credentials_round_trip(self) -> None:
         """Upsert / list / get / delete + owner scoping."""

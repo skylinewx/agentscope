@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from ...exception import DeveloperOrientedException
 from ...types import ErrorType, ErrorInfo
 from ...model._diagnostics import error_diagnostics
+from ..storage._errors import is_storage_unavailable
 
 _STATUS_MAP: dict[int, ErrorType] = {
     401: ErrorType.AUTHENTICATION,
@@ -64,6 +65,7 @@ _GENERIC_MESSAGE: dict[ErrorType, str] = {
         "tools and knowledge bases."
     ),
     ErrorType.UNKNOWN: "The reply failed with an unknown error.",
+    ErrorType.STORAGE_UNAVAILABLE: "Session storage is temporarily unavailable. Please retry.",
     ErrorType.STORAGE_CAPACITY: "Session storage is full. The reply could not be saved; previously persisted query results remain available. Free storage before resuming, without repeating completed source queries.",
 }
 
@@ -185,6 +187,8 @@ def _classify_type(e: Exception) -> ErrorType:
     if any(type(cause).__module__.startswith('redis.') and type(cause).__name__ == 'OutOfMemoryError'
            for cause in _causes(e)):
         return ErrorType.STORAGE_CAPACITY
+    if any(is_storage_unavailable(cause) for cause in _causes(e)):
+        return ErrorType.STORAGE_UNAVAILABLE
     status = _extract_status(e)
     if status is not None:
         if status in (400, 413, 422) and _is_context_length_error(e):
@@ -204,7 +208,7 @@ def _classify_type(e: Exception) -> ErrorType:
     return ErrorType.UNKNOWN
 
 
-def _classify_setup_error(e: Exception) -> ErrorInfo:
+def _classify_setup_error(e: Exception, *, stage: str | None = None) -> ErrorInfo:
     """Classify a failure that happened before the agent replied.
 
     Same rules as :func:`_classify_error`, except that what it cannot
@@ -221,10 +225,12 @@ def _classify_setup_error(e: Exception) -> ErrorInfo:
             The structured, UI-facing error description.
     """
     info = _classify_error(e)
-    if info.type is ErrorType.UNKNOWN:
+    if (info.type is ErrorType.UNKNOWN
+            or info.type is ErrorType.CONNECTION and stage in {'PREPARING', 'WORKSPACE', 'CONTEXT', 'TOOLS'}):
         return ErrorInfo(
             type=ErrorType.SETUP,
             message=_GENERIC_MESSAGE[ErrorType.SETUP],
+            diagnostics={**(info.diagnostics or {}), 'setupStage': stage} if stage else info.diagnostics,
         )
     return info
 

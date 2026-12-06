@@ -38,6 +38,17 @@ def _field(value, field):
     return value
 
 
+def frozen_group_operands(operation, scope):
+    """Resolve collection operands by the complete set of frozen group identities."""
+    refs = operation.get('inputRefs')
+    if (operation.get('operator') not in ('SUM', 'DESCRIBE') or 'select' in operation
+            or not isinstance(refs, list) or not refs or not all(isinstance(ref, str) for ref in refs)
+            or len(refs) != len(set(refs))):
+        return []
+    groups = [g for g in scope.get('inputGroups', ()) if g.get('inputRef') in refs and g.get('factRefs')]
+    return groups if len(groups) == len(refs) and {g['inputRef'] for g in groups} == set(refs) else []
+
+
 def _select(facts, operation, known, source_scopes=()):
     if operation.get("inputRefs"):
         try:
@@ -110,8 +121,40 @@ def _comparable(facts, scope, same_metric=True, varying_dimensions=(), policy=No
     return check(facts, scope, same_metric, varying_dimensions, policy)
 
 
+def monthly_aggregation_rule(facts):
+    if not facts:
+        return None
+    periods, coordinates, sources, metrics = set(), set(), set(), set()
+    for fact in facts:
+        dims = fact.get('dimensions') or {}
+        period = dims.get('DATATIME')
+        proof = fact.get('periodAggregation') or {}
+        measure = fact.get('sourceMeasureCode') or fact.get('measureCode')
+        if (not isinstance(period, str) or not re.fullmatch(r'[0-9]{4}Y00(?:0[1-9]|1[0-2])', period)
+                or period in periods or fact.get('period') != period or proof.get('method') != 'SUM'
+                or not proof.get('ruleSource') or not fact.get('bindingRef') or not measure
+                or not fact.get('dataContext') or fact.get('valueType') != 'DECIMAL_STRING'):
+            return None
+        periods.add(period)
+        sources.add(proof['ruleSource'])
+        coordinates.add(digest([fact['bindingRef'], measure, fact['dataContext'], period[:4],
+                                {key: value for key, value in dims.items() if key != 'DATATIME'}]))
+        metrics.add((fact['bindingRef'], fact.get('measureCode'), fact.get('cellKey')))
+    if len(coordinates) != 1:
+        return None
+    policy = {'periods': sorted(periods)}
+    if all(all(metric) for metric in metrics):
+        policy['metrics'] = [dict(zip(('bindingRef', 'measureCode', 'cellKey'), metric)) for metric in sorted(metrics)]
+    return {'version': digest(sorted(sources)), 'source': 'form_calendar:' + ','.join(sorted(sources)),
+            'additive': True, 'exclusiveMembers': True, 'varyingDimensions': ['DATATIME'],
+            'periods': sorted(periods), 'comparability': policy}
+
+
 def source_aggregation_rule(facts):
-    """仅复用同一原生聚合回执的 SUM 语义；不同批次或明细层级不推定可加。"""
+    """Use period additivity from the form or member additivity from the native aggregate."""
+    calendar = monthly_aggregation_rule(facts)
+    if calendar is not None:
+        return calendar
     if not facts or any(fact.get('calcType') != 'SUM'
                         or any(not fact.get(key) for key in ('batchId', 'tableDigest', 'columnName')) for fact in facts):
         return None
@@ -144,6 +187,11 @@ def calculate(facts: list[dict], scope: dict, operations: list[dict], registry: 
         if not isinstance(oid, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", oid) or oid in names:
             raise AnalysisError("INVALID_OPERATION_ID", "计算标识必须唯一且符合命名范围。")
         names.add(oid)
+        operands = frozen_group_operands(operation, scope)
+        if operands and not any(group['inputRef'] in known for group in operands):
+            operation = dict(operation)
+            refs = operation.pop('inputRefs')
+            operation['select'] = {'inputRef': refs[0]} if len(refs) == 1 else {'inputRefs': refs}
         result = {"derivedId": "derived_" + oid, "operator": operator, "scopeId": scope["scopeId"],
                   "inputRefs": [], "ruleRef": operation.get("ruleRef"), "value": None,
                   "calculationValidation": "BLOCKED", "rounding": None, "diagnostics": []}
@@ -238,7 +286,7 @@ def calculate(facts: list[dict], scope: dict, operations: list[dict], registry: 
                         result.update(executionStatus='COMPLETED', valueState='NO_VALUE', value=None,
                                       completionReason='SOURCE_VALUE_MISSING', diagnostics=[{
                                           'code': 'FORMULA_SOURCE_VALUE_MISSING',
-                                          'message': '必要输入已读取为空，但该来源未声明空值运算规则；可说明限制，无须重复取数。'}])
+                                          'message': '来源已查完，缺少核对所需的金额。可交付构成关系并说明计算限制。'}])
                         results.append(result)
                         known[result['derivedId']] = result
                         if failure_cache is not None:
@@ -301,14 +349,16 @@ def calculate(facts: list[dict], scope: dict, operations: list[dict], registry: 
                     result["ruleSource"] = rule["source"]
                 _comparable(source_facts, scope, same_metric=operator in ("SUM", "DIFFERENCE", "RATIO"),
                             varying_dimensions=(rule or {}).get("varyingDimensions", ()) if operator in ('SUM', 'LINEAR') else (),
-                            policy=comparison_policy)
+                            policy=comparison_policy or (rule or {}).get('comparability'))
                 if len({item.get("unit") for item in items}) != 1 or any(item.get("unit") != source_facts[0]["unit"] for item in items):
                     raise AnalysisError("OPERAND_UNIT_CONFLICT", "运算项的计量单位与来源不一致，请分别计算。")
                 value = None
                 if operator == "SUM":
                     if not rule.get("additive") or not rule.get("exclusiveMembers"):
                         raise AnalysisError("ADDITIVITY_UNCONFIRMED", "规则未确认指标可加总和对象互不重叠。")
-                    if len({x["objectId"] for x in source_facts}) != len(source_facts):
+                    members = [(x["objectId"], x.get("period") if rule.get('periods') and
+                                rule.get('source', '').startswith('form_calendar:') else None) for x in source_facts]
+                    if len(set(members)) != len(source_facts):
                         raise AnalysisError("OVERLAPPING_MEMBERS", "存在重复对象或重叠指标。")
                     flattened = [ref for item in items for ref in item.get("sourceFactIds", [item.get("factId")])]
                     if len(flattened) != len(set(flattened)):
@@ -358,11 +408,19 @@ def calculate(facts: list[dict], scope: dict, operations: list[dict], registry: 
             result["precision"] = "derived_decimal"
         except AnalysisError as exc:
             result["diagnostics"] = [exc.as_dict()]
+            if operator == 'SUM' and exc.code == 'RULE_REQUIRED' and not operation.get('ruleRef') and result.get('inputRefs'):
+                from .comparability import member_dimensions
+                from .native_analysis import _monthly_observations
+                if all('factId' in item for item in items) and _monthly_observations(items, member_dimensions(items, scope)):
+                    result['diagnostics'][0]['details'] = {
+                        'hint': '这组输入是同一口径的逐月观测值。若要计算所选月份的累计数，可改为 DESCRIBE 并引用 sum。'
+                                '修订原工作项时绑定同一组来源，填写 revisionReason。业务规则汇总仍须提供适用规则。',
+                        'observedSubtotal': {**operation, 'operator': 'DESCRIBE'}, 'field': 'sum'}
             if failure_cache is not None and exc.code in {
                     'INVALID_OPERATION_ARGUMENT', 'INVALID_OPERATION_INPUTS', 'INVALID_SCALAR_REFERENCE',
                     'ARITHMETIC_INPUTS', 'UNKNOWN_ARITHMETIC_VARIABLE', 'UNUSED_ARITHMETIC_INPUT',
                     'INVALID_EXPRESSION', 'DUPLICATE_INPUT', 'RULE_REQUIRED'}:
-                failure_cache[failure_key] = exc.as_dict()
+                failure_cache[failure_key] = deepcopy(result['diagnostics'][0])
                 while len(failure_cache) > 32:
                     failure_cache.pop(next(iter(failure_cache)))
             if operator == 'RANK' and exc.code == 'UNIT_UNCONFIRMED':

@@ -4,6 +4,74 @@ import json
 from .native_analysis import formula_check_summary
 
 
+def direct_components(artifact, selection):
+    """Return the selected root's immediate operands from its verified form trace."""
+    from .allocation_evidence import same_budget_observation
+    from .dimension_display import form_member_names
+    facts = {f['factId']: f for f in artifact.get('facts', ())}
+    batch_row = None
+    if selection.get('batchId'):
+        indices = selection.get('rowIndices')
+        selected = [fact for fact in facts.values()
+                    if selection.get('captureRef') in fact.get('captureRefs', ())
+                    and fact.get('batchId') == selection['batchId']
+                    and fact.get('stepId') == selection.get('stepId')
+                    and fact.get('columnName') in selection.get('columnNames', ())
+                    and (indices is None or fact.get('rowIndex') in indices)]
+        if len(selected) != 1:
+            return
+        batch_row = selected[0]
+    matches = []
+    for value in artifact.get('derivedValues', ()):
+        trace = value.get('formulaTrace') or {}
+        root = facts.get(trace.get('targetFactRef'))
+        if (not root or trace.get('structureComplete') is not True
+                or selection.get('captureRef') not in root.get('captureRefs', ())):
+            continue
+        if batch_row is not None:
+            if not root.get('cellKey') or not same_budget_observation(batch_row, root):
+                continue
+        elif (selection.get('observationId') != root.get('observationId')
+              or root.get('cellKey') not in selection.get('cellKeys', ())):
+            continue
+        node = next((n for n in trace.get('nodes', ()) if n['factRef'] == root['factId']), {})
+        children = [facts.get(edge.get('factRef')) for edge in node.get('dependencies', ())]
+        if not children or not all(children):
+            continue
+        dimensions = root.get('dimensions') or {}
+        varying = {k for child in children for k in dimensions.keys() | child['dimensions'].keys()
+                   if dimensions.get(k) != child['dimensions'].get(k)}
+        if len(varying) != 1 or varying & {'DATATIME', 'MD_SCENE', 'MD_ORG', 'MD_CURRENCY', 'MD_MGRVER', 'MD_STAGE'}:
+            continue
+        axis, = varying
+        names = form_member_names(children, axis)
+        if len(names) == len(children):
+            matches.append((root, children, axis, names))
+    return matches[0] if len(matches) == 1 else None
+
+
+def referenced_components(turn, references):
+    if len(references) != 1 or references[0]['use'] != 'FACTS':
+        return
+    ref = references[0]
+    context = next((c for c in turn.state.get('businessContexts', ()) if c['contextRef'] == ref['contextRef']), {})
+    if not context.get('analysisRef') or context.get('kind') != 'DELIVERED':
+        return
+    view = turn.service.store.get_source_view(turn.service.owner, ref['sourceRef'])
+    if view['selection'].get('batchId') and view.get('rowCount') != 1:
+        return
+    artifact = turn.service.store.get_analysis(turn.service.owner, context['analysisRef'])
+    subset = direct_components(artifact, view['selection'])
+    if not subset:
+        return
+    root, children, axis, labels = subset
+    return {'analysisRef': context['analysisRef'], 'sourceRef': ref['sourceRef'], 'rootFactRef': root['factId'],
+            'count': len(children), 'form': root.get('formName'), 'headers': root.get('headers'),
+            'dimensions': root['dimensions'], 'value': root.get('value'), 'unit': root.get('unit'),
+            'items': [{'factRef': c['factId'], 'member': c['dimensions'][axis], 'name': labels[c['dimensions'][axis]],
+                       'value': c.get('value'), 'unit': c.get('unit'), 'state': c['valueState']} for c in children]}
+
+
 def composition_materials(artifact, limit=8, node_limit=24, character_limit=16000):
     facts = {fact['factId']: fact for fact in artifact.get('facts', [])}
     subjects, seen = [], set()

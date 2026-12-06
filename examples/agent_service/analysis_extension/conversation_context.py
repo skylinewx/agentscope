@@ -1,6 +1,7 @@
 """保存本会话的业务上下文；模型选择承接对象，宿主维护真实结果和完成状态。"""
 from copy import deepcopy
 import json
+import re
 from types import SimpleNamespace
 
 from .models import AnalysisError, digest
@@ -47,6 +48,8 @@ def _snapshot(state, status):
              (state.get('previousQueryIntent', {}) if completed and selected else {})),
         'status': status, 'kind': 'DELIVERED' if completed else 'PENDING',
         'subjectScope': scope,
+        'receiptCoverage': list(dict.fromkeys(line for ref in selected for line in
+                                              state.get('receiptCoverage', {}).get(ref, [])))[:8],
         'answerPreview': answer[:2000], 'answerPreviewComplete': len(answer) <= 2000,
         'baseContextRefs': deepcopy(state.get('selectedContextRefs', [])),
         'pendingChanges': [] if completed else list(dict.fromkeys(
@@ -62,6 +65,8 @@ def _snapshot(state, status):
         # Frozen calculation proofs stay server-side; the visible context catalog
         # continues to expose only the answer summary and source references.
         'referencedCalculations': deepcopy(state.get('referencedCalculations', {})),
+        **({'closingForecast': deepcopy(state['deliveredClosingForecast'])}
+           if completed and state.get('deliveredClosingForecast') else {}),
         'remainingIssues': deepcopy(state.get('lastCheck', {}).get('issues', [])),
         'adoptedInputs': deepcopy(state.get('adoptedInputs', [])),
         'inputSetVersion': state.get('inputSetVersion'),
@@ -128,10 +133,26 @@ def context_directory(state, search=None, offset=0, limit=6):
     if search:
         records = [item for item in records if search.casefold() in json.dumps(
             {key: item.get(key) for key in ('request', 'goal', 'intent')}, ensure_ascii=False).casefold()]
-    rows = [{key: deepcopy(item[key]) for key in ('contextRef', 'request', 'goal', 'intent', 'status', 'kind')}
+    rows = [{**{key: deepcopy(item[key]) for key in ('contextRef', 'request', 'goal', 'intent', 'status', 'kind')},
+             **({'analysisRef': item['analysisRef']} if item.get('analysisRef') else {})}
             for item in records[offset:offset + limit]]
     return {'contexts': rows, 'activeContextRef': state.get('activeBusinessContextRef'),
             'total': len(records), 'nextOffset': offset + len(rows) if offset + len(rows) < len(records) else None}
+
+
+def immediate_result(state, *, regroup_only=False):
+    """Identify an unqualified reference to the preceding result. Named historical scopes stay selectable."""
+    question = ''.join((state.get('request') or '').split()).strip('。？！?!')
+    if re.search(r'先前|早先|之前|前面|回到|回看|最初|倒数|(?:第|前)[一二三四五六七八九十\d]+', question):
+        return None
+    referring = re.match(r'(?:请|再|继续)?(?:刚才|刚刚|上一问(?:的)?|上一轮(?:的)?)?'
+                         r'(?:这笔(?:数据|预计(?:数)?)|这组数据|这些(?:数据|单位|机构))'
+                         r'(?:具体|分别)?(?:包括|由|的构成|按|当中|里面|中|里)', question)
+    regroup = re.fullmatch(r'(?:请|再|继续)?按.{1,12}(?:口径|属性|维度)对(?:这组|这些|上述)?数据(?:进行)?(?:分析|汇总)', question)
+    if regroup or referring and (not regroup_only or referring.group().endswith('按')):
+        return next((c['contextRef'] for c in reversed(state.get('businessContexts', []))
+                     if c.get('kind') == 'DELIVERED'), None)
+    return None
 
 
 def select_context(turn, context):
@@ -146,6 +167,10 @@ def select_context(turn, context):
             or mode == 'NEW' and refs or mode == 'SYNTHESIZE' and len(refs) < 2):
         raise AnalysisError('INVALID_FOLLOWUP_CONTEXT', 'CONTINUE 指定一个 contextRef，SYNTHESIZE 指定明确相关的多个上下文，NEW 不带历史引用。')
     known = {item['contextRef']: item for item in turn.state.get('businessContexts', [])}
+    nearest = immediate_result(turn.state)
+    if nearest and mode == 'CONTINUE' and refs != [nearest]:
+        raise AnalysisError('FOLLOWUP_CONTEXT_MISMATCH', '本轮指代紧邻的已交付结果，请沿用其上下文。',
+                            {'contextRef': nearest})
     if not set(refs) <= set(known):
         raise AnalysisError('UNKNOWN_BUSINESS_CONTEXT', '上下文引用不属于本会话；使用 AnalysisTask(contexts) 返回的 contextRef。',
                             {'availableContexts': context_directory(turn.state)})
@@ -256,7 +281,7 @@ def inheritance_intents(state):
 
 def evidence_turn(turn):
     """纯复用历史结果也沿真实引用核对；不重新取数，也不加载其他话题的资料。"""
-    if (turn.state.get('queryCaptureRefs') or turn.state.get('pythonRunRefs')
+    if (turn.state.get('releasedHistorySources') or turn.state.get('queryCaptureRefs') or turn.state.get('pythonRunRefs')
             or turn.state.get('followupContext', {}).get('mode', 'CONTINUE') != 'CONTINUE'):
         return turn
     contexts = selected_contexts(turn.state)

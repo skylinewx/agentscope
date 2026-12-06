@@ -600,14 +600,32 @@ const measure=()=>{
             complete:charted.size<=1200&&presented.size<=1200&&numericRows.length<=1200&&declaredBars.length<=1000},
         pageOverflow:document.documentElement.scrollWidth>width+2,overflow,overlaps,smallText,clippedText,orders,errors:[...errors,...consistencyErrors].slice(0,20),
         truncated:diagnosticsTruncated||elements.length>limit||containers.length>50||counters.length>50||declaredBars.length>1000||labelChecks>=20000};
+    // Many measured marks share one frozen dataset or waterfall node. Transmit that
+    // coordinate once per group so a large report retains the identities of its marks.
+    const fullCoverage=result.valueCoverage;
+    const groupedCoverage=()=>{
+        const groups=new Map();
+        for(const role of ['charted','presented']){
+            for(const binding of fullCoverage[role]){
+                const field=['stepIndex','factRef','valueKey','trendRef'].find(name=>Object.hasOwn(binding,name));
+                const {[field]:member,...coordinates}=binding;
+                const key=JSON.stringify([field,coordinates.setKey,coordinates.nodeRef]);
+                if(!groups.has(key))groups.set(key,{field,...coordinates,charted:[],presented:[]});
+                groups.get(key)[role].push(member);
+            }
+        }
+        return {complete:fullCoverage.complete,groups:[...groups.values()]};
+    };
     // Fit the host's 60 kB transport limit without losing script errors or order evidence.
+    if(encoder.encode(JSON.stringify(result)).length>58000)result.valueCoverage=groupedCoverage();
     const diagnostics=[overflow,overlaps,smallText,clippedText];
     while(encoder.encode(JSON.stringify(result)).length>58000){
         const largest=diagnostics.filter(items=>items.length).sort((a,b)=>JSON.stringify(b).length-JSON.stringify(a).length)[0];
         if(!largest){
-            const coverage=[result.valueCoverage.charted,result.valueCoverage.presented].filter(items=>items.length).sort((a,b)=>b.length-a.length)[0];
+            const coverage=[fullCoverage.charted,fullCoverage.presented].filter(items=>items.length).sort((a,b)=>b.length-a.length)[0];
             if(!coverage)break;
-            coverage.length=Math.floor(coverage.length/2);result.valueCoverage.complete=false;result.truncated=true;continue;
+            coverage.length=Math.floor(coverage.length/2);fullCoverage.complete=false;
+            result.valueCoverage=groupedCoverage();result.truncated=true;continue;
         }
         largest.pop();result.truncated=true;
     }

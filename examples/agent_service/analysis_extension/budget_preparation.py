@@ -8,6 +8,7 @@ import logging
 
 from .actions import source_identity
 from .adapters import budget_batch, budget_exact
+from .adapters.budget_scenario import formula_boundary, template_scenario
 from .adapters.budget_v2 import receipt_from_capture, stored_form_request, task_form_endpoints
 from .models import AnalysisError, digest
 from .prepared_inputs import prepared_forms
@@ -51,14 +52,17 @@ def remember_capability(turn, capture):
 
 def metric_target(capture, receipt, metric, subject=None):
     """定位观察提供模板结构；变更主体时按来源表外维值重新展开。"""
-    if metric.get('scenarioFallback'):
-        raise AnalysisError('SCENARIO_FORMULA_UNAVAILABLE', '该结果借预算格定位后替换情景取数，没有目标情景运行格，不能使用预算格公式。')
+    if formula_boundary(metric):
+        raise AnalysisError('SCENARIO_FORMULA_UNAVAILABLE', '旧来源未记录从预算格切换到哪个情景，请重新定位目标情景后展开。')
     context = metric['context']
     outer = dict(context['effectiveDimensions'])
     selected = dict(metric['selectedDimensions'])
     # Effective coordinates include opening defaults. Only the runtime cell's own
     # dimensions describe its position; a dimension may legitimately occur in both.
     cell_dimensions = dict(metric.get('cellDimensions', selected))
+    scene = selected.get('MD_SCENE', outer.get('MD_SCENE'))
+    if scene and scene != 'BUDGET':
+        cell_dimensions['MD_SCENE'] = scene
     period = context['period']
     explicit = dict(context.get('requestedDimensions') or {})
     observation_id = metric.get('selectionObservationId')
@@ -112,7 +116,18 @@ def metric_target(capture, receipt, metric, subject=None):
     return {'key': digest(identity), 'boundary': boundary(capture, receipt),
             'sourceIdentity': source_identity(capture), 'sourceContext': deepcopy(original['context']),
             'sourceSessionId': original['querySessionId'], 'binding': binding, 'outer': outer, 'period': period,
-            'context': context, 'query': query, 'source': capture['captureRef'], 'subject': subject or {}}
+            'context': context, 'query': query, 'source': capture['captureRef'], 'subject': subject or {},
+            'budgetFormulaScenario': template_scenario(metric)}
+
+
+def _scenario_structure(cell, outer, scene):
+    structure = cell.get('formulaStructure') or {}
+    proof = structure.get('scenarioSource')
+    if proof is not None:
+        return (proof.get('valueScenario') == scene and proof.get('templateScenario') in ('BUDGET', scene)
+                and bool(proof.get('templateObservationId')))
+    return (cell.get('dimensions', {}).get('MD_SCENE', outer.get('MD_SCENE')) == scene
+            and bool(structure.get('expression') or cell.get('formula')))
 
 
 def form_selector(capture, receipt, target):
@@ -142,13 +157,18 @@ def form_selector(capture, receipt, target):
         matches = [cell for cell in captured_cells(capture, form)
                    if cell.get('key') in keys and cell.get('modelCode') == query['modelCode']
                    and cell.get('measureCode') == query['measureCode']
-                   and all(cell.get('dimensions', {}).get(key) == value for key, value in query['targetDimensions'].items())]
+                   and all(cell.get('dimensions', {}).get(key, context['effectiveDimensions'].get(key)) == value
+                           for key, value in query['targetDimensions'].items())]
+        template_scene = target.get('budgetFormulaScenario') or ('ACTUAL' if target.get('budgetFormulaForActual') else None)
+        if template_scene:
+            matches = [cell for cell in matches if _scenario_structure(cell, context['effectiveDimensions'], template_scene)]
         if len(matches) == 1:
             if 'expectedValue' in target:
                 from .adapters.budget_v2 import cell_value
                 value, state, _ = cell_value(matches[0], capture.get('numberFormat'), target.get('expectedValueType'))
                 expected = target['expectedValue']
-                same = ((state == 'NO_VALUE' and expected is None) or state == 'PRESENT' and expected is not None and (
+                empty_state = 'NO_DATA' if target.get('expectedValueState') == 'NO_DATA' else 'NO_VALUE'
+                same = ((state == empty_state and expected is None) or state == 'PRESENT' and expected is not None and (
                     Decimal(str(value)) == Decimal(str(expected)) if target.get('expectedValueType') == 'DECIMAL_STRING'
                     else value == expected))
                 if not same:
@@ -203,7 +223,7 @@ def batch_targets(service, capture, selections=None):
                 indices = [index for index in range(len(data['rows'])) if (eligible is None or index in eligible)
                            and (selections is None or any(metric['name'] in columns
                                 and (rows is None or index in rows) for columns, rows in ranges))]
-                indices = [index for index in indices if not _row_metric(table, index, metric).get('scenarioFallback')]
+                indices = [index for index in indices if not formula_boundary(_row_metric(table, index, metric))]
                 if budget_exact.exact(table) and not indices:
                     continue
                 dimensions = {column['name']: index for index, column in enumerate(data['columns'])
@@ -213,7 +233,7 @@ def batch_targets(service, capture, selections=None):
                     row_index = indices[0]
                     subject = {name: data['rows'][row_index][index] for name, index in dimensions.items()}
                     target_metric = _row_metric(table, row_index, metric)
-            if target_metric.get('scenarioFallback'):
+            if formula_boundary(target_metric):
                 continue
             target = metric_target(capture, receipt, target_metric, subject)
             if capture.get('originalToolName') == 'execute_budget_query' and indices and 'MD_ORG' in dimensions:
@@ -320,6 +340,62 @@ def formula_subjects(turn, subjects, selections=None):
     return targets
 
 
+def bind_objective_periods(service, objectives):
+    """Resolve a selected data period only inside its immutable, source-scoped rows."""
+    from .period_trends import period_code
+    from .query_lineage import selected_business_rows
+
+    resolved = []
+    for item in objectives:
+        if not isinstance(item, dict) or 'dataPeriod' not in item:
+            resolved.append(item)
+            continue
+        date = period_code(item['dataPeriod'])
+        if not date or not item.get('sourceRef') or item.get('capability') != 'DATA_COMPOSITION':
+            raise AnalysisError('INVALID_OBJECTIVE_PERIOD', '按一期展开构成时，选择原结果 sourceRef 和带年份的数据时期。')
+        source = service.store.get_source_view(service.owner, item['sourceRef'])
+        selected = source['selection']
+        capture = service.store.get_capture(service.owner, selected['captureRef'])
+        receipt = receipt_from_capture(capture)
+        if not any(selected.get(key) for key in ('resultSetId', 'batchId', 'observationId')):
+            raise AnalysisError('INVALID_OBJECTIVE_PERIOD', '此来源没有逐格业务回执，请选择含实际数据时期的原结果。')
+        period_rows = [row for _, rows in selected_business_rows(receipt, selected) for row in rows
+                       if period_code(row.get('dataPeriod') or (row.get('dimensions') or {}).get('DATATIME')) == date]
+        eligible = {row['factId'] for row in period_rows}
+        refs = set(item.get('factRefs', eligible))
+        # Reports expose analysis fact IDs; native composition reads use the receipt's
+        # IDs. Translate only when both point to the very same original cell.
+        if eligible and refs - eligible and receipt.get('data', {}).get('origins'):
+            from .query_lineage import batch_origin_ids, form_origin_ids
+            aliases = refs - eligible
+            native_by_alias = {}
+            grid = selected if selected.get('cellKeys') and capture.get('gridFiles') else None
+            for fact in service.sources.catalog(capture, grid_selection=grid):
+                alias = fact.get('factId')
+                if alias not in aliases or any(selected.get(k) and selected[k] != fact.get(k)
+                                               for k in ('stepId', 'batchId', 'observationId')):
+                    continue
+                if fact.get('batchId') and fact.get('rowIndex') is not None and fact.get('columnName'):
+                    origins = batch_origin_ids(receipt, {'stepId': fact['stepId'], 'batchId': fact['batchId'],
+                                                         'rowIndices': [fact['rowIndex']], 'columnNames': [fact['columnName']]})
+                elif fact.get('observationId') and fact.get('cellKey'):
+                    origins = form_origin_ids(receipt, {'stepId': fact['stepId'], 'observationId': fact['observationId'],
+                                                        'cellKeys': [fact['cellKey']]})
+                else:
+                    continue
+                hits = {row['factId'] for row in period_rows if origins.intersection(row.get('originRefs', []))}
+                if len(hits) == 1:
+                    native_by_alias[alias] = hits.pop()
+            refs = {native_by_alias.get(ref, ref) for ref in refs}
+        if not refs or not refs <= eligible or len(refs) > 100:
+            raise AnalysisError('INVALID_OBJECTIVE_PERIOD', '所选时期须在该来源内命中 1 至 100 个目标格；请核对结果、时期或进一步选择行。',
+                                {'dataPeriod': date, 'matchedRows': len(eligible), 'sourceRef': item['sourceRef'],
+                                 'eligibleFactRefs': sorted(eligible)[:100], 'requiresSourceQuery': not eligible,
+                                 'next': '有候选时使用该时期的来源行标识，或省略 factRefs 展开该期。没有候选时按目标时期和情景取数后展开。'})
+        resolved.append({**item, 'dataPeriod': date, 'factRefs': sorted(refs)})
+    return resolved
+
+
 def _scoped_formula_rows(rows, edits, dimensions):
     """Apply exact member selections to a reused source before expanding its cells."""
     from .dimension_scopes import concept
@@ -363,11 +439,14 @@ def _bind_expected_value(target, receipt):
     source = target['sourceSelection']
     rows = [row for result in receipt['data']['resultSets'] if result['resultSetId'] == source['resultSetId']
             for row in result['rows'] if row['factId'] in source['factIds']]
-    if len(rows) != 1 or rows[0]['valueState'] not in ('PRESENT', 'NULL'):
+    scene = target['query']['targetDimensions'].get('MD_SCENE')
+    allowed_states = ('PRESENT', 'NULL', 'NO_DATA') if scene and scene != 'BUDGET' else ('PRESENT', 'NULL')
+    if len(rows) != 1 or rows[0]['valueState'] not in allowed_states:
         raise AnalysisError('PREPARATION_TARGET_UNPROVEN', '公式目标需要一个已取得的原事实。')
     target['expectedValue'] = rows[0]['value']
+    target['expectedValueState'] = rows[0]['valueState']
     target['expectedValueType'] = rows[0].get('valueType', 'DECIMAL_STRING')
-    target['key'] = digest([target['key'], source, target['expectedValue']])
+    target['key'] = digest([target['key'], source, target['expectedValueState'], target['expectedValue']])
 
 
 def _row_metric(table, row_index, metric):
@@ -438,7 +517,7 @@ def formula_fact_links(turn, facts, root_ids):
     declared = {target['key']: target for target in turn.state.get('budgetFormulaTargets', [])}
     primary = defaultdict(list)
     for fact in facts:
-        if fact.get('inputRole') == 'PRIMARY' and not fact.get('scenarioFallback'):
+        if fact.get('inputRole') == 'PRIMARY' and not formula_boundary(fact):
             for ref in fact['captureRefs']:
                 primary[ref].append(fact)
     candidates = defaultdict(set)
@@ -753,7 +832,7 @@ class BudgetPreparation:
                     if objectives and not relevant:
                         continue
                     row_metric = _row_metric(table, item['rowIndex'], metric)
-                    if row_metric.get('scenarioFallback'):
+                    if formula_boundary(row_metric):
                         boundaries.append({'factRef': item['factId'], 'status': 'NO_TARGET_CELL', 'role': role,
                                            'inputRef': selected.get('inputRef'), 'objectiveRefs': relevant})
                     else:

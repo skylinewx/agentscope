@@ -29,6 +29,18 @@ def resolve(dimensions, members, labels, filters, *, strict=True):
     return predicates
 
 
+def source_labels(rows, scopes):
+    labels = {key: {title} for key, title in SYSTEM_DIMENSION_LABELS.items()}
+    sources = {(capture, r.get('stepId'), r.get('batchId')) for r in rows
+               for capture in (set(r.get('captureRefs') or ()) | {r.get('captureRef')})}
+    for scope in scopes:
+        if any(all(not scope.get(k) or v == scope[k] for k, v in zip(('captureRef', 'stepId', 'batchId'), source))
+               for source in sources):
+            for key, name in (scope.get('dimensionLabels') or {}).items():
+                labels.setdefault(key, set()).add(name)
+    return labels
+
+
 def select_facts(rows, conditions, scopes):
     from .business_tables import member_label
     if not isinstance(conditions, dict) or any(not isinstance(k, str) or not isinstance(v, str)
@@ -36,14 +48,8 @@ def select_facts(rows, conditions, scopes):
         raise AnalysisError('INVALID_SELECTOR', '维度筛选以维度名称或编码对应一个成员名称或编码。')
     if not conditions or not rows:
         return rows
-    labels = {key: {title} for key, title in SYSTEM_DIMENSION_LABELS.items()}
+    labels = source_labels(rows, scopes)
     domains = {}
-    sources = {(r.get('captureRef'), r.get('stepId'), r.get('batchId')) for r in rows}
-    for scope in scopes:
-        if any(all(not scope.get(k) or v == scope[k] for k, v in zip(('captureRef', 'stepId', 'batchId'), source))
-               for source in sources):
-            for key, name in (scope.get('dimensionLabels') or {}).items():
-                labels.setdefault(key, set()).add(name)
     for row in rows:
         for key, code in (row.get('dimensions') or {}).items():
             names = domains.setdefault(key, {}).setdefault(code, set())

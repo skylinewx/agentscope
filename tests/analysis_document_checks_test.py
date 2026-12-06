@@ -19,6 +19,21 @@ def measurements(refs=(), width=900, partial=False, static_keys=None):
 
 
 class DocumentCheckTests(PresentationCase):
+    async def test_grouped_observations_keep_the_measured_marks_and_reject_unknown_rows(self):
+        from analysis_extension.document_coverage import evaluate as check_coverage
+
+        await self.setup_preview()
+        members = self.refs[:2]
+        direct = [{'setKey': 'ranking', 'factRef': ref} for ref in members]
+        expected = check_coverage(self.compiled, {'complete': True, 'charted': direct[:1], 'presented': direct})
+        group = {'field': 'factRef', 'setKey': 'ranking', 'charted': members[:1], 'presented': members}
+        self.assertEqual(check_coverage(self.compiled, {'complete': True, 'groups': [group]}), expected)
+        for invalid in ({**group, 'charted': ['other-view-row']},
+                        {**group, 'charted': [True]}, {**group, 'presented': members * 601}):
+            with self.assertRaises(AnalysisError) as caught:
+                check_coverage(self.compiled, {'complete': True, 'groups': [invalid]})
+            self.assertEqual(caught.exception.code, 'INVALID_PREVIEW_CHECK')
+
     async def test_descriptive_table_keeps_its_measured_order_and_caption(self):
         cap, selectors, scope = saved_fixture(self.store, ('-8300', '-10360.23', '100'))
         built = await self.service.build([cap], selectors, scope,

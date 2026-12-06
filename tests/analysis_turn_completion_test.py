@@ -136,6 +136,38 @@ class TurnCompletionTests(PresentationCase):
         self.assertEqual(missing['missingFactRefs'], [target])
         self.assertNotIn('FORMULA_TARGETS_REQUIRED', [item['code'] for item in issues])
 
+    async def test_background_resume_after_session_write_failure_uses_the_latest_admitted_question(self):
+        from analysis_extension.maintenance import recover_waiting_publications
+        state = AgentState()
+        prior = current_turn(state, UserMsg('user', '查上期差额'), self.service)
+        prior.update(analysisRef='previous', hostCloseout={'status':'READY','answer':'上期报告'})
+        stale = deepcopy(state)
+        question = UserMsg('user', '按历史支出拆分明年的月度预算')
+        active = current_turn(state, question, self.service)
+        active.update(analysisRef='current', publicationCalls={'c':'request'})
+        pending = {'c':{'tool':'AnalysisPublish','signature':'signature','resumeOnOpen':True}}
+        state.middle_context['background_tools_v1'] = pending
+        self.service.turn = TurnCompletion(self.service, active)
+        status = await AnalysisMiddleware._check_end(SimpleNamespace(service=self.service), SimpleNamespace(state=state))
+        self.assertEqual(status['status'], 'WAITING')
+        # A stale Redis session can report idle to the maintenance watcher.
+        await recover_waiting_publications(self.store, SimpleNamespace(get_session_status=AsyncMock(return_value='idle')))
+        self.assertEqual(self.store.waiting_publications(), [])
+        self.assertIs(current_turn(state, None, self.service), active)
+        recovered = current_turn(stale, None, self.service)
+        self.assertEqual(recovered, active)
+        self.assertEqual(stale.middle_context['background_tools_v1'], pending)
+        self.assertNotIn('hostCloseout', recovered)
+        # A later question supersedes the parked result, even if its worker finishes late.
+        recent = UserMsg('user', '查当月实际数')
+        latest = current_turn(state, recent, self.service)
+        self.store.watch_publication(OWNER, active['turnKey'], {'turn':active,'pending':pending})
+        withheld = current_turn(stale, None, self.service)
+        self.assertEqual((withheld['turnKey'],withheld['request']),(latest['turnKey'],recent.get_text_content()))
+        self.assertEqual(withheld['hostCloseout']['reason'], 'SESSION_STATE_NOT_SAVED')
+        self.assertNotIn('analysisRef', withheld['hostCloseout'])
+        self.assertNotIn('background_tools_v1', stale.middle_context)
+
     async def test_background_receipt_is_restored_once_and_isolated_by_user_turn(self):
         turn = self.turn('DIRECT')
         ref, _, _ = source_fixtures.SourceBoundaryTests.json_capture(self)
@@ -206,6 +238,41 @@ class TurnCompletionTests(PresentationCase):
         self.assertEqual(artifact['receiptVerification'], 'UNVERIFIED')
         self.assertEqual(artifact['freeDocument']['version'], 'free-html-1')
         self.assertTrue(all(f['unit'] is None for f in artifact['facts']))
+
+    async def test_query_review_checks_distinct_forms_and_accepts_text_repair_without_requery(self):
+        from analysis_extension.review_materials import compared_source_forms
+        from analysis_extension.turn_completion import query_verdict_schema
+
+        turn = self.turn('DIRECT')
+        contexts = {ref: {'target': {'formCode': code}, 'formName': form, 'taskName': '年度编制'}
+                    for ref, code, form in [('first', 'A', '甲表'), ('second', 'B', '乙表'),
+                                            ('empty', 'C', '丙表')]}
+        facts = [{'factId': ref, 'contextRef': ref, 'value': value,
+                  'valueState': 'NO_DATA' if value is None else 'PRESENT'}
+                 for ref, value in [('first', '90'), ('second', '0'), ('empty', None)]]
+        evidence = {'sources': [{'captureRef': 'receipt', 'contexts': contexts, 'facts': facts,
+                                 'source': {'projection': {'kind': 'VERIFIED_BUSINESS_ROWS'}}}]}
+        forms = ['甲表', '乙表']
+        self.assertEqual([item['formName'] for item in compared_source_forms(evidence)], forms)
+
+        async def review(_, prompt, request):
+            material = review_material(request)
+            self.assertEqual([item['formName'] for item in material['comparedSourceForms']], forms)
+            self.assertIn('mergedSourceForms', query_verdict_schema(material)['required'])
+            self.assertTrue(all(name in request.markdown for name in forms))
+            return {'issues': [], 'mergedSourceForms': material['candidateAnswer'] == '两项均出自甲表。'}
+
+        with patch('analysis_extension.turn_completion._model_review', new_callable=AsyncMock, side_effect=review) as model:
+            wrong = await review_query_answer(None, turn, evidence, '两项均出自甲表。')
+            self.assertEqual([finding['code'] for finding in wrong['issues']], ['ANSWER_MISMATCH'])
+            self.assertTrue(all(name in wrong['issues'][0]['message'] for name in forms))
+            self.assertEqual(await review_query_answer(None, turn, evidence, '甲表为90，乙表为0。'), {'issues': []})
+            self.assertEqual(model.await_count, 2)
+
+        # 两个机构来自同一张表，及另一个表仅为空回执的情形，均使用原有审查结构。
+        contexts['second'] = {**contexts['first'], 'organization': '另一机构'}
+        self.assertEqual(compared_source_forms(evidence), [])
+        self.assertNotIn('mergedSourceForms', query_verdict_schema({})['required'])
 
     async def test_direct_query_reviews_real_capture_without_building_analysis(self):
         turn = self.turn('DIRECT')

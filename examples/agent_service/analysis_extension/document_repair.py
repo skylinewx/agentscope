@@ -6,7 +6,7 @@ from html.parser import HTMLParser
 import json
 import re
 
-from .free_document import SLOT
+from .free_document import PARTIAL_SLOT, SLOT
 from .models import AnalysisError, digest
 
 
@@ -155,12 +155,14 @@ def attach_text_targets(issues, document, compiled_document=None):
     return result
 
 
-def apply_text_repairs(source, edits, available_bindings=(), *, field='html'):
+def apply_text_repairs(source, edits, available_bindings=(), *, field='html', original_bindings=None):
     """所有匹配都基于同一冻结源码，全部校验成功后一次应用，禁止半批修改。"""
     if not isinstance(source, str):
         raise AnalysisError('INVALID_REPAIR', '文字修正需要已冻结的 HTML 页面。')
     nodes = markdown_nodes(source) if field == 'markdown' else _TextNodes(source).nodes
     replacements = {}
+    available = set(available_bindings)
+    protected = available.union(original_bindings or (), {PARTIAL_SLOT})
     for edit_index, edit in edits:
         def fail(message, **details):
             raise AnalysisError('INVALID_REPAIR', message,
@@ -177,10 +179,12 @@ def apply_text_repairs(source, edits, available_bindings=(), *, field='html'):
             fail('replaceText 使用 /document/' + field + '，value 提供非空 oldText/newText 和可选 textRef。')
         old, new = value['oldText'], value['newText']
         old_slots, new_slots = Counter(SLOT.findall(old)), Counter(SLOT.findall(new))
-        # 允许补充引用冻结页面已有的金额（如差额），无需仅为复用已知数据改写整页。
-        # 原有数值仍须保留；新字段或绑定定义变化交由原发布修复入口处理。
-        if old_slots - new_slots or set(new_slots - old_slots) - set(available_bindings):
-            fail('文字修正须保留原数值占位符。新占位符可在同批修订中添加对应的数据绑定。')
+        removed, added = old_slots - new_slots, new_slots - old_slots
+        # Only a previously undeclared slot may be exchanged for a declared
+        # one. The publisher validates the resulting sources against the artifact.
+        if (added.keys() - available or removed and
+                (original_bindings is None or removed.keys() & protected or removed.total() > added.total())):
+            fail('文字修正须保留已有来源的数值占位符。未声明的占位符可逐个换成有来源的占位符，新绑定可同批提交。')
         candidates = [node for node in nodes if old in node['text']
                       and ('textRef' not in value or value['textRef'] == node['textRef'])]
         count = sum(len(re.findall('(?=' + re.escape(old) + ')', node['text'])) for node in candidates)

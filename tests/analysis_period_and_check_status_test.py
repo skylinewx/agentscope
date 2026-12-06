@@ -5,6 +5,21 @@ from analysis_extension.query_empty_result import empty_query_answer
 
 
 class PeriodAndCheckStatusTest(unittest.TestCase):
+    def test_order_counterexample_requires_two_observed_rows_of_the_same_column(self):
+        material = {'documentText':'乙地区的利润率最低。','derived':[{
+            'derivedId':'margins','columns':[{'name':'margin','label':'利润率','type':'DECIMAL_STRING'}],
+            'rows':[{'values':{'margin':'-18.14'}},{'values':{'margin':'15.14'}},
+                    {'values':{'margin':None}}]}]}
+        check = {'relation':'AT_MOST','evidenceRefs':['margins'],'column':'利润率','leftRow':2,'rightRow':1}
+        item = {'code':'ANSWER_MISMATCH','impact':'REPORT','severity':'ADVISORY',
+                'statement':material['documentText'],'evidenceRefs':['margins'],'orderingCheck':check}
+        self.assertEqual(normalize_review_issue(item,material)['severity'],'BLOCKING')
+        for override in ({'column':'数量'}, {'rightRow':2}, {'rightRow':3}, {'rightRow':4},
+                         {'relation':'AT_LEAST'}, {'evidenceRefs':['unknown']}):
+            with self.subTest(override=override):
+                self.assertEqual(normalize_review_issue({**item,'orderingCheck':{**check,**override}},material)['severity'],'ADVISORY')
+        self.assertEqual(normalize_review_issue({**item,'statement':'全年整体呈上行趋势。'}, material)['severity'],'ADVISORY')
+
     def test_query_adapter_checks_global_and_absolute_quarter_scope_on_selected_rows(self):
         from analysis_business_query_test import business_fixture
         from analysis_extension.adapters.budget_query import validate

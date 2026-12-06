@@ -650,6 +650,8 @@ class ChatService:
         error: Exception,
         team_ctx: "_TeamContext | None" = None,
         worker_name: str | None = None,
+        *,
+        stage: str | None = None,
     ) -> None:
         """Tell the client about a failure that reached no reply.
 
@@ -685,6 +687,9 @@ class ChatService:
                 Display name used in that notification. Defaults to
                 ``agent_id`` when the agent record never loaded.
         """
+        info = _classify_setup_error(error, stage=stage)
+        logger.warning("Session preparation failed: session=%s stage=%s type=%s exception=%s",
+                       session_id, stage, info.type.value, type(error).__name__)
         try:
             reply_id = _generate_id()
             start_event = ReplyStartEvent(
@@ -696,7 +701,7 @@ class ChatService:
                 session_id=session_id,
                 reply_id=reply_id,
                 finished_reason=ReplyFinishedReason.ERROR,
-                error=_classify_setup_error(error),
+                error=info,
             )
 
             reply_msg = AssistantMsg(
@@ -738,7 +743,7 @@ class ChatService:
             team_ctx,
             worker_name or agent_id,
             ReplyFinishedReason.ERROR,
-            _classify_setup_error(error).message,
+            info.message,
         )
 
     async def interrupt(
@@ -1328,6 +1333,7 @@ class ChatService:
                 # to make: these events share a channel with a live reply's,
                 # so publishing them unserialised would drop a "reply failed"
                 # into the middle of an answer another run is streaming.
+                failed_stage = run_progress.stage
                 await run_progress.advance('FAILED')
                 await self._report_failure(
                     user_id,
@@ -1336,6 +1342,7 @@ class ChatService:
                     e,
                     team_ctx,
                     worker_name,
+                    stage=failed_stage,
                 )
                 return
 

@@ -1,12 +1,24 @@
 """Small presentation capabilities; choices and narrative belong to the model."""
 from html import escape
 import re
+from unicodedata import normalize
 
 from .formulas import Expression
 from .models import AnalysisError
 
 
 NUMERIC_TYPES = frozenset({'DECIMAL_STRING', 'INTEGER', 'NUMBER'})
+
+
+def unit_heading(label, unit):
+    if not unit:
+        return label
+    heading = normalize('NFKC', label).rstrip()
+    suffix = re.search(r'\(([^()]*)\)$', heading)
+    if suffix and suffix[1].strip() == normalize('NFKC', unit).strip():
+        return label
+    return f'{label}（{unit}）'
+
 _DECIMAL_PARTS = re.compile(r'([+−-]?)([0-9]+)(\.[0-9]+)?')
 
 

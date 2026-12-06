@@ -12,6 +12,29 @@ from analysis_extension.tools import AnalysisPublish
 
 
 class FreeDocumentTests(PresentationCase):
+    async def test_source_qualifier_uses_the_actual_display_name_for_the_selected_stage(self):
+        await self.request()
+        artifact = self.store.get_analysis(OWNER, self.ref)
+        for fact in artifact['facts']:
+            fact['dimensions']['MD_STAGE'] = 'END'
+            fact.setdefault('dimensionNames', {})['MD_STAGE'] = '执行版'
+        markdown = '| 金额出处 |\n|---|\n| 年度任务；阶段审定版 |'
+        doc = {'title':'来源', 'markdown':markdown}
+        with self.assertRaises(AnalysisError) as caught:
+            compile_document(artifact, doc)
+        self.assertEqual(caught.exception.code, 'REPORT_SOURCE_COORDINATE_CONFLICT')
+        self.assertEqual(caught.exception.details['sourceLabel'], '执行版')
+        with self.assertRaises(AnalysisError):
+            compile_document(artifact, {**doc,'markdown':markdown.replace('阶段审定版','阶段预执行版')})
+        for text in ('年度任务；阶段执行版','阶段＝END','阶段是执行版'):
+            compiled = compile_document(artifact, {**doc,'markdown':markdown.replace('年度任务；阶段审定版',text)})
+            self.assertIn(text, compiled['markdown'])
+        suggested = markdown.replace('金额出处', '后续建议')
+        self.assertIn('阶段审定版', compile_document(artifact, {**doc, 'markdown':suggested})['markdown'])
+        artifact['facts'][0]['dimensions']['MD_STAGE'] = 'NEXT'
+        artifact['facts'][0]['dimensionNames']['MD_STAGE'] = '审定版'
+        self.assertIn('阶段审定版', compile_document(artifact, doc)['markdown'])
+
     async def test_existing_table_cell_can_supply_a_numeric_slot(self):
         req = await self.request()
         artifact = self.store.get_analysis(OWNER, self.ref)
@@ -125,6 +148,47 @@ class FreeDocumentTests(PresentationCase):
         error = json.loads(response.content[0].text)['error']
         self.assertEqual(error['details']['path'], '/document/bindings/0/valueRef')
         self.assertEqual(self.store.get_analysis(OWNER, self.ref)['publicationState'], 'DRAFT')
+
+    async def test_missing_markdown_binding_is_repaired_in_the_saved_draft(self):
+        req = await self.request()
+        document = {'title': '执行情况', 'markdown': '本期差额 **{{missing}}** 元。'}
+        tool = AnalysisPublish(self.service)
+        first = await tool.call(**{**req, 'document': document}, previewOnly=True)
+        details = json.loads(first.content[0].text)['error']['details']
+        self.assertEqual((details['path'], details['unknownKeys']), ('/document/markdown', ['missing']))
+        self.assertEqual(details['repairFields']['bindings'],
+                         {'path': '/document/bindings', 'op': 'add', 'exists': False})
+        text = {'op': 'replaceText', 'path': details['path'],
+                'value': {'oldText': '**{{missing}}**', 'newText': '**{{amount}}**'}}
+        for ref in ('fact_not_current', self.fact):
+            response = await tool.call(analysisRef=self.ref, requestKey='repair-' + ref, repairRef=details['repairRef'],
+                previewOnly=True, repairs=[text, {'op': 'replace', 'path': '/document/bindings',
+                                                   'value': [{'key': 'amount', 'valueRef': ref}]}])
+            result = json.loads(response.content[0].text)
+            if ref == self.fact:
+                self.assertTrue(result['previewOnly'])
+                self.assertEqual(result['summary']['document']['bindingCount'], 1)
+            else:
+                self.assertEqual(result['error']['code'], 'INVALID_VALUE_REF')
+                self.assertEqual(result['error']['details']['path'], '/document/bindings/0/valueRef')
+
+    async def test_rejected_declaration_can_be_replaced_in_the_same_markdown_edit(self):
+        req = await self.request()
+        tool = AnalysisPublish(self.service)
+        response = await tool.call(**{**req, 'document': {'title': '费用执行', 'markdown': '结余 {{unsigned}} 元。'}},
+            bindings=[{'key': 'unsigned', 'valueRef': self.fact, 'unexpectedFormat': None}], previewOnly=True)
+        error = json.loads(response.content[0].text)['error']
+        self.assertEqual(error['code'], 'INVALID_PUBLICATION')
+        details = error['details']
+        self.assertEqual(details['issues'][0]['unknownFields'], ['unexpectedFormat'])
+        self.assertEqual(details['repairFields']['bindings']['op'], 'replace')
+        response = await tool.call(analysisRef=self.ref, requestKey='repair-declaration', repairRef=details['repairRef'],
+            previewOnly=True, repairs=[
+                {'op': 'replaceText', 'path': '/document/markdown',
+                 'value': {'oldText': '结余 {{unsigned}} 元。', 'newText': '实际减预算为 {{signed}} 元。'}},
+                {'op': 'replace', 'path': '/document/bindings', 'value': [{'key': 'signed', 'valueRef': self.fact}]}])
+        preview = json.loads(response.content[0].text)
+        self.assertEqual(preview['summary']['document']['bindingCount'], 1)
 
     async def test_external_resources_bad_paths_and_unknown_slots_rejected(self):
         req=await self.request();artifact=self.store.get_analysis(OWNER,self.ref)

@@ -8,6 +8,7 @@ from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 
 from .models import AnalysisError, digest, json_values
+from .formatting import unit_heading
 from .budget_dimensions import dimension_labels, loading_names_for_empty_results, source_models
 
 BUDGET_TOTAL_MEMBER = '00000000'
@@ -132,29 +133,43 @@ def data_periods(table):
     return observed or ('未返回' if table.context.get('period') or table.context.get('dataPeriodSelection') else '')
 
 
-def _empty_filter_periods(data, target, result):
-    """A filter may return zero rows after reading a particular metric at confirmed periods."""
+def empty_filter_context(data, result, context):
+    """Describe an empty filter using only batches proven to execute this result's metric and source."""
+    target = next((t for t in data.get('targets', []) if t.get('id') == result.get('targetId')), {})
     target_id = target.get('logicalTargetId') or target.get('id')
-    columns = {b['batchId']: b['logicalTargetColumns'][target_id] for b in (data.get('valueFilter') or {}).get('batches', [])
+    batches = {b['batchId']: b for b in (data.get('valueFilter') or {}).get('batches', [])
                if b.get('batchId') and b.get('status') == 'SUCCEEDED' and target_id in (b.get('logicalTargetColumns') or {})}
-    context = result.get('context') or {}
-    if not columns or not context.get('baseContext') or not context.get('target'):
-        return []
+    if not batches or not context.get('baseContext') or not context.get('target'):
+        return context
     periods = []
+    ranges = {}
     for step in data.get('stepResults') or []:
         for batch in step.get('batchResults') or []:
-            column = columns.get(batch.get('batchId'))
-            if not column or batch.get('disposition') != 'SUCCEEDED':
+            summary = batches.get(batch.get('batchId'))
+            if not summary or batch.get('disposition') != 'SUCCEEDED':
                 continue
             resolved = {v for axis in (batch.get('data') or {}).get('resolvedPeriods', [])
                         if axis.get('dimCode') == 'DATATIME' for v in axis.get('values', [])}
             for metric in batch.get('metrics') or []:
                 origin = metric.get('context') or {}
                 code = (metric.get('selectedDimensions') or {}).get('DATATIME')
-                if (metric.get('name') == column and code in resolved and all(origin.get(k) == context.get(k)
+                if (metric.get('name') == summary['logicalTargetColumns'][target_id] and all(origin.get(k) == context.get(k)
                         for k in ('baseContext', 'target', 'period', 'requestedDimensions', 'effectiveDimensions'))):
-                    periods.append(code)
-    return list(dict.fromkeys(periods))
+                    if code in resolved:
+                        periods.append(code)
+                    for axis in (summary.get('rangeSummary') or {}).get('dimensions', []):
+                        count, dim = axis.get('memberCount'), axis.get('dimCode')
+                        if dim and dim != 'DATATIME' and type(count) is int and count >= 0:
+                            ranges.setdefault(dim, {})[batch['batchId']] = count
+    result_context = dict(context)
+    if periods:
+        result_context['queriedDataPeriods'] = list(dict.fromkeys(periods))
+    if ranges:
+        # A form-loading coordinate does not identify the members examined by resultWhere.
+        result_context['effectiveDimensions'] = {k: v for k, v in (context.get('effectiveDimensions') or {}).items() if k not in ranges}
+        result_context['filterRanges'] = {dim: f'{next(iter(counts.values()))} 个成员' if len(counts) == 1 else '按各批次查询范围筛选'
+                                          for dim, counts in ranges.items()}
+    return result_context
 
 
 def result_metric(result, target):
@@ -190,6 +205,16 @@ class BusinessTable:
     row_index: dict = field(default_factory=dict)
     single_value_target: str | None = None
     result_index: int = 0
+
+    @property
+    def hidden_dimensions(self):
+        from .dimension_display import hidden_dimensions
+        return hidden_dimensions(self.context)
+
+    @property
+    def display_dimensions(self):
+        hidden = self.hidden_dimensions
+        return [key for key in self.dimensions if key not in hidden]
 
     def __post_init__(self):
         if not self.facts:
@@ -249,16 +274,18 @@ class BusinessTable:
                     row.setdefault('publicLabels', {})[key] = f"{name}（同名成员{aliases[name][row['dimensions'][key]]}）"
 
     def column_label(self, col, label=None):
+        if self.scenario and 'MD_SCENE' in self.hidden_dimensions and label in (None, col.get('label'), col.get('publicLabel')):
+            label = '查询值' if len(self.columns) == 1 else '查询值（' + col['id'] + '）'
         kind = {'STRING': '文本', 'BOOLEAN': '布尔', 'DATE': '日期', 'DATETIME': '日期时间'}.get(col.get('valueType'))
-        return (label or col['label']) + (f'（{kind}）' if kind else f"（{col['unit']}）" if col.get('unit') else '')
+        return unit_heading(label or col['label'], kind or col.get('unit'))
 
     def scope(self):
         target = self.context.get('target', {})
         scope = [self.context.get('taskName') or target.get('taskCode'), self.context.get('formName') or target.get('formCode')]
         opening = self.context.get('period') or self.context.get('executionPeriod') or (self.fixed.get('DATATIME') if not self.facts else None)
-        if opening:
+        if opening and 'DATATIME' not in self.hidden_dimensions:
             scope.append('数据加载时期：' + period_label(opening))
-        for key in sorted(self.fixed):
+        for key in sorted(self.fixed.keys() - self.hidden_dimensions):
             if (self.scenario and key == 'MD_SCENE') or (not self.facts and key == 'DATATIME'):
                 continue
             anchor = self.facts[0] if self.facts else {'dimensions': self.fixed,
@@ -267,11 +294,12 @@ class BusinessTable:
             if not self.facts:
                 label = f'数据加载条件（{label}）'
             scope.append(label + '：' + member_label(anchor, key))
+        scope.extend(self.labels.get(key, key) + '：' + value for key, value in self.context.get('filterRanges', {}).items() if key not in self.hidden_dimensions)
         return '；'.join(escape(v) for v in scope if v)
 
     def coverage(self):
         counts = []
-        for key in self.dimensions:
+        for key in self.display_dimensions:
             if key == 'DATATIME':
                 continue
             members = {f.get('dimensions', {}).get(key) for f in self.facts if key in f.get('dimensions', {})}
@@ -347,14 +375,17 @@ class BusinessTable:
         columns = self.columns if columns is None else columns
         lines = [f'**{self.ref}**']
         if with_scope:
-            lines.extend([self.scope(), '实际数据时期：' + (actual_periods(self.facts) or '未确认'), '原表覆盖：' + self.coverage(), f'本次展示：{len(rows)}行。'])
-            lines.extend(self.period_selection())
+            lines.append(self.scope())
+            if 'DATATIME' not in self.hidden_dimensions:
+                lines.append('数据时期：' + (actual_periods(self.facts) or '未确认'))
+                lines.extend(self.period_selection())
+            lines.extend(['原表覆盖：' + self.coverage(), f'本次展示：{len(rows)}行。'])
         source_titles = any(f.get('sourceTitle') for f in self.facts)
-        headings = ['行号'] + (['来源标题'] if source_titles else []) + [self.labels.get(k, k) for k in self.dimensions] + [self.column_label(c) for c in columns]
+        headings = ['行号'] + (['来源标题'] if source_titles else []) + [self.labels.get(k, k) for k in self.display_dimensions] + [self.column_label(c) for c in columns]
         lines.extend(['', '| ' + ' | '.join(escape(h) for h in headings) + ' |', '| ' + ' | '.join('---' for _ in headings) + ' |'])
         for row in rows:
             titles = ' / '.join(dict.fromkeys(f['sourceTitle'] for f in row['cells'].values() if f.get('sourceTitle')))
-            values = [row['id']] + ([titles] if source_titles else []) + [row.get('displayLabels', {}).get(k, row['labels'][k]) for k in self.dimensions]
+            values = [row['id']] + ([titles] if source_titles else []) + [row.get('displayLabels', {}).get(k, row['labels'][k]) for k in self.display_dimensions]
             for col in columns:
                 fact = row['cells'].get(col['id'])
                 values.append(cell_text(fact))
@@ -386,8 +417,7 @@ def build_tables(receipt):
         groups = OrderedDict()
         if not result.get('rows'):
             target = next((t for t in data.get('targets', []) if t.get('id') == result.get('targetId')), {})
-            if periods := _empty_filter_periods(data, target, result):
-                context = {**context, 'queriedDataPeriods': periods}
+            context = empty_filter_context(data, result, context)
             table = BusinessTable('T' + str(len(tables) + 1), context,
                                  result.get('resultSetId', ''), result.get('interpretationId', ''), table_labels(context), False, [],
                                  result_index=result_index)
@@ -434,11 +464,13 @@ def state_markdown(receipt, *, aligned=False):
     from .formatting import grouped_value
     data = receipt.get('data', {})
     outcome = business_outcome(data)
-    if outcome == 'NO_MATCH':
+    from .budget_period_selection import verified_partial_periods
+    period_complete = verified_partial_periods(receipt, require_completed_reads=True)
+    if outcome == 'NO_MATCH' and not period_complete:
         lines = ['未定位到符合本次条件的运行单元格。']
     elif outcome == 'NO_DATA' and data.get('complete'):
         lines = ['本次查询没有数据。']
-    elif data.get('complete') and receipt.get('status') == 'SUCCEEDED':
+    elif (data.get('complete') and receipt.get('status') == 'SUCCEEDED') or period_complete:
         lines = ['预算查询已完成。']
     else:
         lines = ['本次查询尚未完整完成。']
@@ -475,14 +507,14 @@ def state_markdown(receipt, *, aligned=False):
         comparison = {'LT': '<', 'LE': '≤', 'GT': '>', 'GE': '≥', 'EQ': '=', 'NE': '≠'}.get(filtering.get('operator'), '?')
         lines.append(f"数值筛选：{comparison} {escape(grouped_value(text(filtering.get('value'))))}；已核对 {grouped_value(filtering.get('populationCount', 0))} 项来源值，"
                      f"命中 {grouped_value(filtering.get('matchedCount', 0))} 项；总体{'已完整确认' if filtering.get('populationComplete') else '尚未完整确认'}。空值不按零处理。")
-    failures = data.get('unresolvedGroups', [])
+    failures = [] if period_complete else data.get('unresolvedGroups', [])
     if receipt.get('error'):
         failures = [receipt['error']] + failures
     if failures:
         lines.append(f'未解决事项：{len(failures)}项。')
         for item in failures:
             lines.append('- ' + escape('；'.join(text(item.get(k)) for k in ('taskCode', 'formCode', 'code', 'message') if item.get(k))))
-    if data.get('failureSummary', {}).get('issueCount') and not failures:
+    if not period_complete and data.get('failureSummary', {}).get('issueCount') and not failures:
         lines.append('异常摘要：' + escape(encode(data['failureSummary'])))
     ranking = ranked_sources(data)
     if ranking:
@@ -492,10 +524,10 @@ def state_markdown(receipt, *, aligned=False):
     substituted = {fact for result in data.get('resultSets', [])
                    for fact in (result.get('analysis') or {}).get('scenarioFallbackFactIds', [])}
     if substituted:
-        lines.append(f'其中{len(substituted)}项通过对应预算格定位，按表格标注的目标情景取数。')
-        if any(fact.get('factId') in substituted and fact.get('valueState') == 'PRESENT'
-               and fact.get('value') is not None for result in data.get('resultSets', []) for fact in result.get('rows', [])):
-            lines.append('这些项目没有目标情景运行格及其公式。已返回的数值可用于对比。')
+        has_value = any(row.get('factId') in substituted and row.get('valueState') == 'PRESENT'
+                        for result in data.get('resultSets', []) for row in result.get('rows', []))
+        lines.append(f'其中{len(substituted)}项通过对应预算格定位，按表格标注的目标情景取数。' +
+                     ('已返回的数值可用于对比。' if has_value else ''))
     return '\n'.join(lines)
 
 

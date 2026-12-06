@@ -368,6 +368,8 @@ class RedisStorage(StorageBase):
         started = perf_counter()
         index = self._key(self.key_config.session_index, user_id=user_id, agent_id=agent_id)
         ids = sorted(await self._read('session_summary_index', lambda: self._client.smembers(index)))
+        if not ids:
+            return []
         summaries, loaded_bytes, backfilled = [], 0, 0
         for offset in range(0, len(ids), 50):
             batch = ids[offset:offset + 50]
@@ -1055,7 +1057,7 @@ class RedisStorage(StorageBase):
         """Return user-facing agent records (``source='user'``).
 
         Reads the per-user agent index Set to obtain all ids, fetches
-        each record individually, and **filters out team-spawned
+        records in bounded batches, and **filters out team-spawned
         workers** (``source='team'``) — those are scoped to a team
         and only addressable via team detail / direct id lookup, not
         enumerated as part of the user's regular agent list.
@@ -1071,20 +1073,17 @@ class RedisStorage(StorageBase):
                 All ``source='user'`` agent records for the user.
         """
         index_key = self._key(self.key_config.agent_index, user_id=user_id)
-        ids = await self._client.smembers(index_key)
+        ids = list(await self._read("list_agents.index", lambda: self._client.smembers(index_key)))
         records = []
-        for agent_id in ids:
-            raw = await self._client.get(
-                self._key(
-                    self.key_config.agent,
-                    user_id=user_id,
-                    agent_id=agent_id,
-                ),
-            )
-            if raw:
-                record = AgentRecord.model_validate_json(raw)
-                if include_team or record.source == "user":
-                    records.append(record)
+        for start in range(0, len(ids), 64):
+            keys = [self._key(self.key_config.agent, user_id=user_id, agent_id=agent_id)
+                    for agent_id in ids[start:start + 64]]
+            values = await self._read("list_agents.records", lambda batch=keys: self._client.mget(batch))
+            for raw in values:
+                if raw:
+                    record = AgentRecord.model_validate_json(raw)
+                    if include_team or record.source == "user":
+                        records.append(record)
         return records
 
     async def get_agent(
@@ -1098,7 +1097,7 @@ class RedisStorage(StorageBase):
             user_id=user_id,
             agent_id=agent_id,
         )
-        raw = await self._client.get(key)
+        raw = await self._read("get_agent", lambda: self._client.get(key))
         return AgentRecord.model_validate_json(raw) if raw else None
 
     async def delete_agent(self, user_id: str, agent_id: str) -> bool:
@@ -1785,37 +1784,69 @@ class RedisStorage(StorageBase):
         key = self._message_key(user_id, session_id)
         index_key = self._message_index_key(user_id, session_id)
 
-        message_exists = await self._message_index_contains(index_key, msg.id)
-        if message_exists is None:
-            raw_messages = await self._client.lrange(key, 0, -1)
-            message_ids = {
-                Msg.model_validate_json(raw).id for raw in raw_messages
-            }
-            message_exists = msg.id in message_ids
-            if message_ids:
-                await self._client.sadd(index_key, *message_ids)
+        from redis.exceptions import ConnectionError as RedisConnectionError
+        from redis.exceptions import TimeoutError as RedisTimeout
+        from redis.exceptions import WatchError
 
         payload = msg.model_dump_json()
-        if message_exists:
-            index = await self._find_message_index(
-                key, msg.id, tail_first=True,
-            )
-            if index is not None:
+        unavailable = (RedisConnectionError, RedisTimeout, TimeoutError)
+        uncertain = None
+        previous = None
+        for attempt in range(6):
+            write_started = False
+            try:
                 async with self._client.pipeline(transaction=True) as pipe:
-                    pipe.lset(key, index, payload)
+                    await pipe.watch(key, index_key)
+                    legacy_ids = []
+                    index = None
+                    if await pipe.exists(index_key):
+                        if await pipe.sismember(index_key, msg.id):
+                            index = await self._find_message_index(key, msg.id, tail_first=True, client=pipe)
+                    else:
+                        for position, raw in enumerate(await pipe.lrange(key, 0, -1)):
+                            identity = Msg.model_validate_json(raw).id
+                            legacy_ids.append(identity)
+                            if identity == msg.id:
+                                index = position
+                    raw = await pipe.lindex(key, index) if index is not None else None
+                    current = Msg.model_validate_json(raw).model_dump_json() if raw is not None else None
+                    if uncertain is not None:
+                        if current == payload:
+                            return
+                        if current != previous:
+                            raise RuntimeError("Message changed after an unacknowledged write") from uncertain
+                    previous = current
+                    pipe.multi()
+                    if index is None:
+                        pipe.rpush(key, payload)
+                    else:
+                        pipe.lset(key, index, payload)
+                    pipe.sadd(index_key, msg.id, *legacy_ids)
                     if self.key_ttl is not None:
                         pipe.expire(key, self.key_ttl)
                         pipe.expire(index_key, self.key_ttl)
+                    write_started = True
                     await pipe.execute()
                 return
-
-        async with self._client.pipeline(transaction=True) as pipe:
-            pipe.rpush(key, payload)
-            pipe.sadd(index_key, msg.id)
-            if self.key_ttl is not None:
-                pipe.expire(key, self.key_ttl)
-                pipe.expire(index_key, self.key_ttl)
-            await pipe.execute()
+            except (WatchError, *unavailable) as error:
+                if isinstance(error, WatchError) and not isinstance(
+                    error.__cause__ or error.__context__, unavailable,
+                ):
+                    if attempt == 5:
+                        raise
+                    continue
+                if attempt == 5:
+                    if write_started or uncertain is not None:
+                        stored = await self.get_message(user_id, session_id, msg.id)
+                        if stored is not None and stored.model_dump_json() == payload:
+                            return
+                    raise
+                if write_started:
+                    # EXEC may have committed. Each retry compares the last
+                    # observed checkpoint before it can overwrite anything.
+                    uncertain = error
+                # A timeout while watching or reading has sent no writes. Retry
+                # on a fresh connection and keep any earlier unacknowledged EXEC.
 
     async def delete_message(
         self,
@@ -1872,6 +1903,7 @@ class RedisStorage(StorageBase):
         chunk_size: int = 100,
         *,
         tail_first: bool = False,
+        client=None,
     ) -> int | None:
         """Return the index of a message in the Redis list, or ``None``.
 
@@ -1889,15 +1921,16 @@ class RedisStorage(StorageBase):
         Returns:
             `int | None`: Zero-based index, or ``None`` if not found.
         """
-        end = await self._client.llen(key) - 1
+        client = self._client if client is None else client
+        end = await client.llen(key) - 1
         if tail_first and end >= 0:
-            raw = await self._client.lindex(key, end)
+            raw = await client.lindex(key, end)
             if raw and Msg.model_validate_json(raw).id == message_id:
                 return end
             end -= 1
         while end >= 0:
             start = max(end - chunk_size + 1, 0)
-            raw_list = await self._client.lrange(key, start, end)
+            raw_list = await client.lrange(key, start, end)
             for offset, raw in enumerate(reversed(raw_list)):
                 if Msg.model_validate_json(raw).id == message_id:
                     return end - offset

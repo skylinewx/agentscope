@@ -3,6 +3,7 @@ from collections import Counter
 import re
 
 from .business_tables import period_label
+from .dimension_display import hidden_dimensions, visible_headers
 
 _NUMBERING = re.compile(r'^[一二三四五六七八九十百〇零0-9]+、\s*')
 _FILL_NOTE = re.compile(r'[（(][^（）()]*以[“"‘\']?[-−－][”"’\']?号填列[）)]$')
@@ -14,8 +15,15 @@ def is_period_heading(header, fact):
     if code and header in (code, period_label(code), (fact.get('dimensionNames') or {}).get('DATATIME')):
         return True
     match = _PERIOD_TOKEN.fullmatch(header)
-    return bool(match and (match[1] == fact.get('periodExpression') or
-                ',' + match[1] + ',' in str(fact.get('expression') or fact.get('cellExp') or '')))
+    if not match:
+        return False
+    expression = str(fact.get('expression') or fact.get('cellExp') or '')
+    if match[1] == fact.get('periodExpression') or ',' + match[1] + ',' in expression:
+        return True
+    # A resolved formula input can retain its design-time period heading while
+    # its actual address already names the absolute period.
+    return bool(code and f',DATATIME="{code}"' in expression
+                and header not in {name for dim, name in (fact.get('dimensionNames') or {}).items() if dim != 'DATATIME'})
 
 
 def short_caption(raw):
@@ -33,7 +41,7 @@ def component_labels(facts, aliases):
     common = set.intersection(*(set(f.get('headers') or []) for f in facts))
     labels = {}
     for f in facts:
-        headers = [s for s in f.get('headers') or [] if s and not is_period_heading(s, f)]
+        headers = [s for s in visible_headers(f) if s and not is_period_heading(s, f)]
         # A header shared by all inputs can describe the scenario. Do not strip a
         # common metric from a same-metric, multi-period comparison.
         choice = [s for s in headers if s not in common] or headers
@@ -42,7 +50,7 @@ def component_labels(facts, aliases):
         raw = ' / '.join(choice) or f.get('measureTitle') or '名称待确认'
         name = aliases.get(f['factId']) or short_caption(raw)
         for dim in dims:
-            if dim not in varying:
+            if dim not in varying or dim in hidden_dimensions(f):
                 continue
             value = qualifier(f, dim)
             label = period_label(value) if dim == 'DATATIME' else (f.get('dimensionNames') or {}).get(dim)
@@ -53,7 +61,7 @@ def component_labels(facts, aliases):
     for f in facts:
         ref = f['factId']
         if collisions[labels[ref]] > 1:
-            original = ' / '.join(f.get('headers') or [])
+            original = ' / '.join(visible_headers(f))
             # The printed source cell address distinguishes equal captions without
             # inferring that two different inputs are one fact.
             labels[ref] = ' · '.join(dict.fromkeys(x for x in (labels[ref], original, f.get('objectLabel'), f.get('cellAddress')) if x))

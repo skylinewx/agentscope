@@ -4,7 +4,7 @@
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 
-from utils import AnyString, MockModel
+from utils import AnyString, MockModel, reply_presentation
 
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.model import ChatResponse
@@ -584,6 +584,7 @@ class AgentMixTest(IsolatedAsyncioTestCase):
             *self.final_text_events,
             {
                 "type": "REPLY_END",
+                "metadata": reply_presentation(events),
                 "error": None,
                 "session_id": session_id,
                 "finished_reason": "completed",
@@ -885,6 +886,7 @@ class AgentMixTest(IsolatedAsyncioTestCase):
             *self.final_text_events,
             {
                 "type": "REPLY_END",
+                "metadata": reply_presentation(events),
                 "error": None,
                 "session_id": session_id,
                 "finished_reason": "completed",
@@ -1191,6 +1193,7 @@ class AgentMixTest(IsolatedAsyncioTestCase):
             *self.final_text_events,
             {
                 "type": "REPLY_END",
+                "metadata": reply_presentation(events),
                 "error": None,
                 "session_id": session_id,
                 "finished_reason": "completed",

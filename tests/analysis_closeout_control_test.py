@@ -70,6 +70,7 @@ class CloseoutControlTests(PresentationCase):
     def test_repairs_are_deduplicated_and_do_not_count_successful_calls(self):
         turn = self.turn()
         self.store.limits = replace(self.store.limits, max_analysis_repairs=2)
+        record_repair(turn, 'history-available-for-selection', 'ALLOCATION_INPUTS_AVAILABLE')
         record_repair(turn, 'first', 'INVALID_SELECTOR')
         record_repair(turn, 'first', 'INVALID_SELECTOR')
         self.assertIsNone(closeout_reason(turn))

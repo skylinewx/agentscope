@@ -15,6 +15,16 @@ from analysis_extension.turn_completion import current_turn, STATE_KEY
 
 
 class ConversationContextTest(unittest.TestCase):
+    def test_immediate_reference_inside_a_set_and_named_older_scope(self):
+        from analysis_extension.conversation_context import immediate_result
+        state = {'businessContexts':[{'contextRef':'annual-plan','kind':'DELIVERED'},
+                                     {'contextRef':'annual-forecast','kind':'DELIVERED'},
+                                     {'contextRef':'attempt','kind':'INCOMPLETE'}]}
+        for question in ('刚才这笔预计中，金额最大的分项是哪一项？', '这组数据里面，哪项最低？'):
+            self.assertEqual(immediate_result({**state,'request':question}),'annual-forecast')
+            self.assertIsNone(immediate_result({**state,'request':question},regroup_only=True))
+        self.assertIsNone(immediate_result({**state,'request':'回到最初的年度预算，里面哪项最低？'}))
+
     def setUp(self):
         index = patch('analysis_extension.followup_scope._remember_sources')
         index.start()

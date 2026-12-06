@@ -18,6 +18,23 @@ def receipt(rows, **extra):
 
 
 class BusinessTablesTest(unittest.TestCase):
+    def test_form_column_captions_resolve_period_detail_only_for_one_business_axis(self):
+        from analysis_extension.display_tables import appendix_tables, visible_table
+        rows = [fact(f'{month}-{code}', {'DATATIME': f'2031Y{month:04d}', 'EXPENSE': code},
+                     headers=[name, f'{month}月', '预算数'], dimensionNames={},
+                     cellAddress=f'{chr(65+month)}{i}', column=month+1, bindingRef='fees',
+                     observationId='obs', dimensionLabels={'EXPENSE':'费用'})
+                for month in (1, 2) for i,(code,name) in enumerate([('01','托管费'),('02','服务费')], 2)]
+        def display():
+            return visible_table(appendix_tables({'facts':rows})[0][0])
+        columns, body = display()
+        self.assertEqual(['托管费','服务费']*2, [r[columns.index('费用')] for r in body])
+        self.assertTrue(all(not r['dimensionNames'] for r in rows))
+        for r in rows:
+            r['dimensions']['REGION'] = r['dimensions']['EXPENSE']
+        columns, body = display()
+        self.assertEqual({'名称待确认'}, {r[columns.index('费用')] for r in body})
+
     def test_verified_ranked_sources_have_separate_delivery_counts(self):
         from analysis_extension.review_materials import business_table_view, ranked_list_source
         result = receipt([fact('a', {'MD_ORG': '1'}), fact('b', {'MD_ORG': '2'})])
@@ -318,7 +335,7 @@ class BusinessTablesTest(unittest.TestCase):
         source['data']['resultSets'][0]['context']['period'] = '2026N0001'
         markdown = business_view(source, 'cap')['markdown']
         self.assertIn('数据加载时期：2026年', markdown)
-        self.assertIn('实际数据时期：2026年第1季度、2026年第3季度', markdown)
+        self.assertIn('数据时期：2026年第1季度、2026年第3季度', markdown)
 
     def test_ordinary_measures_pivot_without_arithmetic(self):
         rows = [fact(f'{n}-{m}', {'区域': str(n)}, str(n), measure=m, title=m, unit=None)

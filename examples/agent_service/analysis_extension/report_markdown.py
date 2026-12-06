@@ -7,8 +7,9 @@ from unicodedata import normalize
 
 from markdown_it import MarkdownIt
 
+from .business_tables import STATES
 from .display_tables import appendix_tables, conditions, visible_table
-from .formatting import NUMERIC_TYPES, group_written_amounts, grouped_value
+from .formatting import NUMERIC_TYPES, group_written_amounts, grouped_value, unit_heading
 from .models import AnalysisError, digest
 from .report import REPORT_CSS
 
@@ -140,13 +141,36 @@ def table_page(markdown):
 
 
 def catalog(artifact, trends):
+    from .budget_variance import variance_selection
+    from .document_data import budget_actual_pair, selected_budget_actual
     choices = {}
+    facts = {fact['factId']: fact for fact in artifact.get('facts', [])}
+    contexts = {item['sourceContextId']: item for item in artifact.get('sourceContexts', [])}
+    variance = variance_selection(artifact, facts, contexts)
+    if variance:
+        ref, _, unit, _ = variance
+        title = '各项目预实差异' + (f'（{unit}）' if unit else '')
+        choices[f'charts/{ref}.svg'] = ('variance', ref, title)
+    paired = set()
+    def add_pair(ref, pair):
+        from .dimension_display import visible_headers
+        paired.add(tuple(f['factId'] for f in pair))
+        right_headers = visible_headers(pair[1])
+        common = [h for h in visible_headers(pair[0]) if h in right_headers
+                  and h and not h.startswith(('{', '['))]
+        choices['charts/' + quote(ref, safe='') + '.svg'] = ('comparison', ref, ' · '.join([*common, '预算数与实际数']))
     for value in artifact.get('derivedValues', []):
         operator = value.get('operator')
-        formula = operator == 'FORMULA_CHECK' and (value.get('formulaTrace') or {}).get('nodes')
+        formula = operator == 'FORMULA_CHECK' and any(node.get('expression') and not node.get('boundary')
+                for node in (value.get('formulaTrace') or {}).get('nodes', []))
         if not formula and value.get('calculationValidation') != 'PASS':
             continue
-        if formula:
+        pair = budget_actual_pair(value, facts, contexts)
+        if pair:
+            if tuple(f['factId'] for f in pair) not in paired:
+                add_pair(value['derivedId'], pair)
+            continue
+        elif formula:
             kind = 'waterfall'
         elif operator in ('SORT', 'RANK', 'DESCRIBE'):
             kind = 'comparison'
@@ -159,13 +183,19 @@ def catalog(artifact, trends):
         subject = next((f for f in artifact.get('facts', []) if f.get('factId') == target), {})
         title = value.get('label') or value.get('title') or subject.get('objectLabel') or value.get('stepId') or ref
         choices['charts/' + quote(ref, safe='') + '.svg'] = (kind, ref, title)
+    ref, pair = selected_budget_actual(artifact, facts, contexts)
+    if pair and tuple(f['factId'] for f in pair) not in paired:
+        add_pair(ref, pair)
     for ref, trend in trends.items():
-        choices['charts/' + ref + '.svg'] = ('trend', ref, trend['metric'])
+        kind = 'periodComparison' if trend.get('periodComparison') else 'trend'
+        choices['charts/' + ref + '.svg'] = (kind, ref, trend['metric'])
     return choices
 
 
 def figure_links(choices):
-    labels = {'waterfall': '公式构成', 'comparison': '数值比较', 'trend': '时期趋势', 'table': '计算明细表（引用即展示全表）'}
+    labels = {'variance': '逐项差异图（实际数减预算数，可展开完整明细）', 'waterfall': '公式构成',
+              'comparison': '数值比较', 'trend': '时期趋势', 'periodComparison': '逐期预算与实际对比（并列柱形和趋势）',
+              'table': '计算明细表（引用即展示全表）'}
     return [{'名称': title, '类型': labels[kind], '引用': f'![{labels[kind]}]({url})'}
             for url, (kind, _, title) in choices.items()]
 
@@ -221,11 +251,32 @@ def dataset_html(kind, key, dataset, periods=None):
     attr = escape(key)
     if kind == 'waterfall':
         return f'<div data-analysis-waterfalls="{attr}"></div>'
+    if kind == 'variance':
+        unit = f"（{dataset['unit']}）" if dataset['unit'] else ''
+        headers = ['项目', '预算数' + unit, '实际数' + unit, '差异' + unit]
+        details = []
+        for row in dataset['rows']:
+            values = row['values']
+            amounts = [grouped_value(values[k]) if values[k] is not None else STATES.get(values[k+'State'], '不可用')
+                       for k in ('budget', 'actual')]
+            details.append((values['factRef'], [values['objectLabel'], *amounts, values['display'] or '—']))
+        changed = dataset['changedCount']
+        shown = min(changed, 10)
+        counts = [f"{changed} 项有差异", f"{dataset['equalCount']} 项持平", f"{dataset['missingCount']} 项缺少可比数值"]
+        note = '，'.join(counts) + '。'
+        if changed:
+            order = f'仅显示差异绝对值最大的 {shown} 项。' if shown < changed else '按差异绝对值从大到小排列。'
+            note += order
+        chart = (f'<p class="note">差异＝实际数－预算数{escape(unit)}。正值高于预算，负值低于预算。</p>'
+                 f'<div class="variance-plot" data-markdown-comparison="{attr}" data-visible-rows="{shown}"></div>') if shown else ''
+        return (chart + '<p class="note">' + escape(note) + '</p>'
+                + f'<details class="source-data"><summary>查看全部 {len(details)} 项的预算数、实际数和差异</summary>'
+                + html_table(headers, details, financial={1, 2, 3}) + '</details>')
     cols = dataset.get('columns', [])
     columns = [c for c in cols if c['name'] != 'factRef' and not c.get('dimension')]
     if dataset['kind'] == 'ORDERED':
         columns = [c for c in columns if c['name'] in ('objectLabel', 'display', 'unit')]
-    headers = [c.get('label', c['name']) + (f"（{c['unit']}）" if c.get('unit') else '') for c in columns]
+    headers = [unit_heading(c.get('label', c['name']), c.get('unit')) for c in columns]
     time_fields = {c['name'] for c in columns if periods and c.get('type') == 'STRING'
                    and _PERIOD_COLUMN.search(c.get('label') or c['name'])
                    and not re.search(r'编码|代码|标识|\b(?:id|code)\b', c.get('label') or c['name'], re.I)}
@@ -233,7 +284,11 @@ def dataset_html(kind, key, dataset, periods=None):
         values = row['values']
         cells = [values.get(c['name']) for c in columns]
         for index, col in enumerate(columns):
-            if col['name'] in time_fields and isinstance(cells[index], str):
+            if (kind == 'comparison' and col['name'] in ('value', 'display') and 'value' in values
+                    and values['value'] is None and not cells[index]):
+                state = row.get('metadata', {}).get('valueState') or row.get('valueStates', {}).get('value')
+                cells[index] = '无数据' if state in ('NO_DATA', 'NULL', 'NO_VALUE') else STATES.get(state, cells[index])
+            elif col['name'] in time_fields and isinstance(cells[index], str):
                 cells[index] = periods.get(cells[index], cells[index])
             elif cells[index] is not None and col.get('type') in NUMERIC_TYPES:
                 if not _COORDINATE_HEADING.search(col.get('label') or col['name']):
@@ -258,7 +313,7 @@ def dataset_html(kind, key, dataset, periods=None):
 
 def compile_source(artifact, document, appendix_counts=None):
     from .document_data import compile_datasets
-    from .period_trends import axis_label, choices, observed_period, trend_catalog
+    from .period_trends import axis_label, choices, covered_lane_refs, covering_period_comparison, default_trend, observed_period, trend_catalog
     from .free_document import MAX_SOURCE_BYTES
     source = document.get('markdown')
     if not isinstance(source, str) or not source.strip() or len(source.encode()) > MAX_SOURCE_BYTES:
@@ -270,13 +325,22 @@ def compile_source(artifact, document, appendix_counts=None):
     keys = {item['valueRef']: item['key'] for item in specifications}
     occupied = {item['key'] for item in specifications}
     figures = {}
+    paired = covering_period_comparison(trends)
+    pair_lanes = covered_lane_refs(trends, paired)
     periods = {code: axis_label(code) for code in {observed_period(f) for f in artifact.get('facts', [])} if code}
     def figure(url, caption):
         if url not in directory:
             raise AnalysisError('UNKNOWN_REPORT_FIGURE', '图引用未绑定到本次分析，请从可用图表复制 Markdown 引用。',
                                 {'path': '/document/markdown', 'figure': url, 'choices': figure_links(directory)})
         kind, ref, title = directory[url]
-        if kind == 'trend':
+        # An exact source lane is already shown in full in the paired plot, including its trend.
+        if kind == 'trend' and ref in pair_lanes:
+            url = 'charts/' + paired + '.svg'
+            kind, ref, title = directory[url]
+            caption = ''
+        if kind == 'periodComparison' and url in figures:
+            return ''
+        if kind in ('trend', 'periodComparison'):
             markup = f'<div data-analysis-trend="{escape(ref)}"></div>'
         else:
             if ref not in keys:
@@ -289,7 +353,17 @@ def compile_source(artifact, document, appendix_counts=None):
             key = keys[ref]
             data, _ = compile_datasets(artifact, [next(s for s in specifications if s['key'] == key)])
             markup = dataset_html(kind, key, data[key], periods)
+            if kind == 'waterfall' and (source := data[key].get('scenarioFormula')):
+                scene = source.get('valueScenario')
+                labels = {(fact.get('dimensionNames') or {}).get('MD_SCENE') for fact in artifact.get('facts', [])
+                          if (fact.get('dimensions') or {}).get('MD_SCENE') == scene}
+                labels.discard(None)
+                label = next(iter(labels)) if len(labels) == 1 else {'FORECAST': '预计数', 'ACTUAL': '实际数'}.get(scene, '目标情景')
+                basis = '沿用预算格的数据构成' if source.get('templateScenario') == 'BUDGET' else f'采用{label}自身的数据构成'
+                caption = (caption or title) + f'（{basis}，按{label}取值）'
         figures[url] = title
+        if kind == 'periodComparison' and caption in ('', title, '时期趋势', '逐期预算与实际对比', '逐期预算与实际对比（并列柱形和趋势）'):
+            return markup
         return '<figure><figcaption>' + escape(caption or title) + '</figcaption>' + markup + '</figure>'
 
     tokens = md.parse(source, draft_numeric_fields(artifact))
@@ -335,14 +409,22 @@ def compile_source(artifact, document, appendix_counts=None):
     rendered = [md.renderer.render(part, md.options, {}) for part in sections]
     # Mechanical coverage is limited to actual formula results and unambiguous views.
     extra = [u for u, (kind, _, _) in directory.items() if kind == 'waterfall' and u not in figures]
-    if trends and not any(directory[u][0] == 'trend' for u in figures):
-        if len(trends) > 1:
+    if paired and not any(directory[u][1] == paired for u in figures):
+        extra.append('charts/' + paired + '.svg')
+    elif trends and not any(directory[u][0] in ('trend', 'periodComparison') for u in figures):
+        chosen = default_trend(trends)
+        if not chosen:
             raise AnalysisError('DOCUMENT_TREND_REQUIRED', '报告涉及多个时期。请按本次分析重点选择一条折线图，将该行 Markdown 引用追加到正文。',
                                 {'path': '/document/markdown', 'trendChoices': choices(trends)[:8],
                                  'repairHint': '用返回的 repairRef、requestKey、finalize:true 和 repairs。每个补丁使用 op=appendMarkdown、path=/document/markdown、value=所选行的 Markdown 原文。',
                                  'requiresBuild': False, 'requiresSourceQuery': False})
-        extra.extend(u for u in directory if directory[u][0] == 'trend')
-    if not figures and not extra:
+        extra.append('charts/' + chosen + '.svg')
+    arithmetic_refs = {v['derivedId'] for v in artifact.get('derivedValues', []) if v.get('operator') == 'ARITHMETIC'}
+    pairs = [url for url, (kind, ref, _) in directory.items()
+             if kind == 'comparison' and (ref.startswith('source_pair_') or ref in arithmetic_refs)]
+    if len(pairs) == 1 and pairs[0] not in figures:
+        extra.append(pairs[0])
+    elif not figures and not extra:
         extra.extend(u for u in directory if directory[u][0] == 'comparison')
     extra_html = ''.join(figure(url, directory[url][2]) for url in extra)
     start = rendered.pop(0) if rendered else ''

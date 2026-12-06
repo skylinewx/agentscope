@@ -10,7 +10,7 @@ from time import perf_counter
 
 from .adapters import default_sources
 from .engine import RuleRegistry, calculate, _comparable
-from .models import AnalysisError, ENGINE_VERSION, SCHEMA_VERSION, Owner, bounded_page, digest, json_values, now
+from .models import AnalysisError, ENGINE_VERSION, SCHEMA_VERSION, Owner, bounded_page, canonical, digest, json_values, now
 from .store import AnalysisStore
 from .validation import public_states, summary, validate_claims, validate_views
 from . import findings
@@ -37,6 +37,14 @@ def compact_derived(values, limit=100, analysis_ref=None):
         from .business_dataset import project
         compact = project(value)
         compact.pop('reviewInputRefs', None)  # Host invalidation dependencies are not model-authored lineage.
+        if proof := compact.get('allocationEvidence'):
+            from .allocation_evidence import estimate_notes
+            if notes := estimate_notes(proof):
+                compact['allocationNotes'] = notes
+            compact['reportFigure'] = f"![各分项逐月预算建议](charts/{value['derivedId']}.svg)"
+            if 'comparison' in proof:
+                from .allocation_evidence import comparison_for_delivery
+                proof['comparison'] = comparison_for_delivery(value)
         if value.get('outputKind') in ('TABLE', 'CHART_DATA', 'DIAGNOSTIC', 'FILE'):
             # 小产物直接返回，避免刚算完又逐项 Inspect；大产物仍保持可恢复的完整引用。
             from .query_results import encode
@@ -116,6 +124,8 @@ class AnalysisService:
         self.material_reviewer = None
         self.verification_runner = None
         self.comparison_reader = None
+        self.requery_reader = None
+        self.allocation_reader = None
         from .budget_preparation import BudgetPreparation
         self.budget_preparation = BudgetPreparation(self)
         self._evidence_cache = {}
@@ -152,8 +162,8 @@ class AnalysisService:
             return self.turn.task(action='tools', toolName=kwargs.get('toolName'))
         from . import source_views
         if kwargs.get('action') == 'sources':
-            return source_views.directory(self.turn, kwargs.get('search'), kwargs.get('offset', 0),
-                                          kwargs.get('limit', 6), kwargs.get('contextRefs'))
+            return source_views.followup_directory(self.turn, kwargs.get('search'), kwargs.get('offset', 0),
+                                                   kwargs.get('limit', 6), kwargs.get('contextRefs'))
         if 'contextRefs' in kwargs:
             raise AnalysisError('INVALID_TASK_ARGUMENT',
                 '顶层 contextRefs 只用于 action=sources；声明沿用或综合历史上下文请使用 context.contextRefs。',
@@ -161,39 +171,112 @@ class AnalysisService:
         if 'subjectFilter' in kwargs or any(key in (kwargs.get('context') or {}) for key in ('changedFields', 'changedDimensions')):
             raise AnalysisError('TASK_CONTRACT_CHANGED', '数值筛选放在查询 valueFilter；条件变更使用 intent 或 scopeEdits，不再申报旧变化标记。')
         comparison = kwargs.pop('comparison', None)
+        pending_delivery = self.turn.state.get('pendingAnalysisDeclaration')
+        if pending_delivery and kwargs.get('action', 'declare') == 'declare':
+            if kwargs.get('mode') == 'DIRECT':
+                raise AnalysisError('TASK_DOWNGRADE', '已登记的最终交付是分析文档。请保留分析任务，只修正取数项。',
+                                    {'mode': pending_delivery['mode'], 'goal': pending_delivery['goal']})
+            for key, value in pending_delivery.items():
+                kwargs.setdefault(key, deepcopy(value))
         previous_comparison = self.turn.state.get('comparisonPlan')
+        from .query_comparison import keeps_comparison_subject
+        requested_context = kwargs.get('context') or {}
+        prior_context = self.turn.state.get('followupContext') or {}
+        same_context = (isinstance(requested_context, dict) and all(
+            value == prior_context.get(key, 'NEW' if key == 'mode' else None)
+            for key, value in requested_context.items() if key != 'userQuote'))
+        same_subject = keeps_comparison_subject(self.turn.state.get('queryIntent') or {}, kwargs.get('intent') or {})
         continuing = (previous_comparison and comparison is None and kwargs.get('action', 'declare') == 'declare'
-                      and kwargs.get('mode') == 'DIRECT' and not any(kwargs.get(k) for k in
-                      ('queryTargets', 'objectives', 'materials', 'analysisRef', 'references', 'subjectSources', 'investigations')))
+                      and same_subject and kwargs.get('mode') == self.turn.state.get('mode')
+                      and kwargs.get('mode') in ('DIRECT', 'ANALYSIS', 'REPORT')
+                      and same_context
+                      and not any(kwargs.get(k) for k in ('scopeEdits', 'queryTargets', 'objectives', 'materials',
+                                                          'analysisRef', 'references', 'subjectSources', 'investigations')))
         if continuing:
-            comparison = {k: deepcopy(previous_comparison[k]) for k in ('items', 'groups', 'shared')}
+            comparison = {k: deepcopy(previous_comparison[k]) for k in ('items', 'groups', 'shared', 'groupBy', 'calculationQuote', 'presentation')
+                          if k in previous_comparison}
+        operand_questions = []
+        policy = kwargs.get('executionPolicy') or {}
+        if (comparison is None and not previous_comparison and kwargs.get('action', 'declare') == 'declare'
+                and kwargs.get('mode') in ('ANALYSIS', 'REPORT') and isinstance(requested_context, dict)
+                and requested_context.get('mode', 'NEW') == 'NEW'
+                and not any(kwargs.get(k) for k in ('scopeEdits', 'queryTargets', 'analysisRef', 'references', 'subjectSources'))
+                and isinstance(policy, dict) and not any(policy.get(k) is False for k in ('sourceQueries', 'computations'))
+                and not any(g.get('sourceRef') for g in kwargs.get('objectives') or [] if isinstance(g, dict))):
+            from .forecast_delivery import closing_value_plan
+            operands = closing_value_plan(self.turn.state.get('request', ''), kwargs.get('intent'), kwargs.get('objectives'))
+            if operands:
+                comparison, operand_questions = operands
         if comparison is not None:
             from .query_comparison import make_plan
-            # Accept an identical explicit FACTS selection in the general and per-item slots.
+            # An item may cite a value and lend its members to another coordinate.
+            # A duplicate general reference is consumed only when the items cover its use.
             refs = kwargs.get('references') or []
-            if refs and all(r.get('use') == 'FACTS' and r.get('role', 'PRIMARY') == 'PRIMARY' and r.get('sourceRef')
+            if refs and all(r.get('use') in ('FACTS', 'MEMBERS') and r.get('role', 'PRIMARY') == 'PRIMARY' and (r.get('sourceRef') or r.get('contextRef'))
                             and r.get('mention') and r['mention'] in self.turn.state['request'] for r in refs):
-                selected = {i['sourceRef'] for i in comparison['items'] if i.get('sourceRef')}
-                if selected == {r['sourceRef'] for r in refs} and all(
-                        not r.get('contextRef') or any(i.get('sourceRef') == r['sourceRef'] and
-                        i.get('contextRef') == r['contextRef'] for i in comparison['items']) for r in refs):
+                # A reference can name a delivered result containing several
+                # tables, while the comparison explicitly selects each table.
+                from .source_views import directory
+                expanded = []
+                for ref in refs:
+                    context_ref = ref.get('contextRef')
+                    chosen = {i['sourceRef'] for i in comparison['items']
+                              if i.get('sourceRef') and i.get('contextRef') == context_ref}
+                    if context_ref and not ref.get('sourceRef') and chosen:
+                        available = directory(self.turn, context_refs=[context_ref], limit=len(chosen))
+                        if (available['total'] == len(chosen)
+                                and {s['sourceRef'] for s in available['sources']} == chosen):
+                            expanded.extend({**ref, 'sourceRef': s['sourceRef']} for s in available['sources'])
+                            continue
+                    expanded.append(ref)
+                refs = expanded
+                def key(entry):
+                    return entry.get('sourceRef') or entry.get('contextRef')
+                items = comparison['items']
+                selected = {key(i) for i in items if key(i)}
+                changed = {index for index, item in enumerate(items, 1)
+                           if any(item.get(k) for k in ('periodRequest', 'periodText', 'scenario', 'dimensions'))}
+                anchors = {item.get('sameAs') for index, item in enumerate(items, 1) if index in changed}
+                reused_members = {key(item) for index, item in enumerate(items, 1) if index in changed or index in anchors}
+                if selected == {key(r) for r in refs} and all(
+                        r.get('use') == 'FACTS' or key(r) in reused_members for r in refs) and all(
+                        not r.get('contextRef') or any(key(i) == key(r) and
+                        i.get('contextRef', key(i)) == r['contextRef'] for i in comparison['items']) for r in refs):
                     comparison = deepcopy(comparison)
                     for i in comparison['items']:
-                        match = next((r for r in refs if r['sourceRef'] == i.get('sourceRef') and
-                                      (not r.get('contextRef') or r.get('contextRef') == i.get('contextRef'))), None)
+                        match = next((r for r in refs if key(r) == key(i) and
+                                      (not r.get('contextRef') or r['contextRef'] == i.get('contextRef', key(i)))), None)
                         if match and (not i.get('mention') or i['mention'] not in self.turn.state['request']):
                             i['mention'] = match['mention']
                     kwargs.pop('references')
-            if (kwargs.get('action', 'declare') != 'declare' or kwargs.get('mode') != 'DIRECT'
-                    or kwargs.get('delivery', 'TEXT') != 'TEXT' or any(kwargs.get(k) for k in
-                    ('objectives', 'queryTargets', 'materials', 'analysisRef', 'references', 'subjectSources', 'investigations'))):
-                raise AnalysisError('INVALID_COMPARISON', '普通对比用 DIRECT 和 comparison。历史原值填在对应项。分析、联合筛选和额外计算按各自任务声明。')
+            analysis = kwargs.get('mode') in ('ANALYSIS', 'REPORT')
+            incompatible = ('queryTargets', 'analysisRef') if analysis else (
+                'objectives', 'queryTargets', 'materials', 'analysisRef', 'references', 'subjectSources', 'investigations')
+            if (kwargs.get('action', 'declare') != 'declare' or not (analysis or kwargs.get('mode') == 'DIRECT')
+                    or not analysis and kwargs.get('delivery', 'TEXT') != 'TEXT'
+                    or any(kwargs.get(k) for k in incompatible)):
+                raise AnalysisError('INVALID_COMPARISON', 'comparison.items 登记独立取值项。联合筛选使用 queryTargets；沿用完整报告使用 analysisRef。')
             if not continuing:
-                comparison = make_plan(self.turn, comparison)
+                try:
+                    comparison = make_plan(self.turn, comparison, target_scene=(kwargs.get('intent') or {}).get('scenario'),
+                                           target_metric=(kwargs.get('intent') or {}).get('metric'),
+                                           context=kwargs.get('context'))
+                except AnalysisError:
+                    if analysis:
+                        # Keep only a validated delivery request. Failed lookups supply no evidence or scopes.
+                        from .turn_completion import TurnCompletion
+                        parent = {k: deepcopy(kwargs[k]) for k in ('mode', 'goal', 'delivery', 'objectives', 'materials') if k in kwargs}
+                        parent.setdefault('goal', self.turn.state['request'])
+                        staged_parent = TurnCompletion(self, deepcopy(self.turn.state))
+                        staged_parent.task(**parent)
+                        for key in ('mode', 'goal', 'deliveryMode', 'objectives', 'materials', 'declaredGoals'):
+                            self.turn.state[key] = staged_parent.state[key]
+                        self.turn.state['pendingAnalysisDeclaration'] = parent
+                    raise
             context = kwargs.get('context') or {}
             context_refs = context.get('contextRefs') or []
-            selected_contexts = {i['sourceRef']: i['contextRef'] for i in comparison['items']
-                                 if i.get('sourceRef') and i.get('contextRef')}
+            selected_contexts = {ref: i['contextRef'] for i in comparison['items'] if i.get('contextRef')
+                                 and (ref := i.get('sourceRef') or i.get('membersRef') or i.get('coordinateSourceRef'))}
             if context.get('mode') in ('CONTINUE', 'SYNTHESIZE') and context_refs and all(
                     ref in selected_contexts for ref in context_refs):
                 # The source directory can return several results of the same turn.
@@ -206,21 +289,33 @@ class AnalysisService:
                 values = {i.get(key) for i in fresh}
                 if len(values) == 1 and None not in values:
                     kwargs.setdefault('intent', {}).setdefault(field, values.pop())
-            kwargs['queryTargets'] = [item['id'] for item in comparison['items']]
+            if not analysis:
+                kwargs['queryTargets'] = [item['id'] for item in comparison['items']]
         references = kwargs.pop('references', None)
         bound = None
+        if references and comparison is None:
+            from .allocation_material import quota_revision_context
+            if context := quota_revision_context(self, references, kwargs):
+                kwargs['context'] = context
+                references = None
         if references is not None:
             if kwargs.get('action', 'declare') != 'declare':
                 raise AnalysisError('INVALID_HISTORY_REFERENCE', '在 declare 中登记本轮需要沿用的资料。')
             from .history_references import bind
-            bound = bind(self.turn, references)
+            bound = bind(self.turn, references, declaration_context=kwargs.get('context'))
             if (kwargs.get('mode') == 'DIRECT' and all(item['use'] == 'QUERY_TRACE' for item in bound)
                     and not any(kwargs.get(k) for k in ('intent', 'objectives', 'scopeEdits', 'executionPolicy'))):
-                kwargs['executionPolicy'] = {'sourceQueries': False, 'computations': False}
+                kwargs['executionPolicy'] = {'sourceQueries': False, 'computations': False,
+                                             'userQuote': self.turn.state['request']}
             choices_from_refs = [{k: item[k] for k in ('sourceRef', 'role')} for item in bound if item['use'] == 'FACTS']
             if choices_from_refs:
                 if 'subjectSources' in kwargs:
-                    raise AnalysisError('DUPLICATE_INPUT', '同一批来源只通过 references 或 subjectSources 选择一次。')
+                    explicit = kwargs['subjectSources']
+                    if not isinstance(explicit,list) or not all(isinstance(i,dict) for i in explicit):
+                        raise AnalysisError('INVALID_SUBJECT_SOURCES', 'subjectSources 需要明确的来源与用途。')
+                    selected = [{**item, 'role':item.get('role','PRIMARY')} for item in explicit]
+                    if sorted(map(digest,selected)) != sorted(map(digest,choices_from_refs)):
+                        raise AnalysisError('DUPLICATE_INPUT', 'references 和 subjectSources 指向不同的来源、角色或成员范围，请明确选择所需输入。')
                 kwargs['subjectSources'] = choices_from_refs
             reports = {item['analysisRef'] for item in bound if 'analysisRef' in item}
             if reports:
@@ -250,6 +345,9 @@ class AnalysisService:
         if isinstance(kwargs.get('context'), dict) and turn.state.get('request'):
             # The host owns the actual user utterance. Models declare changes, not a duplicate quote.
             kwargs['context'] = {**kwargs['context'], 'userQuote': turn.state['request']}
+        if any(isinstance(item, dict) and 'dataPeriod' in item for item in kwargs.get('objectives') or []):
+            from .budget_preparation import bind_objective_periods
+            kwargs['objectives'] = bind_objective_periods(self, kwargs['objectives'])
         assessment = None
         if kwargs.get('action', 'declare') == 'declare' and (kwargs.get('mode') in ('ANALYSIS', 'REPORT') or 'investigations' in kwargs):
             from .analysis_requirements import prepare
@@ -258,6 +356,15 @@ class AnalysisService:
             raise AnalysisError('TASK_TURN_CHANGED', '真实用户轮已经切换，未将旧声明写入新问题。')
         from .turn_completion import TurnCompletion
         staged = TurnCompletion(self, deepcopy(turn.state))
+        original_requery = None
+        if (bound and kwargs.get('mode') == 'DIRECT' and comparison is None and not scope_edits
+                and not any(kwargs.get(key) for key in ('queryTargets', 'objectives', 'executionPolicy'))):
+            from .history_references import whole_table_requery
+            original_requery = whole_table_requery(turn, bound, kwargs.get('intent') or {})
+            if original_requery and original_requery[2] and (kwargs.get('intent') or {}).get('metric'):
+                # The complete business target is bound even when the model
+                # calls it by its shorter name in the direct-query declaration.
+                kwargs['intent'] = {**kwargs['intent'], 'metric': original_requery[2]}
         if bound is not None:
             old_fact_inputs = any(item['use'] in ('FACTS', 'REPORT') for item in staged.state.get('historyReferences', []))
             if old_fact_inputs and choices is None and report_artifact is None:
@@ -268,7 +375,13 @@ class AnalysisService:
             staged.state.pop('historyReferences', None)
         result = staged.task(**kwargs)
         if kwargs.get('action', 'declare') == 'declare':
-            staged.state.pop('comparisonPlan', None)
+            if result.get('allocationBasis') and (kwargs.get('intent') or {}).get('metric'):
+                from .allocation_material import allocation_parent
+                allocation_parent(staged.state['allocationHistory'], kwargs['intent'])
+            staged.state.pop('pendingAnalysisDeclaration', None)
+            if not (kwargs.get('mode') in ('ANALYSIS', 'REPORT','DIRECT') and comparison is None
+                    and turn.state.get('mode') == kwargs.get('mode') and not (kwargs.get('intent') or scope_edits or kwargs.get('queryTargets'))):
+                staged.state.pop('comparisonPlan', None)
             from .scope_changes import apply_scope_edits
             if bound:
                 from .history_references import execution_view
@@ -298,12 +411,25 @@ class AnalysisService:
             resolve_dependencies(staged)
             adopt_bound_sources(staged, explicit=choices is not None or report_artifact is not None,
                                 committed_objectives=turn.state.get('objectives', []))
+            if report_artifact is None and comparison is None:
+                released = source_views.reconcile_history_inputs(staged, explicit=choices is not None)
+                if released:
+                    result['sourceQueryRequired'] = released
             result['objectives'] = deepcopy(staged.state['objectives'])
             if assessment and assessment.get('objectives') and assessment['objectives'] != result['objectives']:
                 assessment['objectives'] = deepcopy(result['objectives'])
                 assessment['assessmentKey'] = digest({key: value for key, value in assessment.items() if key != 'assessmentKey'})
             result['subjectSources'] = [{key: value for key, value in item.items() if key != 'selection'}
                                         for item in staged.state.get('adoptedInputs', [])]
+            staged.state.pop('referencedComponents', None)
+            active_refs = staged.state.get('historyReferences')
+            if (active_refs and kwargs.get('mode') == 'DIRECT' and not staged.state.get('scopeEdits') and not comparison
+                    and staged.state.get('adoptedInputs') and not staged.state.get('releasedHistorySources')):
+                from .composition_materials import referenced_components
+                if components := referenced_components(staged, active_refs):
+                    staged.state['referencedComponents'] = components
+                    result['referencedComponents'] = components if components['count'] <= 32 else {
+                        'analysisRef': components['analysisRef'], 'count': components['count']}
             result['inputSetVersion'] = staged.state.get('inputSetVersion')
             result['scopeEdits'] = deepcopy(staged.state.get('scopeEdits', []))
             from .followup_scope import review_context
@@ -350,6 +476,20 @@ class AnalysisService:
             self.store.pin_source_views(self.owner, [item['sourceRef'] for item in staged.state['adoptedInputs']])
         turn.state.clear()
         turn.state.update(staged.state)
+        if (original_requery and not turn.state.get('queryCaptureRefs') and self.requery_reader
+                and turn.state.get('executionPolicy', {}).get('sourceQueries', True)):
+            from .execution_policy import require
+            require(turn, 'sourceQueries', 'execute_budget_query')
+            original_capture, query, _ = original_requery
+            try:
+                refs, error = await self.requery_reader(turn, original_capture, query)
+            except AnalysisError as exc:
+                if exc.code == 'TASK_TURN_CHANGED':
+                    raise
+                refs, error = [], {'code': exc.code, 'message': str(exc)}
+            if self.turn is not turn:
+                raise AnalysisError('TASK_TURN_CHANGED', '当前提问已切换，原查询回执保留在原轮。')
+            result['requeriedTable'] = {'captureRefs': refs, 'error': error}
         if comparison is not None:
             from .query_comparison import execute
             comparison['revision'] = digest([turn.state.get(k) for k in
@@ -357,8 +497,24 @@ class AnalysisService:
             if previous_comparison and all(previous_comparison.get(k) == comparison.get(k)
                                            for k in ('items', 'groups', 'shared', 'revision')):
                 comparison['runs'] = previous_comparison.get('runs', [])
+            if operand_questions:
+                goals = {goal['question']: goal['objectiveRef'] for goal in turn.state['objectives']}
+                comparison['objectiveBindings'] = {item['id']: goals[question]
+                                                   for item, question in zip(comparison['items'], operand_questions)
+                                                   if question in goals}
+            elif continuing and 'objectiveBindings' in previous_comparison:
+                comparison['objectiveBindings'] = dict(previous_comparison['objectiveBindings'])
             turn.state['comparisonPlan'] = comparison
             result['comparisonStatus'] = await execute(turn, comparison, self.comparison_reader)
+            from .forecast_delivery import prepare, brief
+            if forecast := await prepare(turn, comparison):
+                result['comparisonStatus'] += '\n\n' + brief(forecast)
+        elif kwargs.get('action', 'declare') == 'declare':
+            from .forecast_delivery import followup_material, brief
+            turn.state.pop('forecastFollowup', None)
+            if forecast := await followup_material(turn):
+                turn.state['forecastFollowup'] = forecast
+                result['forecastBrief'] = brief(forecast, monthly=True)
         if assessment is not None:
             turn.state['analysisRequirement'] = assessment
             result['analysisRequirement'] = deepcopy(assessment)
@@ -403,11 +559,13 @@ class AnalysisService:
             key = digest([task_basis(self), prepared.get('targets'), prepared.get('inputSetVersion')])
             existing = turn.state.get('formulaBase') or {}
             if existing.get('key') != key:
-                built = await self.build(operations=[], requestKey='formula-base-' + key)
+                built = await self.build(operations=[], requestKey='formula-base-' + key,
+                                         _prepared_objectives=turn.state.get('objectives'))
                 artifact = self.store.get_analysis(self.owner, built['analysisRef'])
                 from .build_projection import project
                 projected = project(built, artifact)
-                existing = {**{k: built[k] for k in ('analysisRef', 'inputSetRef', 'documentDraft') if k in built},
+                existing = {**{k: built[k] for k in ('analysisRef', 'inputSetRef', 'documentDraft', 'monthlyPlanOptions',
+                                                      'allocationInputs') if k in built},
                             'key': key, 'markdownFigures': projected['markdownFigures'],
                             'material': [entry['markdown'] + ('\n续读 ' + str(entry.get('nextRead') or entry.get('detailRead'))
                                                              if not entry.get('readComplete') else '')
@@ -418,6 +576,24 @@ class AnalysisService:
                 if built['analysisRef'] not in refs:
                     refs.append(built['analysisRef'])
             result['preparedAnalysis'] = existing
+            if existing.get('allocationInputs'):
+                result['allocationInputs'] = existing['allocationInputs']
+        if (result.get('allocationBasis', {}).get('deliveredHistoricalPlans') and comparison is None
+                and report_artifact is None and not subjects):
+            from .allocation_material import offer_revision
+            await offer_revision(self, result, explicit=choices is not None)
+        if (choices is not None and turn.state.get('allocationRevisionSources') and result.get('allocationBasis')
+                and not (result.get('allocationInputs') or {}).get('inputSetRef')):
+            from .allocation_material import freeze_selected_operands
+            await freeze_selected_operands(self, result)
+        if (result.get('allocationBasis') and not result.get('allocationInputs') and not report_artifact
+                and not turn.state.get('adoptedInputs') and turn.state.get('executionPolicy', {}).get('sourceQueries', True)):
+            from .allocation_material import named_plan_requests
+            requests = named_plan_requests(turn.state['request'], turn.state['allocationHistory'], result.get('intent', {}))
+            if len(requests) == 1:
+                result['allocationBasis']['annualParentQuery'] = requests[0]
+            elif requests:
+                result['allocationBasis']['memberQueries'] = requests
         if report_artifact is not None:
             # The full input set stays in state; avoid 100+ metric references in
             # the model reply when one explicit report reference selected them.
@@ -426,7 +602,20 @@ class AnalysisService:
 
     async def python(self, **kwargs):
         from .python_analysis import analyze
-        return await analyze(self, **kwargs)
+        try:
+            return await analyze(self, **kwargs)
+        except AnalysisError as error:
+            state = self.turn.state if self.turn else {}
+            recovery = (error.details or {}).get('recovery') or {}
+            if (error.code != 'ALLOCATION_EVIDENCE' or not recovery.get('monthlyPlan')
+                    or not recovery.get('retryOfRunRef') or (state.get('allocationHistory') or {}).get('requiredMethod') != 'HISTORY_SHARE'
+                    or kwargs.get('workPlan') or kwargs.get('retryOfRunRef') or (
+                        kwargs.get('answerOutputs') and kwargs['answerOutputs'] != [(kwargs.get('allocation') or {}).get('output')])):
+                raise
+            retry = {k: v for k, v in recovery.items() if k != 'tool'}
+            result = await analyze(self, **retry, supersedesRunRefs=[recovery['retryOfRunRef']])
+            result['allocationCorrection'] = {'failedRunRef': recovery['retryOfRunRef'], 'method': 'HISTORY_SHARE'}
+            return result
 
     def _record_completed_build(self, analysis_ref):
         """Successful computation registration survives background continuations.
@@ -512,7 +701,8 @@ class AnalysisService:
         return read_receipt(receipt, captureRef, pointer, offset, limit, search, fields, tableRef, columns, filters, cursor)
 
     async def build(self, captureRefs=None, selections=None, scope=None, operations=None, requestKey=None,
-                    baseAnalysisRef=None, actionRunRef=None, workPlan=None, inputSetRef=None):
+                    baseAnalysisRef=None, actionRunRef=None, workPlan=None, inputSetRef=None, *, _component_selections=(),
+                    _prepared_objectives=None):
         started = perf_counter()
         await self.authorize()
         if inputSetRef is not None:
@@ -533,12 +723,18 @@ class AnalysisService:
             raise AnalysisError('OBJECTIVE_MEMBERS_PENDING', '这些目标仍在等待产生其成员的查询。已有的输入和公式材料已保留。',
                                 {'pendingMembers': pending, 'requiresBuild': False})
         adopted = self.turn.state.get('adoptedInputs', []) if self.turn else []
-        if adopted and captureRefs is None and selections is None and baseAnalysisRef is None:
-            selections = [deepcopy(item['selection']) for item in adopted]
-            captureRefs = list(dict.fromkeys(item['captureRef'] for item in selections))
-            scope = scope or {'label': self.turn.state['goal'], 'selectionReason': self.turn.state['goal'],
-                              'contextMode': 'COMPOSITE'}
+        if adopted and selections is None and baseAnalysisRef is None:
+            adopted_refs = list(dict.fromkeys(item['selection']['captureRef'] for item in adopted))
+            if captureRefs is None or (isinstance(captureRefs, list) and len(captureRefs) == len(adopted_refs)
+                    and all(isinstance(ref, str) for ref in captureRefs) and set(captureRefs) == set(adopted_refs)):
+                selections = [deepcopy(item['selection']) for item in adopted]
+                captureRefs = adopted_refs
+                scope = scope or {'label': self.turn.state['goal'], 'selectionReason': self.turn.state['goal'],
+                                  'contextMode': 'COMPOSITE'}
         # 首建可由已明确的回执和范围推导选择器；三个字段均省略专用于续建。
+        if _component_selections and not adopted:
+            selections = list(_component_selections)
+            captureRefs = list(dict.fromkeys(s['captureRef'] for s in selections))
         supplied_inputs = [value is not None for value in (captureRefs, selections, scope)]
         incremental = not any(supplied_inputs)
         if (incremental and not baseAnalysisRef) or (not incremental and (captureRefs is None or scope is None)):
@@ -557,6 +753,9 @@ class AnalysisService:
                 actual = {selected_key(item) for item in selections or []}
                 if actual != expected:
                     raise AnalysisError('ADOPTED_INPUTS_MISMATCH', '构建输入与已采用来源不一致；先完整声明 subjectSources，或省略输入直接使用已采用范围。')
+                if _component_selections:
+                    selections = [*selections, *_component_selections]
+                    captureRefs = list(dict.fromkeys(s['captureRef'] for s in selections))
             captureRefs, selections, preparation = await self.budget_preparation.for_build(captureRefs, selections, scope)
             require_unchanged(self, input_state)
         request = {"captureRefs": captureRefs, "selections": selections, "scope": scope,
@@ -580,7 +779,7 @@ class AnalysisService:
                 from .followup_scope import validate_primary
                 validate_primary(self.turn, artifact)
             self._record_completed_build(artifact['analysisRef'])
-            return self._built(artifact)
+            return await self._built_with_allocation_inputs(artifact)
         # 同一用户轮的后续构建延续已有工作目标；幂等检查使用调用方原始参数。
         implicit_base = baseAnalysisRef is None and self.turn is not None
         if implicit_base:
@@ -626,6 +825,8 @@ class AnalysisService:
             scope = resolve_members(self.sources, captures, selections, scope, self.store.limits.max_facts)
         if baseAnalysisRef:
             from .completion import continue_plan
+            from .prepared_inputs import scoped_preparation_base
+            base = scoped_preparation_base(base, formula_targets, workPlan, captures, _prepared_objectives)
             scope, effective_work = continue_plan(base, scope, workPlan)
         loaded = perf_counter()
         if incremental:
@@ -666,7 +867,13 @@ class AnalysisService:
         verified, checked = verification(data["facts"], captures, verifier_refs, self.sources)
         if actionRunRef:
             validate_plan(self.store, self.owner, actionRunRef, data, captures, baseAnalysisRef, verified == "VALID")
+        previous_plan = base['plan'] if base else {}
+        automatic_tasks = set(previous_plan.get('preparedWorkIds', [])) - {t['taskId'] for t in request['workPlan']}
+        automatic_ops = set(previous_plan.get('preparedOperationIds', [])) - {op['id'] for op in request['operations']}
+        existing_ops = {op['id'] for op in operations}
         operations = add_checks(operations, formula_targets, data['facts'], data['scope'])
+        current_ops = {op['id'] for op in operations}
+        automatic_ops = (automatic_ops & current_ops) | (current_ops - existing_ops)
         if operations:
             from .execution_policy import require
             require(self.turn, 'computations', 'AnalysisBuild')
@@ -679,14 +886,25 @@ class AnalysisService:
             record(self.turn, 'NATIVE_CALCULATION', requestKey, operators=[item['operator'] for item in operations],
                    status='COMPLETED', resultRefs=[item['derivedId'] for item in derived])
         if formula_targets:
-            from .prepared_inputs import formula_work
+            from .prepared_inputs import formula_work, plan_formula_targets
             from .budget_preparation import formula_fact_links
             from .prepared_inputs import bind_formula_work
             links = formula_fact_links(self.turn, data['facts'], formula_targets)
             bind_formula_work(effective_work, formula_targets, derived, links)
+            required_roots = plan_formula_targets(self.turn.state if self.turn else {}, formula_targets, data['facts'])
+            outside = set(formula_targets) - required_roots
+            if outside:
+                checks = {v['derivedId']: (v.get('formulaTrace') or {}).get('targetFactRef') for v in derived}
+                for task in list(effective_work):
+                    if task['taskId'] in automatic_tasks and task.get('operator') == 'FORMULA_CHECK':
+                        task['targetRefs'] = [r for r in task.get('targetRefs', []) if r not in outside]
+                        task['refs'] = [r for r in task.get('refs', []) if checks.get(r) not in outside]
+                        if not task['targetRefs']:
+                            effective_work.remove(task)
+                            automatic_tasks.discard(task['taskId'])
             represented = {ref for task in effective_work if task.get('operator') == 'FORMULA_CHECK'
                            for ref in task.get('targetRefs', [])}
-            missing = set(formula_targets) - represented
+            missing = required_roots - represented
             if missing:
                 defaults = formula_work(missing, data['facts'], derived)
                 if effective_work:
@@ -696,6 +914,7 @@ class AnalysisService:
                     while task['taskId'] in used:
                         task['taskId'] += '_auto'
                     used.add(task['taskId'])
+                    automatic_tasks.add(task['taskId'])
                 effective_work.extend(defaults)
         # 结果引用由宿主确定；模型可使用本计划运算 id，无须手工维护第二套前缀。
         operation_refs = {value['derivedId'].removeprefix('derived_'): value['derivedId'] for value in derived}
@@ -748,22 +967,17 @@ class AnalysisService:
                     "inputDigest": digest({ref: digest(value) for ref, value in captures.items()}),
                     "planDigest": digest({"selections": selections, "scope": scope, "operations": operations, 'workPlan': effective_work}),
                     "plan": {"selections": selections, "scope": scope, "operations": operations, 'workPlan': effective_work,
+                             **({'preparedWorkIds': sorted(automatic_tasks)} if automatic_tasks else {}),
+                             **({'preparedOperationIds': sorted(automatic_ops)} if automatic_ops else {}),
                              **({'inputSetVersion': self.turn.state['inputSetVersion']} if adopted else {})},
                     "derivedValues": derived, "coverage": data["scope"]["coverage"], "receiptVerification": verified,
                     "verificationRecords": checked, "verificationRecordedAt": now(), "comparability": comparability,
                     "calculationValidation": "NOT_APPLICABLE" if not derived else "BLOCKED" if any(v["calculationValidation"] != "PASS" for v in derived) else "PASS",
                     "claims": [], "viewPlan": [], "findings": [], "actions": [], "presentationPolicy": "explicit", "technicalDetails": False}
         if self.turn is not None:
-            from .grouping_policy import grouping_requirements
-            artifact['declaredGoals'] = deepcopy(self.turn.state.get('declaredGoals', []))
-            artifact['groupingRequirements'] = deepcopy(grouping_requirements(self.turn, artifact))
-            from .completion_issues import context_for
-            artifact['computationIntent'] = {**context_for(self.turn),
-                'queryIntent': deepcopy(self.turn.state.get('queryIntent', {})),
-                'materials': deepcopy(self.turn.state.get('materials', []))}
+            from .completion_issues import calculation_context
+            artifact.update(calculation_context(self.turn, artifact))
             if self.turn.state.get('objectives'):
-                from .objectives import coverage
-                artifact['objectiveCoverage'] = coverage(self.turn.state, artifact)
                 from .completion import formula_correction
                 for task in effective_work:
                     if task.get('kind') == 'RELATION' and task.get('objectiveRef'):
@@ -771,12 +985,16 @@ class AnalysisService:
                         if corrected:
                             task.update(corrected)
                             artifact['planDigest'] = digest(artifact['plan'])
-                artifact['computationIntent']['objectives'] = deepcopy(self.turn.state['objectives'])
         artifact["findingRules"] = self.finding_rules
         from .completion_issues import context_for
-        completion_context = context_for(self.turn, base if baseAnalysisRef else None)
+        completion_context = artifact.get('completionContext') or context_for(self.turn, base if baseAnalysisRef else None)
         if completion_context is not None:
             artifact['completionContext'] = completion_context
+            from .period_trends import requested_chart_periods
+            chart_periods = requested_chart_periods(artifact.get('computationIntent', {}).get('queryIntent'),
+                                                   completion_context.get('userRequest'))
+            if chart_periods:
+                artifact['chartPeriods'] = chart_periods
         artifact["findingVersion"] = findings.FINDING_VERSION
         artifact["sourceResourceIds"] = sorted({captures[ref]["resourceId"] for fact in data["facts"] for ref in fact.get("captureRefs", [])})
         artifact["sourceOrigins"] = origins
@@ -815,7 +1033,34 @@ class AnalysisService:
             artifact['analysisRef'], '沿用冻结输入' if incremental else '适配来源输入', len(data['facts']), len(captures), (loaded-started)*1000,
             (adapted-loaded)*1000, (calculated-adapted)*1000, (perf_counter()-started)*1000)
         self._record_completed_build(artifact['analysisRef'])
-        return self._built(artifact)
+        return await self._built_with_allocation_inputs(artifact)
+
+    async def _built_with_allocation_inputs(self, artifact):
+        result = self._built(artifact)
+        window = self.turn.state.get('allocationHistory') if self.turn else None
+        options = result.get('monthlyPlanOptions', [])
+        if not window or len(options) > 1 or (options and options[0]['historyStatus'] == 'READY'):
+            return result
+        from .allocation_material import offer_annual_inputs, recover_history
+        try:
+            if options:
+                from .python_analysis import input_record, input_with_receipt
+                spec = options[0]['calculation']['monthlyPlan']
+                inputs = [input_with_receipt(input_record(row['factId'], row), row) for row in artifact['facts']]
+                ready = await recover_history(self, spec, window, inputs)
+                if ready:
+                    ready = {**ready, 'monthlyPlan': spec}
+            else:
+                ready = await offer_annual_inputs(self, artifact, window)
+        except AnalysisError as error:
+            if error.code in ('TASK_INPUTS_CHANGED','TASK_TURN_CHANGED','PREPARATION_TURN_CHANGED'):
+                raise
+            result['allocationSourceIssue'] = error.as_dict()
+            return result
+        if ready:
+            result['allocationInputs'] = {**ready, 'next':'年度分项与历史逐月实际均已取回。使用 AnalysisTask.declare '
+                '采用此处的 subjectSources，再用返回的 inputSetRef 与 monthlyPlan 编制月表。'}
+        return result
 
     def _built(self, artifact):
         from .completion import completion_summary
@@ -844,8 +1089,12 @@ class AnalysisService:
                                       for item in annotate(artifact['scope'].get('sourceScopes', []))]
         from .prepared_inputs import freeze_input_set
         prepared = freeze_input_set(self, artifact, examples=0)
+        from .allocation_material import component_history_plans
+        window = self.turn.state.get('allocationHistory') if self.turn else None
+        plans = component_history_plans(self, artifact, window, prepared['inputSetRef'])
         return {"schemaVersion": SCHEMA_VERSION, "analysisRef": artifact["analysisRef"],
                 'inputSetRef': prepared['inputSetRef'],
+                **({'monthlyPlanOptions':plans} if plans else {}),
                 **({'documentDraft': self.delivery.document_draft(artifact['analysisRef'])} if self.delivery else {}),
                 **({'inputPreparation': artifact['inputPreparation']} if artifact.get('inputPreparation') else {}),
                 "revision": artifact["revision"], "scope": scope, **public_states(artifact),
@@ -1459,6 +1708,8 @@ class AnalysisService:
             if section == "facts":
                 from .inspect_pages import character_page, compact_facts
                 if factRef is not None: items = [item for item in items if item['factId'] == factRef]
+                from .dimension_display import inspect_record
+                items = [inspect_record(item) for item in items]
                 if fields is not None:
                     available = {key for item in artifact['facts'] for key in item}
                     unknown = set(fields) - available
@@ -1501,7 +1752,7 @@ class AnalysisService:
         return result
 
     async def validate_publication_input(self, request):
-        from .publication import schema_issues
+        from .publication import repair_fields, schema_issues
         await self.authorize()
         issues = schema_issues(request)
         if not issues: return
@@ -1516,6 +1767,7 @@ class AnalysisService:
             if artifact['publicationState'] == 'DRAFT':
                 saved = {k: v for k, v in request.items() if k not in ('requestKey', 'previewOnly')}
                 details['repairRef'] = self.store.save_publication_proposal(self.owner, ref, saved)
+                details['repairFields'] = repair_fields(saved)
                 details['repairHint'] = '按 issues/path 修改，未修改的图表、简称和结论保持原样。'
         raise AnalysisError('INVALID_PUBLICATION', '发布参数校验未通过：' + issues[0]['message'], details)
 
@@ -1650,8 +1902,8 @@ class AnalysisService:
         if not analysisRef:
             raise AnalysisError('INVALID_PUBLICATION', '首次发布提供 analysisRef；修复使用返回的 repairRef。')
         if resumeReview or reviewAction:
-            if reviewAction and (resumeReview or reviewAction not in ('VIEW', 'RESUME', 'RECHECK')):
-                raise AnalysisError('INVALID_PUBLICATION', '选择一项 reviewAction：VIEW 查看结论，RESUME 续审未完成段，RECHECK 重新审核正文。')
+            if reviewAction and (resumeReview or reviewAction not in ('REVIEW', 'VIEW', 'RESUME', 'RECHECK')):
+                raise AnalysisError('INVALID_PUBLICATION', '审核报告用 REVIEW，仅读取历史审核结论用 VIEW。')
             if any(value is not None for value in (claims, viewPlan, thresholds, hypotheses, findingPlan, actionPlan,
                     technicalDetails, presentation, workRefs, unresolvedItems, repairRef, repairs, document,
                     renderCheckUnavailableReason)) or previewOnly or finalize:
@@ -1684,6 +1936,63 @@ class AnalysisService:
             return preview
         await self.authorize()
         artifact = self.store.get_analysis(self.owner, analysisRef)
+        window = self.turn.state.get('allocationHistory') if self.turn else None
+        from .allocation_evidence import verified_current_plan, verified_plan
+        baselines = self.turn.state.get('allocationBaselines', []) if self.turn else []
+        if window and window.get('comparisonHistoryPeriod') and not window.get('requiredMethods') and not unresolvedItems:
+            from .allocation_evidence import report_comparison_view
+            from .allocation_material import rebuild_comparison
+            if not verified_plan(artifact, window, baselines) and verified_current_plan(artifact, window):
+                view, _ = report_comparison_view(self, artifact)
+                issue = None
+                if not baselines and not verified_plan(view, window):
+                    try:
+                        if await rebuild_comparison(self, artifact, window):
+                            view, _ = report_comparison_view(self, artifact)
+                    except AnalysisError as error:
+                        if error.code in ('TASK_INPUTS_CHANGED','TASK_TURN_CHANGED','PREPARATION_TURN_CHANGED'):
+                            raise
+                        issue = error.as_dict()
+                if not verified_plan(view, window, baselines):
+                    raise AnalysisError('ALLOCATION_BASELINE_REQUIRED', '本版分月已核验。两版对照还缺少同额度、同分项的历史月表。',
+                        {'requiredInput': 'COMPARISON_BASELINE', 'currentPlanVerified': True,
+                         'historyPeriod': window['comparisonHistoryPeriod'], 'currentAnalysisRef': analysisRef,
+                         'baselineChoices': baselines, **({'sourceIssue': issue} if issue else {}),
+                         'next': '沿用已交付的历史月表，或用原期间实际和本版年度额度重建。仍无法取得时在 unresolvedItems 列明对照受限，交付已核验的本版。'})
+                artifact = view
+        if window and not unresolvedItems and not verified_plan(artifact, window, baselines):
+            if window.get('requiredMethods'):
+                raise AnalysisError('ALLOCATION_NOT_VERIFIED', '本轮需要两版月表。请在同一 analysisRef 上用相同的年度额度和费用成员分别运行 HISTORY_SHARE 与 GUIDED，第二次使用第一次返回的 analysisRef。保留两份逐月结果，再提交报告。',
+                                    {'requiredMethods': window['requiredMethods'], 'historyPeriod': window['quote'],
+                                     'requiresSourceQuery': False})
+            if baselines:
+                from .allocation_evidence import history_plan_reference
+                choices = []
+                for baseline in baselines:
+                    prior = self.store.get_analysis(self.owner, baseline['analysisRef'])
+                    table = next(v for v in prior['derivedValues'] if v['derivedId'] == baseline['outputRef'])
+                    plan = history_plan_reference(baseline['analysisRef'], table, prior)
+                    choices.append({**plan['guidedPlan'], 'historyPeriod': window['quote']} if plan.get('guidedPlan') else baseline)
+                raise AnalysisError('ALLOCATION_NOT_VERIFIED', '本次比较须沿用已交付的逐月原值。用 monthlyPlan 的 GUIDED 方式编制新方案，按年度额度的成员绑定 baseline，固定分摊安排放入 rules；比较表的原方案列直接引用该版各月金额。',
+                                    {'historyPeriod': window['quote'], 'monthlyPlanChoices': choices,
+                                     'next': '沿用原版年度额度和对照月表。用本轮窗口的实际回执准备规则版输入，规则仅列有专门业务安排的分项。'})
+            from .period_trends import observed_period
+            annual_input = any((observed_period(row) or '')[4:5] == 'N' for row in artifact.get('facts', ()))
+            guidance = ({'requiresSourceQuery': False} if annual_input else {
+                'requiredInput': 'ANNUAL_QUOTAS',
+                'next': '当前编制输入缺少年度额度行。先从已取得的回执选择年度分项额度；如果只有按月返回的行，'
+                        '用目标年度和单独的预算情景查询分项额度，groupBy 传空列表，再与已取的历史月数一起编制。'})
+            from .allocation_material import publication_plan_guidance
+            guidance = publication_plan_guidance(self, artifact, window) or guidance
+            if options := guidance.get('monthlyPlanOptions'):
+                from .allocation_material import correct_history_report
+                fixed = await correct_history_report(self, artifact, window, options)
+                if fixed:
+                    raise AnalysisError('ALLOCATION_REPORT_REVISION', '已按每个分项自己的历史实际重新核验月表，请采用本次返回的分析版本发布。',
+                                        {**fixed, 'requiredInput': 'VERIFIED_MONTHLY_TABLE', 'requiresSourceQuery': False,
+                                         'next': '用返回的 analysisRef 和逐月金额更新正文与图表，再提交报告。'})
+            raise AnalysisError('ALLOCATION_NOT_VERIFIED', '请用 AnalysisPython 的 monthlyPlan 对已取得的年度额度和历史月数编制并核验月表。自定义算法可用 code 和 allocation 绑定逐月产物、年度额度及历史月份。缺少来源时可以明确交付受限部分。',
+                                {'historyPeriod': window['quote'], **guidance})
         options = dict(document=document, claims=claims, viewPlan=viewPlan, thresholds=thresholds, hypotheses=hypotheses,
                        findingPlan=findingPlan, actionPlan=actionPlan, technicalDetails=technicalDetails,
                        presentation=presentation, workRefs=workRefs, unresolvedItems=unresolvedItems, renderCheckUnavailableReason=renderCheckUnavailableReason)
@@ -1787,6 +2096,7 @@ class AnalysisService:
                 # 否则预览会漏报缺少标记，直到正式发布才返回同一个问题。
                 preview_document = proposed.get('freeDocument')
                 preview_ref = self.store.save_publication_proposal(self.owner, analysisRef, request)
+                self._remember_publication_preview(requestKey, analysisRef, preview_ref)
                 from .publication import repair_fields
                 result['repairFields'] = repair_fields(request)
                 async def review_preview():
@@ -1815,6 +2125,7 @@ class AnalysisService:
                     request['renderCheckUnavailableReason'] = '宿主页面测量未配置或暂不可用，本次未完成视觉测量。'
                     result['diagnostics']['renderChecks']['unavailableReason'] = request['renderCheckUnavailableReason']
                     preview_ref = self.store.save_publication_proposal(self.owner, analysisRef, request)
+                    self._remember_publication_preview(requestKey, analysisRef, preview_ref)
                 if preview_document:
                     from .document_checks import require_publication_checks
                     try:
@@ -1901,7 +2212,8 @@ class AnalysisService:
                            preservedViewIds=[v.get('viewId') for v in request.get('viewPlan') or [] if isinstance(v, dict)])
             from .publication import repair_fields, recovery_details
             details['repairFields'] = repair_fields(request)
-            details = recovery_details(exc.code, details)
+            policy = self.turn.state.get('executionPolicy', {}) if self.turn else {}
+            details = recovery_details(exc.code, details, source_queries=policy.get('sourceQueries', True))
             if exc.code == 'DOCUMENT_TREND_REQUIRED' and details.get('path') == '/document/markdown':
                 for choice in details.get('trendChoices', []):
                     choice['repairAndFinalize'] = {'repairRef': proposal_ref, 'requestKey': 'trend-' + choice['trendRef'] + '-' + proposal_ref,
@@ -1977,9 +2289,16 @@ class AnalysisService:
                     raise AnalysisError('INVALID_DOCUMENT', '自由页面与固定组件展示参数不能混传。', {'path':'/document'})
                 from .free_document import compile_document
                 proposed.update(validate_content(artifact, claims or [], [], None))
-                proposed['freeDocument'] = compile_document(proposed, document)
+                proposed['freeDocument'] = compile_document(proposed, document, service=self)
+                from .plan_revisions import delivery_calculation_status
+                proposed['calculationValidation'] = delivery_calculation_status(proposed)
             else:
                 proposed.update(validate_content(artifact, claims, viewPlan, presentation))
+                if self.turn and not host_summary and (window := self.turn.state.get('allocationHistory')):
+                    from .allocation_display import require_proposal_source, shows_monthly_proposal
+                    visible_refs = canonical([proposed.get('claims', []), proposed.get('viewPlan', [])]).decode('utf-8')
+                    if shows_monthly_proposal(proposed, visible_refs):
+                        require_proposal_source(self, proposed, window, '/viewPlan')
                 if (self.turn and self.turn.state.get('deliveryMode') == 'DOCUMENT' and not host_summary
                         and not proposed.get('freeDocument') and not any(v.get('trendRef') for v in proposed['viewPlan'])):
                     from .period_trends import choices, trend_catalog
@@ -2104,6 +2423,16 @@ class AnalysisService:
                 **({'reportDelivery': result['reportDelivery']} if result.get('reportDelivery') else {}),
                 "delivery": delivery, "diagnostics": diagnostics}
 
+    def _remember_publication_preview(self, key, analysis_ref, preview_ref):
+        if self.turn is None or not key:
+            return
+        from .review_control import progress
+        def remember(state):
+            item = state.get('publicationWaits', {}).get(key)
+            if item and item['analysisRef'] == analysis_ref:
+                item['previewRef'] = preview_ref
+        progress(self.turn, remember)
+
     async def _automatic_preview_checks(self, result, request, preview_ref, document):
         from .review_control import measure_stage
         with measure_stage(self.turn, 'pageChecks'):
@@ -2129,7 +2458,7 @@ class AnalysisService:
             proposed = deepcopy(self.store.get_analysis(self.owner, request['analysisRef']))
             from .completion import apply_publication_completion
             apply_publication_completion(proposed, request)
-            full = compile_document(proposed, request['document'])
+            full = compile_document(proposed, request['document'], service=self)
             if full['contentDigest'] != document['contentDigest']:
                 raise AnalysisError('STALE_PREVIEW_CHECK', '预览已变化，请重新检查。')
             records = []
@@ -2175,7 +2504,7 @@ class AnalysisService:
         proposed = deepcopy(self.store.get_analysis(self.owner, result['analysisRef']))
         from .completion import apply_publication_completion
         apply_publication_completion(proposed, saved)
-        full = compile_document(proposed, saved['document'])
+        full = compile_document(proposed, saved['document'], service=self)
         from .render_evidence import validate_snapshot
         observed = measurements.get('hostRenderedText') if isinstance(measurements, dict) else None
         record = evaluate(full, {key: value for key, value in measurements.items() if key != 'hostRenderedText'})

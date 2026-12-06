@@ -158,6 +158,7 @@ so anything you want them to see MUST be sent through `TeamSay`.""",
 
 
 from analysis_extension.router import create_analysis_router
+app.state.recoverable_background_tools = {'AnalysisPublish'}
 
 app.include_router(create_analysis_router(os.path.join(service_dir, "analysis-config.local.json")))
 

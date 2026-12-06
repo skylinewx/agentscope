@@ -15,6 +15,32 @@ from analysis_extension.models import AnalysisError
 
 
 class FormulaContextTests(PresentationCase):
+    def test_dependency_selection_requires_a_form_observation_and_preserves_ambiguity(self):
+        from types import SimpleNamespace
+        from analysis_extension.formula_inputs import expand_selections
+        rows = [{'stepId': 'read', 'batchId': 'budget-list', 'rowIndex': 0}]
+        adapter = SimpleNamespace(adapter_id='fixture', catalog=lambda capture: rows)
+        sources = SimpleNamespace(groups=lambda captures: (), for_capture=lambda capture: adapter)
+        choice = {'captureRef': 'receipt', 'stepId': 'read', 'includeFormulaDependencies': True, 'cellKeys': ['3:5']}
+        def select():
+            return expand_selections(sources, {'receipt': {}}, [choice])
+        with self.assertRaises(AnalysisError) as batch:
+            select()
+        self.assertEqual(batch.exception.code, 'FORMULA_STRUCTURE_NOT_CAPTURED')
+        self.assertEqual(batch.exception.details['stepId'], 'read')
+        rows.append({'stepId': 'read', 'observationId': 'january', 'cellKey': '3:5', 'factId': 'f1',
+                     'formulaStructure': {'references': []}})
+        self.assertEqual(select()[1], {'f1'})
+        choice['cellKeys'] = ['4:5']
+        with self.assertRaises(AnalysisError) as absent:
+            select()
+        self.assertEqual(absent.exception.code, 'CELL_NOT_CAPTURED')
+        choice['cellKeys'] = ['3:5']
+        rows.append({**rows[1], 'observationId': 'february', 'factId': 'f2'})
+        with self.assertRaises(AnalysisError) as both:
+            select()
+        self.assertEqual(both.exception.code, 'FORMULA_OBSERVATION_AMBIGUOUS')
+
     def test_explicit_selector_formula_check_is_not_automatically_duplicated(self):
         from analysis_extension.formula_inputs import add_checks
         facts = [{'factId': 'one', 'objectId': 'first', 'cellKey': '2:1'},

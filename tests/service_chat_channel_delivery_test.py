@@ -97,7 +97,8 @@ class _RecordingChannel(ChannelBase):
         """Record the target, then drain the run's events."""
         self.target = event
         async for evt in events:
-            self.seen.append(evt.get("type", ""))
+            kind = evt.get("type", "")
+            self.seen.append(evt.get("name", "") if kind == "CUSTOM" else kind)
         self.done.set()
 
     async def list_tools(
@@ -304,7 +305,8 @@ class ChannelDeliveryFromTheRunTest(IsolatedAsyncioTestCase):
                     "chat_id": channel.target.chat_id,
                     "channel_id": channel.target.channel_id,
                     "metadata": channel.target.metadata,
-                    "events": channel.seen,
+                    "events": [event for event in channel.seen
+                               if event not in {"agent_progress", "execution_progress"}],
                 },
                 {
                     "chat_id": "chat-1",

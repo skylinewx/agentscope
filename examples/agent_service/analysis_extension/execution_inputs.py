@@ -33,7 +33,8 @@ class InputBroker:
                  cache_bytes=2 * MAX_DATA_BYTES):
         self.inputs = deepcopy(inputs)
         self.files = {item['ref']: item for item in self.inputs if item.get('kind') == 'GRID_FILE'}
-        self.public_inputs = [{k: v for k, v in item.items() if k != '_path'} for item in self.inputs]
+        from .input_contract import public_input
+        self.public_inputs = [public_input(item) for item in self.inputs]
         self.manifest = {'provenanceMode': PROVENANCE_MODE,
             'inlineRefs': [item.get('ref', 'inline:' + str(index)) for index, item in enumerate(inputs) if item.get('kind') != 'GRID_FILE'],
             'inlineComplete': False, 'reads': [], 'violations': []}
@@ -125,7 +126,7 @@ class InputBroker:
                 if not grid_matches(cell, dimensions, read['where']):
                     through = position
                     continue
-                cell = {**cell, 'dimensions': dimensions, 'value': grid_value(cell, source.get('numberFormat')),
+                cell = {**cell, 'dimensions': dimensions, 'value': grid_value(cell, source.get('numberFormat'), source.get('gridValueTypes')),
                         'sourceRef': source['ref']}
                 cell_size = len(encode(cell))
                 if cell_size > MAX_DATA_BYTES - 4096:

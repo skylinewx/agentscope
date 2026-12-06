@@ -1,11 +1,35 @@
 """Derive follow-up changes from explicit intent and concrete selectors, not duplicate flags."""
 from copy import deepcopy
 
-from .dimension_scopes import STANDARD_FIELDS, _scope_aliases, concept
+from .dimension_scopes import STANDARD_FIELDS, _scope_aliases, concept, names_multiple_confirmed_scenarios, scenario_name
 from .models import AnalysisError, digest
 
 
 PRESENTATION_FIELDS = ('grouping', 'order')
+MEMBER_CAPTION_SEPARATORS = ('·', '/', '／', '：', ':', '-', '—')
+
+
+def qualified_member_caption(caption, form, member):
+    """Match two known business names without splitting separators inside either name."""
+    if not form or not member:
+        return False
+    text = caption.strip()
+    if not text.startswith(form) or not text.endswith(member) or len(text) <= len(form) + len(member):
+        return False
+    return text[len(form):-len(member)].strip() in MEMBER_CAPTION_SEPARATORS
+
+
+def _same_intent_value(field, current, previous):
+    if current == previous:
+        return True
+    if field == 'period':
+        from .budget_period_selection import annual_caption_year
+        year = annual_caption_year(current)
+        return year is not None and year == annual_caption_year(previous)
+    if field != 'scenario':
+        return False
+    scene = scenario_name(current)
+    return scene in ('实际', '预算', '预计') and scene == scenario_name(previous)
 
 
 def normalize_intent(intent):
@@ -22,6 +46,31 @@ def normalize_intent(intent):
                    for key, value in intent.items())):
         raise AnalysisError('INVALID_QUERY_INTENT', 'intent 省略字段表示保留，非空业务原文表示设置，null 表示明确清除；不使用空字符串。')
     return {key: value.strip() if isinstance(value, str) else None for key, value in intent.items()}
+
+
+def confirmed_metric_intent(state, context, intent):
+    """Preserve the member when a continued declaration qualifies its name with its form or dimension."""
+    previous = state.get('previousQueryIntent') or {}
+    old, new = previous.get('metric'), (intent or {}).get('metric')
+    if (context.get('mode') != 'CONTINUE' or not old or not new or old == new
+            or 'form' in intent and intent['form'] != previous.get('form')):
+        return intent
+    for record in state.get('inheritedDimensionScopes', []):
+        draft = record.get('draft') or {}
+        selector = draft.get('selector') or {}
+        if (not record.get('conditionId') or record.get('ambiguousScope') or not record.get('bindings')
+                or selector.get('type') != 'VALUES' or len(selector.get('members', [])) != 1):
+            continue
+        member = selector['members'][0]
+        if member not in (old, new):
+            continue
+        captions = [name for name in (draft.get('dimensionHint'), previous.get('form')) if name]
+        caption = new if member == old else old
+        if caption == new and caption in (state.get('request') or ''):
+            continue
+        if any(qualified_member_caption(caption, name, member) for name in captions):
+            return {**intent, 'metric':old}
+    return intent
 
 
 def merge_intent(state, context, intent, *, context_supplied=False):
@@ -44,12 +93,24 @@ def merge_intent(state, context, intent, *, context_supplied=False):
                      {key: deepcopy(value) for key, value in previous.items()
                       if context['mode'] == 'NEW' and key in ('population', 'scenario', 'period') and key not in changes})
         decisions = {field: {'operation': 'CLEAR', 'value': None} for field in PRESENTATION_FIELDS}
-    for key, value in (intent or {}).items():
+        if (context['mode'] == 'CONTINUE' and 'scenario' in effective and 'scenario' not in (intent or {})
+                and names_multiple_confirmed_scenarios(state.get('inheritedDimensionScopes', []),
+                                                       state.get('request', ''))):
+            effective.pop('scenario')
+    patch = dict(intent or {})
+    form = patch.get('form')
+    question = ''.join((state.get('request') or '').split())
+    title = '《' + ''.join(form.split()) + '》' if form else None
+    # A title used only to name the form does not also establish a budget task.
+    if (form and patch.get('task') == form and title in question and '任务' not in question
+            and ''.join(form.split()) not in question.replace(title, '')):
+        patch.pop('task')
+    for key, value in patch.items():
         if value is None:
             effective.pop(key, None)
         else:
             effective[key] = value
-        decisions[key] = {'operation': ('INHERIT' if value == previous.get(key) else 'SET')
+        decisions[key] = {'operation': ('INHERIT' if _same_intent_value(key, value, previous.get(key)) else 'SET')
                           if value is not None else 'CLEAR', 'value': value}
     if effective != state.get('queryIntent') or decisions != state.get('intentDecisions'):
         state['intentRevision'] = state.get('intentRevision', 0) + 1
@@ -80,7 +141,7 @@ def intent_context(state, context, intent):
     for field, value in (intent or {}).items():
         if field not in previous:
             continue
-        if value == previous[field]:
+        if _same_intent_value(field, value, previous[field]):
             changes.discard(field)
         else:
             changes.add(field)
@@ -265,7 +326,12 @@ def reconcile_period(state, request):
     previous = state.get('previousQueryIntent', {}).get('period')
     question = state.get('request', '')
     proposed = {target.get('periodText') for target in (request.get('intentDraft') or {}).get('targets', [])}
-    if previous and any(isinstance(period, str) and period and period in question and period != previous for period in proposed):
+    from .condition_context import allocation_period_batch
+    # A monthly plan has two explicitly dated inputs. Each read keeps the date
+    # of its own operand even when the last report used a different year.
+    if allocation_period_batch(state, request) or (previous and any(
+            isinstance(period, str) and period and period in question and not _same_intent_value('period', period, previous)
+            for period in proposed)):
         context['changedFields'] = sorted(set(context.get('changedFields', [])) | {'period'})
         context['userQuote'] = question
         state['followupContext'] = context

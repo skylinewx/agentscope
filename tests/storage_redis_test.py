@@ -3,7 +3,7 @@
 """Unit tests for RedisStorage using fakeredis."""
 
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import fakeredis.aioredis
 
@@ -154,6 +154,29 @@ class TestAgent(IsolatedAsyncioTestCase):
         self.storage = make_storage()
         self.user_id = "user-1"
 
+    async def test_toolkit_agent_index_retries_a_batch_without_losing_visibility(self):
+        from redis.exceptions import TimeoutError as RedisTimeout
+        from agentscope.app.storage._errors import StorageTemporarilyUnavailable
+        row = make_agent_record(self.user_id)
+        await self.storage.upsert_agent(self.user_id, row)
+        index = self.storage._key(self.storage.key_config.agent_index, user_id=self.user_id)
+        await self.storage._client.sadd(index, 'expired')
+        old = self.storage._client.mget
+        calls = []
+        async def recovering(keys):
+            calls.append(list(keys))
+            if len(calls) == 1:
+                raise RedisTimeout()
+            return await old(keys)
+        with patch.object(self.storage._client, 'mget', side_effect=recovering):
+            self.assertEqual(await self.storage.list_agents(self.user_id), [row])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], calls[1])
+        with patch.object(self.storage._client, 'smembers', new_callable=AsyncMock, side_effect=RedisTimeout()) as lookup:
+            with self.assertRaises(StorageTemporarilyUnavailable):
+                await self.storage.list_agents(self.user_id)
+            self.assertEqual(lookup.await_count, 2)
+
     async def test_create(self) -> None:
         """Create an agent and verify it is retrievable via list."""
         record = make_agent_record(self.user_id)
@@ -198,6 +221,50 @@ class TestSession(IsolatedAsyncioTestCase):
         self.user_id = "user-1"
         self.agent_id = "agent-1"
         self.workspace_id = "ws-1"
+
+    async def test_inherited_agent_read_recovers_a_transient_timeout(self) -> None:
+        from redis.exceptions import TimeoutError as RedisTimeout
+        from agentscope.app.storage._model._agent_settings import AgentDefaults
+
+        agent = make_agent_record(self.user_id)
+        agent.data.defaults = AgentDefaults(permission_mode="bypass")
+        agent_id = await self.storage.upsert_agent(self.user_id, agent)
+        config = make_session_config()
+        config.inherited_fields = ["permission_mode"]
+        session = await self.storage.upsert_session(self.user_id, agent_id, config)
+        agent_key = self.storage._key(
+            self.storage.key_config.agent, user_id=self.user_id, agent_id=agent_id,
+        )
+        get = self.storage._client.get
+        agent_reads = 0
+
+        async def read(key):
+            nonlocal agent_reads
+            if key == agent_key:
+                agent_reads += 1
+                if agent_reads == 1:
+                    raise RedisTimeout("agent defaults temporarily unavailable")
+            return await get(key)
+
+        with patch.object(self.storage._client, "get", side_effect=read):
+            inherited = await self.storage.get_session(self.user_id, agent_id, session.id)
+            self.assertIsNone(await self.storage.get_session(self.user_id, "other-agent", session.id))
+        self.assertEqual(agent_reads, 2)
+        self.assertEqual(inherited.id, session.id)
+        self.assertEqual(inherited.state.permission_context.mode, agent.data.defaults.permission_mode)
+
+    async def test_agent_lookup_distinguishes_unavailable_from_absent(self) -> None:
+        from redis.exceptions import TimeoutError as RedisTimeout
+        from agentscope.app.storage._errors import StorageTemporarilyUnavailable
+
+        with patch.object(self.storage._client, "get", new_callable=AsyncMock, side_effect=RedisTimeout("unavailable")) as get:
+            with self.assertRaises(StorageTemporarilyUnavailable):
+                await self.storage.get_agent(self.user_id, self.agent_id)
+        self.assertEqual(get.await_count, 2)
+        self.assertEqual(get.await_args_list[0], get.await_args_list[1])
+        with patch.object(self.storage._client, "get", new_callable=AsyncMock, return_value=None) as get:
+            self.assertIsNone(await self.storage.get_agent(self.user_id, self.agent_id))
+        get.assert_awaited_once()
 
     async def test_create(self) -> None:
         """Create a session and verify it is retrievable via list."""
@@ -381,6 +448,104 @@ class TestMessage(IsolatedAsyncioTestCase):
             [m.model_dump() for m in messages],
             [msg.model_dump()],
         )
+
+    async def test_lost_transaction_ack_preserves_a_later_checkpoint(self) -> None:
+        from redis.exceptions import TimeoutError as RedisTimeout, WatchError
+
+        client = self.storage._client
+        original = client.pipeline
+        for committed, concurrent in ((False, False), (True, False), (True, True)):
+            with self.subTest(committed=committed, concurrent=concurrent):
+                msg = UserMsg(name="alice", content="reply")
+                newer = UserMsg(name="alice", content="later checkpoint").model_copy(update={"id": msg.id})
+                key = self.storage._message_key(self.user_id, self.session_id)
+                interrupted = False
+
+                def pipeline(*args, **kwargs):
+                    pipe = original(*args, **kwargs)
+                    execute = pipe.execute
+
+                    async def lose_first_ack(*args, **kwargs):
+                        nonlocal interrupted
+                        if interrupted:
+                            return await execute(*args, **kwargs)
+                        interrupted = True
+                        if committed:
+                            await execute(*args, **kwargs)
+                        if concurrent:
+                            await client.lset(key, -1, newer.model_dump_json())
+                        try:
+                            raise RedisTimeout("connection lost during EXEC")
+                        except RedisTimeout as exc:
+                            raise WatchError("connection lost while watching") from exc
+
+                    pipe.execute = lose_first_ack
+                    return pipe
+
+                with patch.object(client, "pipeline", side_effect=pipeline):
+                    if concurrent:
+                        with self.assertRaisesRegex(RuntimeError, "changed"):
+                            await self.storage.upsert_message(self.user_id, self.session_id, msg)
+                    else:
+                        await self.storage.upsert_message(self.user_id, self.session_id, msg)
+                saved = await self.storage.get_message(self.user_id, self.session_id, msg.id)
+                self.assertEqual(saved.content, (newer if concurrent else msg).content)
+                messages, _ = await self.storage.list_messages(self.user_id, self.session_id)
+                self.assertEqual(sum(item.id == msg.id for item in messages), 1)
+
+    async def test_transient_read_during_checkpoint_preserves_one_reply(self) -> None:
+        from redis.exceptions import TimeoutError as RedisTimeout
+
+        original = UserMsg(name="alice", content="stream start")
+        await self.storage.upsert_message(self.user_id, self.session_id, original)
+        updated = UserMsg(name="alice", content="final reply").model_copy(update={"id": original.id})
+        client = self.storage._client
+        open_pipeline = client.pipeline
+        reads = 0
+
+        def pipeline(*args, **kwargs):
+            pipe = open_pipeline(*args, **kwargs)
+            contains = pipe.sismember
+
+            async def read_index(*args, **kwargs):
+                nonlocal reads
+                reads += 1
+                if reads == 1:
+                    raise RedisTimeout("reading the message ID before MULTI")
+                return await contains(*args, **kwargs)
+
+            pipe.sismember = read_index
+            return pipe
+
+        with patch.object(client, "pipeline", side_effect=pipeline):
+            await self.storage.upsert_message(self.user_id, self.session_id, updated)
+        self.assertEqual(reads, 2)
+        messages, _ = await self.storage.list_messages(self.user_id, self.session_id)
+        self.assertEqual([message.model_dump() for message in messages], [updated.model_dump()])
+
+    async def test_unavailable_index_does_not_report_a_successful_write(self) -> None:
+        from redis.exceptions import TimeoutError as RedisTimeout
+        from unittest.mock import AsyncMock
+
+        original = UserMsg(name="alice", content="first checkpoint")
+        await self.storage.upsert_message(self.user_id, self.session_id, original)
+        next_message = UserMsg(name="alice", content="next checkpoint").model_copy(update={"id": original.id})
+        client = self.storage._client
+        open_pipeline = client.pipeline
+        read = AsyncMock(side_effect=RedisTimeout("index unavailable"))
+
+        def pipeline(*args, **kwargs):
+            pipe = open_pipeline(*args, **kwargs)
+            pipe.sismember = read
+            return pipe
+
+        with patch.object(client, "pipeline", side_effect=pipeline):
+            with self.assertRaises(RedisTimeout):
+                await self.storage.upsert_message(self.user_id, self.session_id, next_message)
+        self.assertGreater(read.await_count, 1)
+        self.assertLessEqual(read.await_count, 6)
+        stored = await self.storage.get_message(self.user_id, self.session_id, original.id)
+        self.assertEqual(stored.model_dump(), original.model_dump())
 
     async def test_upsert_refreshes_message_keys_ttl(self) -> None:
         """Message list and index expire with the session storage TTL."""

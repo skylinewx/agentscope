@@ -1,4 +1,5 @@
 """预算批量 TABLE 回执：保留矩阵、查询项身份和真实分组粒度，不构造网格单元格。"""
+from .budget_query import entry_precision
 from ..models import AnalysisError, Limits, decimal_text, decimal_value, digest
 from ..budget_dimensions import catalog_model_codes
 from ..sources import combined_context
@@ -237,7 +238,7 @@ def catalog(capture, selections=None, max_facts=Limits().max_facts):
                 origin = origins[name]
                 effective = {**data.get('fixedDimValMap', {}), **column.get('fixedDimValMap', {}), **dimensions}
                 names = {**data.get('fixedDimNameMap', {}), **column.get('fixedDimNameMap', {}), **dimension_names}
-                from .budget_scenario import headers as scenario_headers
+                from .budget_scenario import formula_boundary, headers as scenario_headers
                 headers = scenario_headers(origin, names) if origin.get('scenarioFallback') else [column.get('label', name)]
                 if origin.get('scenarioFallback') and effective.get('MD_SCENE') != origin['scenarioFallback']['toValue']:
                     raise AnalysisError('INVALID_SCENARIO_FALLBACK', '批量情景替换结果没有确认目标情景。')
@@ -253,7 +254,7 @@ def catalog(capture, selections=None, max_facts=Limits().max_facts):
                                'bindingRef': origin['context']['target']['formBindingKey'],
                                'formContext': origin['context'], 'expression': origin['cellExp'],
                                'selectionObservationId': origin.get('selectionObservationId'),
-                               'formulaStatus': 'NO_TARGET_CELL' if origin.get('scenarioFallback') else 'NOT_CAPTURED',
+                               'formulaStatus': 'NO_TARGET_CELL' if formula_boundary(origin) else 'NOT_CAPTURED',
                                'scenarioFallback': origin.get('scenarioFallback'),
                                'measureCode': name, 'sourceMeasureCode': origin.get('measureCode'),
                                'queryMetricName': name, 'metricKey': digest([origin['cellExp'], origin['context']['target']['viewId']]),
@@ -269,7 +270,7 @@ def catalog(capture, selections=None, max_facts=Limits().max_facts):
                                'value': value, 'valueState': 'NO_VALUE' if raw is None else 'PRESENT',
                                'valueType': value_type,
                                'precision': 'decimal_string' if value_type == 'DECIMAL_STRING' else 'source_typed',
-                               'unit': column.get('unit') if value_type == 'DECIMAL_STRING' else None,
+                               **entry_precision(column, origin), 'unit': column.get('unit') if value_type == 'DECIMAL_STRING' else None,
                                'calcType': column.get('calcType'), 'aggregation': table['request'].get('aggregation'),
                                'readAt': table.get('readAt'), 'evidenceIds': evidence_ids,
                                'tableDigest': table_digest})

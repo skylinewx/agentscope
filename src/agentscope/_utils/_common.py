@@ -143,7 +143,8 @@ def _json_loads_with_repair(
     try:
         # Loads directly. A valid dict still goes through the repair below
         # when a schema is given, because its argument types may be wrong.
-        parsed = json.loads(json_str)
+        # Providers can emit literal line breaks inside Markdown or code strings.
+        parsed = json.loads(json_str, strict=False)
         if not isinstance(parsed, dict):
             error_message = (
                 f"Error: Your argument string is decoded into a "
@@ -164,6 +165,13 @@ def _json_loads_with_repair(
         from json_repair import repair_json
 
         try:
+            if schema is not None:
+                if parsed is None:
+                    # Recover the supplied field inventory before applying a
+                    # schema that can discard additional properties.
+                    parsed = repair_json(json_str, stream_stable=True, return_objects=True)
+                if isinstance(parsed, dict):
+                    json_str = json.dumps(parsed, ensure_ascii=False)
             res = repair_json(
                 json_str,
                 stream_stable=True,

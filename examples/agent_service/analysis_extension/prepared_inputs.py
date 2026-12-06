@@ -24,6 +24,13 @@ def task_basis(service):
                    **({'objectives': state['objectives']} if state.get('objectives') else {})})
 
 
+def usable_input(value):
+    state = value.get('valueState')
+    return (value.get('calculationValidation', 'PASS') == 'PASS' and value.get('precision') != 'display_only'
+            and (state in ('PRESENT', 'NO_VALUE', 'NOT_APPLICABLE')
+                 or bool(value.get('factId')) and state in ('NULL', 'NO_DATA') and value.get('value') is None))
+
+
 def freeze_input_set(service, artifact=None, *, files=(), examples=2):
     """Freeze the complete confirmed set; scripts choose their calculation subset."""
     from .python_analysis import input_record
@@ -32,8 +39,7 @@ def freeze_input_set(service, artifact=None, *, files=(), examples=2):
     unavailable = []
     for value in (artifact or {}).get('facts', []) + (artifact or {}).get('derivedValues', []):
         ref = value.get('factId', value.get('derivedId'))
-        if (value.get('calculationValidation', 'PASS') != 'PASS' or value.get('precision') == 'display_only'
-                or value.get('valueState') not in ('PRESENT', 'NO_VALUE', 'NOT_APPLICABLE')):
+        if not usable_input(value):
             unavailable.append({'ref': ref, 'valueState': value.get('valueState'),
                                 'calculationValidation': value.get('calculationValidation')})
         else:
@@ -54,18 +60,37 @@ def freeze_input_set(service, artifact=None, *, files=(), examples=2):
 
 async def prepare_input_set(service, *, analysisRef=None, captureRefs=None, selections=None,
                             scope=None, operations=None, fileInputs=None, gridInputs=None,
-                            requestKey=None):
+                            requestKey=None, componentInputs=None):
     from .python_products import load_files
     from .grid_files import resolve_input
     from .input_state import snapshot, require_unchanged, validate_analysis
     expected = snapshot(service)
+    component_summary = None
+    component_selections = []
+    if componentInputs is not None:
+        from .component_inputs import select_components
+        if any(v is not None for v in (analysisRef, captureRefs, selections, gridInputs, fileInputs, operations)):
+            raise AnalysisError('INPUT_SET_SELECTION', '按公式分项准备输入时，仅填写 componentInputs、requestKey 和可选 scope。')
+        refs = componentInputs['captureRefs']
+        if not refs or len(refs) != len(set(refs)) or len(refs) > service.store.limits.max_selections:
+            raise AnalysisError('CAPTURE_LIMIT', '分项来源回执需非空、不重复并在容量内。')
+        captures = [service.store.get_capture(service.owner, ref) for ref in refs]
+        component_selections, component_summary = select_components(captures, componentInputs['memberDimension'], componentInputs.get('periods'))
+        goal = service.turn.state.get('goal') or service.turn.state['request']
+        scope = scope or {'label': goal, 'selectionReason': goal, 'contextMode': 'COMPOSITE'}
     if analysisRef and any(value is not None for value in (captureRefs, selections, scope)):
         raise AnalysisError('INPUT_SET_SELECTION', '已有分析与新的来源选择二选一。')
-    if captureRefs is not None or operations:
+    if selections is not None and captureRefs is None:
+        if not selections or any(not isinstance(s, dict) or not isinstance(s.get('captureRef'), str)
+                                or not s['captureRef'] for s in selections):
+            raise AnalysisError('INPUT_SET_SELECTION', '每个选区需要指明所属的真实回执 captureRef。')
+        captureRefs = list(dict.fromkeys(s['captureRef'] for s in selections))
+    if captureRefs is not None or operations or component_selections:
         if not requestKey:
             raise AnalysisError('INPUT_SET_SELECTION', '准备新的来源或前置运算时提供 requestKey。')
+        supplemental = {'_component_selections': component_selections} if component_selections else {}
         built = await service.build(captureRefs, selections, scope, operations or [],
-                                    'prepare-input:' + requestKey, baseAnalysisRef=analysisRef)
+                                    'prepare-input:' + requestKey, baseAnalysisRef=analysisRef, **supplemental)
         analysisRef = built['analysisRef']
     artifact = service.store.get_analysis(service.owner, analysisRef) if analysisRef else None
     if artifact:
@@ -78,7 +103,23 @@ async def prepare_input_set(service, *, analysisRef=None, captureRefs=None, sele
     if len({item['ref'] for item in files}) != len(files):
         raise AnalysisError('INPUT_SET_SELECTION', '同一文件不能重复准备。')
     require_unchanged(service, expected)
-    return freeze_input_set(service, artifact, files=files)
+    if component_summary:
+        wanted = {(s['captureRef'], s['observationId'], key) for s in component_selections for key in s['cellKeys']}
+        facts = [f for f in artifact['facts'] if any((ref, f.get('observationId'), f.get('cellKey')) in wanted
+                 for ref in f.get('captureRefs', []))]
+        if len(facts) != component_summary['cellCount']:
+            raise AnalysisError('COMPONENT_BINDING', '冻结输入与来源分项格数不一致。')
+        artifact = {**artifact, 'facts': facts, 'derivedValues': []}
+    result = freeze_input_set(service, artifact, files=files)
+    if artifact:
+        from .allocation_material import component_history_plans
+        window = service.turn.state.get('allocationHistory') if service.turn else None
+        plans = component_history_plans(service, artifact, window, result['inputSetRef'])
+        if plans:
+            result['monthlyPlanOptions'] = plans
+    if component_summary:
+        result['componentCoverage'] = component_summary
+    return result
 
 
 def prepared_forms(capture):
@@ -114,11 +155,13 @@ def summaries(capture):
                        formulaIssues=(form.get('formulaGraph') or {}).get('issues', []))
         if preparation.get('targetKeysComplete') is True and preparation['targetCount']:
             summary['selection'] = selector
+            selected_keys = _returned_roots(capture, form, context)
+            summary['selectedTargetCount'] = len(selected_keys)
             # 仅呈现少量目标候选的差异，不把公式依赖或大网格重新搬进模型上下文。
             dimensions = preparation.get('varyingDimensions', [])
-            if dimensions and preparation['targetCount'] <= 12:
+            if dimensions and len(selected_keys) <= 12:
                 from .grid_files import captured_cells
-                keys = set(preparation['targetKeys'])
+                keys = set(selected_keys)
                 summary['candidates'] = [{'targetDimensions': {key: cell.get('dimensions', {})[key]
                                               for key in dimensions if key in cell.get('dimensions', {})},
                                           'headers': cell.get('headers', [])}
@@ -127,7 +170,50 @@ def summaries(capture):
     return result
 
 
-def _confirmed_grain(capture, form, context, requested=None):
+def _returned_roots(capture, form, context):
+    """Match the form's root series to the periods selected by the budget service."""
+    keys = form['preparation']['targetKeys']
+    if capture.get('originalToolName') != 'execute_budget_query' or len(keys) <= 1:
+        return keys
+    from .adapters.budget_v2 import receipt_from_capture
+    from .budget_period_selection import contains
+    from .grid_files import captured_cells
+
+    def series(measure, dimensions):
+        return measure, tuple(sorted((k, v) for k, v in dimensions.items() if k != 'DATATIME'))
+
+    periods = {}
+    for result in receipt_from_capture(capture).get('data', {}).get('resultSets', []):
+        native = result.get('context', {})
+        if native.get('target') != context.get('target') or native.get('period') != context.get('period'):
+            continue
+        rows = {row['factId']: row for row in result.get('rows', [])}
+        for group in (native.get('dataPeriodSelection') or {}).get('groups', []):
+            ids = group.get('selectedFactIds', [])
+            if not ids or not all(ref in rows for ref in ids):
+                continue
+            for ref in ids:
+                row = rows[ref]
+                dims = row['dimensions']
+                period = dims.get('DATATIME')
+                if period in group.get('selectedPeriods', []) and contains(group.get('requestedPeriod'), period):
+                    identity = series(row['measureCode'], dims)
+                    periods.setdefault(identity, set()).add(period)
+    if not periods:
+        return keys
+    key_set, excluded = set(keys), set()
+    for cell in captured_cells(capture, form):
+        if cell.get('key') not in key_set:
+            continue
+        dims = {**context.get('effectiveDimensions', {}), **cell.get('dimensions', {})}
+        period = dims.get('DATATIME')
+        selected = periods.get(series(cell.get('measureCode'), dims))
+        if selected and period not in selected:
+            excluded.add(cell['key'])
+    return [key for key in keys if key not in excluded]
+
+
+def _confirmed_grain(capture, form, context, requested=None, source_catalog=()):
     """Use the executed dimension scope, or resolve names against its own catalog."""
     if capture.get('originalToolName') != 'execute_budget_query':
         return requested
@@ -142,7 +228,7 @@ def _confirmed_grain(capture, form, context, requested=None):
     available = set.intersection(*(set(row) for row in coordinates))
     source_codes = catalog_model_codes({cell['modelCode'] for cell in roots if isinstance(cell.get('modelCode'), str)})
     aliases = {code: {code} for code in available}
-    for entry in data.get('dimensionCatalog', []):
+    for entry in data.get('dimensionCatalog') or source_catalog:
         code, model = entry.get('dimCode'), entry.get('modelCode')
         if code not in available or not model or model not in source_codes:
             continue
@@ -173,9 +259,32 @@ def _confirmed_grain(capture, form, context, requested=None):
     return sorted(ranged) or None
 
 
+def _selection_catalog(originals, capture, receipt, binding):
+    """Recover labels for a prepared cell from the specific committed facts it reopens."""
+    from .actions import source_identity
+    from .adapters.budget_v2 import data_context
+    source = ((receipt.get('data') or {}).get('resolution') or {}).get('sourceSelection') or {}
+    boundary = data_context(receipt.get('context'))
+    ids = set(source.get('factIds') or [])
+    if not ids or not binding or not boundary.get('sourceId') or not boundary.get('snapshotId'):
+        return ()
+    for prior_capture, prior in originals.get(source.get('executionId'), ()):
+        if (source_identity(prior_capture) != source_identity(capture)
+                or data_context(prior.get('context')) != boundary):
+            continue
+        for result in prior['data'].get('resultSets', []):
+            if (result.get('resultSetId') == source.get('resultSetId')
+                    and result.get('context', {}).get('target', {}).get('formBindingKey') == binding
+                    and ids <= {row.get('factId') for row in result.get('rows', [])}):
+                return prior['data']['dimensionCatalog']
+    return ()
+
+
 def normalize_prepared_grains(captures, selections, scope):
+    from .adapters.budget_v2 import receipt_from_capture
     result = deepcopy(selections)
     batch_fields = {}
+    originals = None
     for item in result:
         capture = captures.get(item.get('captureRef'), {})
         if capture.get('originalToolName') != 'execute_budget_query':
@@ -207,7 +316,24 @@ def normalize_prepared_grains(captures, selections, scope):
         requested = item.get('grain')
         if requested is None and scope.get('memberDimension'):
             requested = [scope['memberDimension']]
-        grain = _confirmed_grain(capture, *matches[0], requested)
+        form, context = matches[0]
+        prior_catalog = ()
+        if requested:
+            receipt = receipt_from_capture(capture)
+            data = receipt.get('data') or {}
+            if not data.get('dimensionCatalog') and (data.get('resolution') or {}).get('sourceSelection'):
+                if originals is None:
+                    originals = {}
+                    for other in captures.values():
+                        if other.get('originalToolName') == 'execute_budget_query':
+                            try:
+                                prior = receipt_from_capture(other)
+                            except AnalysisError:
+                                continue  # An unusable capture cannot supply authoritative field names.
+                            if (prior.get('data') or {}).get('dimensionCatalog') and prior.get('executionId'):
+                                originals.setdefault(prior['executionId'], []).append((other, prior))
+                prior_catalog = _selection_catalog(originals, capture, receipt, context.get('target', {}).get('formBindingKey'))
+        grain = _confirmed_grain(capture, form, context, requested, prior_catalog)
         if grain:
             item['grain'] = grain
     return result
@@ -238,7 +364,8 @@ def resolve(capture, selection):
                                                for key, value in dimensions.items()):
         raise AnalysisError('INVALID_PREPARED_SELECTION', 'targetDimensions 使用已确认的维度标识和值，不接受名称或空值。')
     context = form['runtime']['context']
-    selected = [key for key in preparation['targetKeys']
+    roots = preparation['targetKeys'] if 'DATATIME' in dimensions else _returned_roots(capture, form, context)
+    selected = [key for key in roots
                 if all({**context.get('effectiveDimensions', {}), **targets[key].get('dimensions', {})}.get(dim) == value
                        for dim, value in dimensions.items())]
     if not selected:
@@ -253,6 +380,23 @@ def resolve(capture, selection):
     return current
 
 
+def plan_formula_targets(state, targets, facts):
+    """Automatic formula checks use the actual months requested for a monthly plan."""
+    window = state.get('allocationHistory') or {}
+    periods = set(window.get('periods') or [])
+    if not periods or any(o.get('capability') == 'DATA_COMPOSITION' for o in state.get('objectives', [])):
+        return set(targets)
+    years = {p[:4] for p in periods}
+    excluded = set()
+    for fact in facts:
+        dims = fact.get('dimensions') or {}
+        period = dims.get('DATATIME') or ''
+        if (dims.get('MD_SCENE') == 'ACTUAL' and period[4:5] == 'Y'
+                and period[:4] in years and period not in periods):
+            excluded.add(fact['factId'])
+    return set(targets) - excluded
+
+
 def formula_work(targets, facts, derived):
     """默认工作项由真实目标和已执行结果生成；不让模型重复维护同一套引用。"""
     available = {fact['factId'] for fact in facts}
@@ -264,6 +408,120 @@ def formula_work(targets, facts, derived):
     return [{'taskId': 'prepared_values', 'title': '已定位目标的来源值', 'kind': 'VALUES', 'refs': targets},
             {'taskId': 'prepared_formulas', 'title': '目标的表内公式构成', 'kind': 'COMPUTATION',
              'operator': 'FORMULA_CHECK', 'requiredEvidence': 'FORMULAS', 'targetRefs': targets, 'refs': refs}]
+
+
+def _excluded_prepared_cells(capture):
+    if capture.get('originalToolName') == 'execute_budget_query':
+        for step, form, context, observation in prepared_forms(capture):
+            selected = set(_returned_roots(capture, form, context))
+            for key in form['preparation']['targetKeys']:
+                if key not in selected:
+                    yield step, observation['observationId'], key
+
+
+def _frozen_period_rows(base, group, goal, captures):
+    """Translate the original input selection into native fact IDs for the requested data period."""
+    from .adapters.budget_v2 import receipt_from_capture
+    from .query_lineage import selected_business_rows
+    from .period_trends import period_code
+    native, period_rows = set(), set()
+    for selection in base.get('plan', {}).get('selections', ()):
+        if (selection.get('inputRef') != group['inputRef'] or selection.get('inputPurpose') == 'FORMULA'
+                or (selection.get('sourceRef'), selection.get('role')) != (group['sourceRef'], group['role'])):
+            continue
+        capture = (captures or {}).get(selection.get('captureRef'))
+        if not capture or capture.get('originalToolName') != 'execute_budget_query':
+            continue
+        for _, rows in selected_business_rows(receipt_from_capture(capture), selection):
+            for row in rows:
+                native.add(row['factId'])
+                period = row.get('dataPeriod') or (row.get('dimensions') or {}).get('DATATIME')
+                if period_code(period) == goal['dataPeriod']:
+                    period_rows.add(row['factId'])
+    return native, period_rows
+
+
+def _frozen_groups_refined(base, goals, captures):
+    """An investigation can choose detail rows after comparing its frozen primary and reference series."""
+    groups = (base.get('scope') or {}).get('inputGroups', ())
+    selected_groups = set()
+    narrowed = False
+    for goal in goals:
+        key = (goal.get('sourceRef'), goal.get('role'))
+        matches = [g for g in groups if (g.get('sourceRef'), g.get('role')) == key]
+        if not all(key) or not goal.get('dataPeriod') or len(matches) != 1:
+            return False
+        group = matches[0]
+        before, after = set(group.get('factRefs', ())), set(goal.get('factRefs', ()))
+        if not group.get('complete') or not after:
+            return False
+        if not after <= before:
+            # Prepared objectives use native receipt IDs. A frozen report may
+            # identify the same rows by its own analysis fact IDs.
+            native, period_rows = _frozen_period_rows(base, group, goal, captures)
+            if not after <= period_rows:
+                return False
+            before = native
+        selected_groups.add(group['inputRef'])
+        narrowed |= after < before
+    return narrowed and all(g['inputRef'] in selected_groups for g in groups if g.get('formulaFactRefs'))
+
+
+def _composition_rows_refined(base, prepared, captures=None):
+    """A previously broad objective can select concrete rows from the same confirmed source."""
+    previous_objectives = (base.get('computationIntent') or {}).get('objectives', ())
+    prior = [g for g in previous_objectives if g.get('capability') == 'DATA_COMPOSITION']
+    current = {g['objectiveRef']: g for g in (prepared or ()) if g.get('capability') == 'DATA_COMPOSITION'}
+    if not prior and current:
+        return _frozen_groups_refined(base, current.values(), captures)
+    narrowed = False
+    for old in prior:
+        new = current.get(old.get('objectiveRef'))
+        if (not new or not old.get('sourceRef') or new.get('sourceRef') != old['sourceRef']
+                or new.get('role') != old.get('role') or old.get('dataPeriod') not in (None, new.get('dataPeriod'))):
+            return False
+        before, after = set(old.get('factRefs', ())), set(new.get('factRefs', ()))
+        if before and (not after or not after <= before):
+            return False
+        if after and before != after:
+            narrowed = True
+    return narrowed
+
+
+def scoped_preparation_base(base, roots, work_plan, captures, prepared_objectives=None):
+    """Refresh generated checks for a verified row refinement or application-excluded targets."""
+    plan = base['plan']
+    automatic = set(plan.get('preparedWorkIds', []))
+    explicit = {t['taskId'] for t in (work_plan or []) if isinstance(t, dict) and 'taskId' in t}
+    explicit.update(t['taskId'] for t in base.get('workRefs', []))
+    replaceable = automatic - explicit
+    old_roots = {ref for task in plan.get('workPlan', []) if task['taskId'] in replaceable
+                 and task.get('operator') == 'FORMULA_CHECK' for ref in task.get('targetRefs', [])}
+    if not roots or not old_roots:
+        return base
+    obsolete = old_roots - set(roots)
+    if not obsolete:
+        return base
+    if not _composition_rows_refined(base, prepared_objectives, captures):
+        if not set(roots) < old_roots:
+            return base
+        # Without verified objective rows, the application must explicitly exclude each retired cell.
+        old_cells = {(ref, fact.get('stepId'), fact.get('observationId'), fact.get('cellKey')): fact['factId']
+                     for fact in base['facts'] if fact['factId'] in obsolete for ref in fact.get('captureRefs', [])}
+        confirmed = set()
+        for ref in {position[0] for position in old_cells}:
+            for position in _excluded_prepared_cells(captures.get(ref, {})):
+                fact_ref = old_cells.get((ref, *position))
+                if fact_ref:
+                    confirmed.add(fact_ref)
+        if confirmed != obsolete:
+            return base
+    checks = {op['id'] for op in plan.get('operations', []) if op['id'] in plan.get('preparedOperationIds', [])
+              and op.get('operator') == 'FORMULA_CHECK' and set(op.get('inputRefs', [])) <= obsolete}
+    trimmed = {**plan, 'workPlan': [task for task in plan['workPlan'] if task['taskId'] not in replaceable],
+               'preparedWorkIds': sorted(automatic - replaceable)}
+    return {**base, 'plan': trimmed, 'supersededPreparedChecks': checks,
+            'unresolvedItems': [i for i in base.get('unresolvedItems', []) if i.get('taskId') not in replaceable]}
 
 
 def bind_formula_work(tasks, root_ids, derived, links):
@@ -295,6 +553,11 @@ def infer_selections(service, captures, scope, declared=()):
     inherited = _selectors(turn) if turn is not None else []
     if scope.get('referenceMembers'):
         raise AnalysisError('PREPARATION_NEEDS_SELECTION', '对照输入需要用 selections 指定实际来源和用途。')
+    if turn and not declared and not inherited:
+        from .allocation_material import named_operand_selections
+        selected = named_operand_selections(service, captures, scope)
+        if selected:
+            return selected
     chosen, batches, form_steps, observed_steps, empty = [], [], set(), set(), []
     declared_inputs = {(record['selection']['captureRef'], record['selection']['stepId'], record['selection']['observationId'])
                        for record in declared if 'observationId' in record.get('selection', {})}
@@ -336,8 +599,9 @@ def infer_selections(service, captures, scope, declared=()):
             preparation = form['preparation']
             if form.get('file') and not form.get('formulaGraph'):
                 raise AnalysisError('PREPARATION_FILE_INPUT', '这是供扫描的网格文件，请按已确认条件读取 gridInputs。', {'section': 'gridFiles', 'captureRef': ref})
+            roots = _returned_roots(capture, form, context)
             if (observation.get('entryType') != 'INPUT_VO' or not preparation.get('targetKeysComplete')
-                    or preparation['targetCount'] != 1):
+                    or len(roots) != 1):
                 raise AnalysisError('PREPARATION_NEEDS_SELECTION', '多个目标或目录未齐，请只补已确认的区别条件。', {
                     'varyingDimensions': preparation.get('varyingDimensions', []), 'targetCount': preparation['targetCount'],
                     'read': {'section': 'materials', 'captureRef': ref}})
@@ -347,7 +611,7 @@ def infer_selections(service, captures, scope, declared=()):
             if grain:
                 selected['grain'] = grain
             chosen.append(selected)
-            form_contexts[position] = context, form
+            form_contexts[position] = context, form, roots[0]
     missing = sorted(step for plan_id, step in form_steps - observed_steps)
     if missing:
         raise AnalysisError('PREPARATION_INCOMPLETE', '以下预期表展开尚无可用准备目录。', {'missingSteps': missing})
@@ -367,17 +631,17 @@ def infer_selections(service, captures, scope, declared=()):
         source_rows = table['data']['rows']
         population = {tuple(source_rows[index][i] for i in grain.values()) for index in (rows if rows is not None else range(len(source_rows)))}
         for item in chosen:
-            context, form = form_contexts[item['captureRef'], item['stepId'], item['observationId']]
+            context, form, root_key = form_contexts[item['captureRef'], item['stepId'], item['observationId']]
             capture = captures[item['captureRef']]
             from .grid_files import captured_cells
-            root_key, = form['preparation']['targetKeys']
             root = next((cell for cell in captured_cells(capture, form) if cell.get('key') == root_key), None)
             if root is None:
                 raise AnalysisError('PREPARATION_NEEDS_SELECTION', '无法从本次观察读取已选目标单元格。')
             coordinates = {**context['effectiveDimensions'], **(root.get('dimensions') or {})}
             subject = {key: coordinates.get(key) for key in grain}
-            if tuple(subject.values()) not in population or form_selector(capture, receipt_from_capture(capture),
-                    metric_target(batch_capture, receipt, metrics[0], subject)) != {key: value for key, value in item.items() if key not in ('role', 'grain')}:
+            verified = form_selector(capture, receipt_from_capture(capture), metric_target(batch_capture, receipt, metrics[0], subject))
+            if (tuple(subject.values()) not in population or not verified or verified['observationId'] != item['observationId']
+                    or verified['stepId'] != item['stepId'] or verified.get('cellKeys', [root_key]) != [root_key]):
                 raise AnalysisError('PREPARATION_NEEDS_SELECTION', '此表展开不能证明对应所选总体的实际成员与同一指标。')
             item['grain'] = selection.get('grain', list(grain))
     elif chosen and not scope.get('memberDimension') and not all(item.get('grain') for item in chosen):

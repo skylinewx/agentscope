@@ -21,7 +21,7 @@ bus/wakeup infrastructure, which works correctly across processes.
 """
 import asyncio
 import json
-import hashlib
+from .._background_recovery import offload_lease, tool_signature
 from copy import deepcopy
 from typing import AsyncGenerator, Callable
 
@@ -164,11 +164,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             return
 
         pending = agent.state.middle_context.setdefault('background_tools_v1', {})
-        try:
-            signature_input = json.dumps(json.loads(tool_call.input), sort_keys=True, ensure_ascii=False)
-        except (ValueError, TypeError):
-            signature_input = str(tool_call.input)
-        signature = hashlib.sha256((tool_call.name + '\n' + signature_input).encode()).hexdigest()
+        signature = tool_signature(tool_call.name, tool_call.input)
         if any(item.get('signature') == signature for item in pending.values()):
             yield ToolResponse(id=tool_call.id, state=ToolResultState.ERROR,
                 content=[TextBlock(text='同一工具请求仍在后台执行或等待结果送达，请等待完成通知，不要重复提交。')])
@@ -367,7 +363,14 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 payload=hint.model_dump(mode="json"),
             )
 
-        asyncio.create_task(_deliver_when_done())
+        if getattr(tool, 'resume_offloaded_delivery', False) is True:
+            pending[tool_call.id].update(resumeOnOpen=True, requestInput=tool_call.input)
+            async def deliver_with_lease():
+                async with self._message_bus.acquire_lock(offload_lease(session_id, tool_call.id), ttl_secs=30):
+                    await _deliver_when_done()
+            asyncio.create_task(deliver_with_lease())
+        else:
+            asyncio.create_task(_deliver_when_done())
         task_id = await self._bg_manager.register_task(
             asyncio_task=drain_task,
             session_id=session_id,

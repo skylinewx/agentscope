@@ -81,7 +81,13 @@ def reviewed_publication(service, artifact):
     proposed = deepcopy(artifact)
     from .completion import apply_publication_completion
     apply_publication_completion(proposed, saved)
-    document = compile_document(proposed, saved['document'])
+    from .models import AnalysisError
+    try:
+        document = compile_document(proposed, saved['document'], service=service)
+    except AnalysisError as error:
+        if error.code in ('ALLOCATION_BASELINE', 'ALLOCATION_DISPLAY_MISMATCH'):
+            return None
+        raise
     if document['contentDigest'] != proof.get('contentDigest'):
         return None
     return {'document': document, 'previewRef': proof['previewRef'],

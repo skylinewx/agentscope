@@ -10,7 +10,7 @@ from decimal import Decimal, Inexact, localcontext, DecimalException
 import re
 
 from .models import AnalysisError, decimal_text, decimal_value, exact_loads, precise_sum
-from .formula_arithmetic import BUDGET_FORMULA, source_number
+from .formula_arithmetic import BUDGET_FORMULA, default_yuan_operand, source_number
 
 TOKEN = re.compile(r'\s*(\$?[A-Za-z]{1,4}\$?[1-9][0-9]{0,6}|[0-9]+(?:\.[0-9]+)?|SUM|[()+*/,\-:])', re.I)
 ADDRESS = re.compile(r'[A-Z]{1,4}[1-9][0-9]{0,6}')
@@ -144,6 +144,8 @@ class Expression:
         try:
             with localcontext() as context:
                 context.prec = 512
+                # Decimal copies the caller's signal flags into each local context.
+                context.clear_flags()
                 result = visit(self.tree)
                 if context.flags[Inexact]:
                     raise AnalysisError('FORMULA_PRECISION_LIMIT', '公式计算超出精确数值支持范围。')
@@ -169,6 +171,15 @@ def expand_range(start, end):
     return [column(c) + str(r) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)]
 
 
+def reference_candidates(structure, address, by_address, by_key):
+    """Mixed-scenario formulas bind their original addresses within one captured material."""
+    bindings = ((structure or {}).get('scenarioSource') or {}).get('referenceKeys')
+    if bindings is None:
+        return by_address.get(address, [])
+    key = bindings.get(address)
+    return [by_key[key]] if key is not None and key in by_key else []
+
+
 def trace_formula(facts, target_ref):
     known = {f['factId']: f for f in facts}
     if target_ref not in known:
@@ -176,6 +187,7 @@ def trace_formula(facts, target_ref):
     target = known[target_ref]
     from .identity import same_form_observation
     same_table = [fact for fact in facts if same_form_observation(fact, target)]
+    by_key = {fact['cellKey']: fact for fact in same_table if fact.get('cellKey')}
     addresses = {}
     for fact in same_table:
         if fact.get('cellAddress'):
@@ -214,8 +226,13 @@ def trace_formula(facts, target_ref):
                 'localCheck': {'status': 'BLOCKED', 'value': None, 'difference': None},
                 'propagatedDifference': None, 'differenceOriginRefs': []}
         nodes.append(node)
+        scenario_source = (fact.get('formulaStructure') or {}).get('scenarioSource')
+        if scenario_source:
+            node['scenarioSource'] = scenario_source
         if arithmetic_policy == BUDGET_FORMULA:
             node['arithmeticPolicy'] = arithmetic_policy
+            if fact.get('formulaArithmetic') == BUDGET_FORMULA and default_yuan_operand(fact, target):
+                node['calculationUnit'] = {'unit': '元', 'basis': 'BUDGET_AMOUNT_DEFAULT', 'basisFactRef': target_ref}
             try:
                 node['effectiveSourceValue'] = decimal_text(source_value(fact))
             except AnalysisError:
@@ -246,7 +263,7 @@ def trace_formula(facts, target_ref):
                 raise
             missing = False
             for address in dict.fromkeys(expression.references):
-                candidates = addresses.get(address, [])
+                candidates = reference_candidates(fact.get('formulaStructure'), address, addresses, by_key)
                 dependency = {'address': address, 'factRef': candidates[0]['factId'] if len(candidates) == 1 else None}
                 node['dependencies'].append(dependency)
                 if len(candidates) != 1:
@@ -270,9 +287,12 @@ def trace_formula(facts, target_ref):
                             null_refs.append(child['factId'])
                     if null_refs:
                         # 输入 null 不能掩盖目标自身的冲突或显示精度问题。
-                        if fact.get('valueState') != 'NO_VALUE' or fact.get('precision') == 'display_only':
+                        try:
                             source_value(fact)
-                        raise AnalysisError('FORMULA_SOURCE_VALUE_MISSING', '必要输入已读取为空，但该来源未声明空值运算规则。',
+                        except AnalysisError as exc:
+                            if exc.code != 'FORMULA_SOURCE_VALUE_MISSING':
+                                raise
+                        raise AnalysisError('FORMULA_SOURCE_VALUE_MISSING', '已查完直接输入，来源缺少可用于本层复算的金额。',
                                             {'factRefs': null_refs})
                     zero_divisions = []
                     local_result = expression.evaluate(local_values.__getitem__, arithmetic_policy=arithmetic_policy,
@@ -377,8 +397,10 @@ def trace_formula(facts, target_ref):
         }
         if null_boundary:
             recovery.update(nextAction='EXPLAIN_SOURCE_NULL',
-                            hint='必要依赖均已读取，但该来源未声明空值运算规则。保留原值和公式结构说明限制，不自行补零，不重复取数。')
+                            hint='所需依赖均已读取。请保留原值和构成关系，并说明哪些金额缺失、影响哪些计算。')
     return {'targetFactRef': target_ref, 'status': state, 'structureComplete': structure_complete,
+            **({'scenarioFormula': target['formulaStructure']['scenarioSource']}
+               if (target.get('formulaStructure') or {}).get('scenarioSource') else {}),
             'arithmeticPolicy': arithmetic_policy,
             'nullAsZeroRefs': [n['factRef'] for n in nodes if n.get('effectiveSourceValue') == '0'
                               and n.get('valueState') == 'NO_VALUE'],

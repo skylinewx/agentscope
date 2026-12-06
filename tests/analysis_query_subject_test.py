@@ -11,6 +11,51 @@ from analysis_extension.turn_completion import TurnCompletion, query_evidence, r
 
 
 class QuerySubjectTests(FollowupScopeTest):
+    def test_adopted_form_cell_and_batch_both_define_the_primary_scope(self):
+        root, operand = self.formula_subject()
+        root.update(stepId='form', cellKey='26:5')
+        root['dimensions']['MD_ORG'] = 'outside-batch'
+        selected = {'captureRef': self.ref, 'stepId': 'form', 'observationId': root['observationId'], 'cellKeys': ['26:5']}
+        self.turn.state.update(adoptedInputs=[{'role': 'PRIMARY', 'selection': s} for s in (self.selection, selected)],
+                               inheritedScope={}, selectedResultScope={'inputSetVersion': 'paired-inputs'})
+        facts = [self.facts(self.ref)[0], root, operand]
+        validate_primary(self.turn, {'facts': facts})
+        for changed in ({'cellKey': '30:5'}, {'stepId': 'another'}, {'observationId': 'another'}):
+            with self.subTest(changed=changed), self.assertRaises(AnalysisError) as mismatch:
+                validate_primary(self.turn, {'facts': [{**root, **changed}]})
+            self.assertEqual(mismatch.exception.code, 'FOLLOWUP_SCOPE_MISMATCH')
+            self.assertEqual(mismatch.exception.details['inputSetVersion'], 'paired-inputs')
+
+    def test_returned_form_cells_keep_their_identity_and_supporting_grids_stay_out_of_the_subject(self):
+        from types import SimpleNamespace
+        from analysis_fixtures import fixture
+        from analysis_extension.query_subject import form_candidates
+        capture, _, _ = fixture(('100', '80'))
+        capture['captureRef'] = 'capture-test'
+        receipt = json.loads(capture['response']['content'][0]['text'])
+        required, supporting = (s['formResults'][0] for s in receipt['data']['stepResults'] if s.get('formResults'))
+        required['page']['cells'].append({**required['page']['cells'][0], 'key': '2:2', 'column': 2})
+        required['page']['totalColumns'] = 3
+        for form in (required, supporting):
+            form['formulaGraph'] = {'targetKeys': ['2:1'], 'complete': True}
+        origins = [{'originId': name, 'sourceType': 'FORM_RUNTIME', 'stepId': step,
+                    'runtime': {'observationId': oid, 'cell': cell}} for name, step, oid, cell in
+                   [('first', 'form-0', 'observation-0', '2:1'), ('second', 'form-0', 'observation-0', '2:2'),
+                    ('support', 'form-1', 'observation-1', '2:1')]]
+        receipt['data'].update(purpose='PREPARE_MATERIALS', origins=origins, resultSets=[
+            {'rows': [{'originRefs': ['first'], 'measureCode': 'amount', 'valueState': 'PRESENT'},
+                      {'originRefs': ['second'], 'measureCode': 'amount', 'valueState': 'NULL'}]}])
+        choice, = form_candidates(capture, receipt)
+        self.assertEqual(choice['cellKeys'], ['2:1', '2:2'])
+        self.assertTrue(choice['includeFormulaDependencies'])
+        turn = SimpleNamespace(state={})
+        freeze_subject(turn, [choice], [{'candidateRef': choice['candidateRef'], 'rowIndices': [1]}])
+        selected, = turn.state['queryAnswerSubject']['selections']
+        self.assertEqual((selected['observationId'], selected['cellKeys']), ('observation-0', ['2:2']))
+        self.assertNotIn('rowIndices', selected)
+        required['disposition'] = 'FAILED'
+        self.assertEqual(list(form_candidates(capture, receipt)), [])
+
     def test_successful_batch_in_partial_receipt_remains_an_answer_subject(self):
         receipt = deepcopy(self.receipt)
         receipt['status'] = 'PARTIAL'

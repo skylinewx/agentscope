@@ -16,10 +16,24 @@ def current_turn_input(state, model_input, budget_tools=None):
     start = next((i for i, msg in enumerate(messages) if msg.role == 'user' and msg.id in user_ids), None)
     if start is not None:
         messages = [msg for msg in messages[:start] if msg.role == 'system'] + messages[start:]
+        from .result_coverage import preceding_failed_requests
+        if prior := preceding_failed_requests(state):
+            from agentscope.message import SystemMsg
+            at = next(i for i, msg in enumerate(messages) if msg.role == 'user')
+            note = ('下列历史请求有工具失败记录，缺少可引用的取数范围。仅用于理解提问：继续同一事项时，'
+                    '沿用原话明确的表、费用项目和时期；本轮明确变更时以本轮为准。'
+                    '金额、排名和明细仍需要成功的取数回执。\n' + encode(prior))
+            messages = [*messages[:at], SystemMsg('budget-prior-requests', note), *messages[at:]]
     # If the active turn itself has been compressed, the runtime summary and
     # retained tool pairs are its recovery material.
     tools = model_input['tools']
     if not state.get('mode'):
+        from .result_coverage import context_material
+        history = context_material(state)
+        if history and start is not None:
+            from agentscope.message import SystemMsg
+            at = next(i for i, msg in enumerate(messages) if msg.role == 'user' and msg.id in user_ids)
+            messages = [*messages[:at], SystemMsg('budget-source-directory', '历史原查询回执的实际覆盖。结果内选定成员以引用的范围为准。\n' + history), *messages[at:]]
         declare = [tool for tool in tools if tool.get('function', tool).get('name') == 'AnalysisTask']
         if declare:
             tools = declare

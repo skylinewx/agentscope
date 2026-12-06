@@ -176,6 +176,20 @@ class ClassifyErrorTest(unittest.TestCase):
             "中文输出".encode("ascii")
         self.assertEqual(_classify_type(caught.exception), ErrorType.UNKNOWN)
 
+    def test_storage_tool_setup_and_provider_failures_keep_their_origin(self) -> None:
+        from redis.exceptions import TimeoutError as RedisTimeout
+        from agentscope.app.storage._errors import StorageTemporarilyUnavailable
+        for exc in (RedisTimeout(), StorageTemporarilyUnavailable('get_agent')):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertEqual(_classify_error(exc).type, ErrorType.STORAGE_UNAVAILABLE)
+                self.assertEqual(_classify_setup_error(exc, stage='TOOLS').type, ErrorType.STORAGE_UNAVAILABLE)
+        setup = _classify_setup_error(httpx.ConnectTimeout('private address'), stage='TOOLS')
+        self.assertEqual(setup.type, ErrorType.SETUP)
+        self.assertEqual(setup.diagnostics['setupStage'], 'TOOLS')
+        self.assertNotIn('private address', setup.message)
+        self.assertEqual(_classify_setup_error(httpx.ConnectTimeout(''), stage='MODEL').type, ErrorType.CONNECTION)
+        self.assertEqual(_classify_setup_error(_StatusError(403), stage='TOOLS').type, ErrorType.PERMISSION)
+
     def test_classify_error_returns_generic_message(self) -> None:
         """The ErrorInfo carries the generic per-type message, never the
         raw exception text."""

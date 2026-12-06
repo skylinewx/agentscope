@@ -52,6 +52,55 @@ class ComputationReviewTests(TestCase):
 
 
 class ComputationReviewIntegrationTests(PresentationCase):
+    async def test_new_calculation_and_late_registration_keep_the_request_that_authorized_the_run(self):
+        from agentscope.message import UserMsg
+        from agentscope.state import AgentState
+        from analysis_extension.computation_review import calculation_material
+        from analysis_extension.models import AnalysisError
+        from analysis_extension.turn_completion import TurnCompletion, current_turn
+        from analysis_fixtures import OWNER, saved_fixture
+
+        def begin(request):
+            state = current_turn(AgentState(), UserMsg('user', request))
+            state['mode'] = 'ANALYSIS'
+            self.service.turn = TurnCompletion(self.service, state)
+            return state
+
+        original = '按上一年各月实际占比分配年度额度'
+        second = '同一额度再按等额分配，保留第一版用于比较'
+        begin(original)
+        capture, selectors, scope = saved_fixture(self.store, ('120',))
+        first = await self.service.build([capture], selectors, scope, [], 'original')
+        base = self.store.get_analysis(OWNER, first['analysisRef'])
+        state = begin(second)
+        state.update(businessContexts=[{'contextRef': 'previous', 'request': original}],
+                     selectedContextRefs=['previous'])
+        program = ('result=[{"name":"month","label":"每月额度","value":D(inputs[0]["value"])/12,'
+                   '"unit":"元","inputRefs":[inputs[0]["ref"]]}]')
+        args = dict(analysisRef=base['analysisRef'], inputRefs=[base['facts'][0]['factId']],
+                    code=program, purpose='计算每月等额额度')
+        task = {'taskId':'monthly', 'kind':'COMPUTATION', 'title':'分月', 'operator':'PYTHON'}
+        with self.assertRaises(AnalysisError) as caught:
+            await self.service.python(**args, requestKey='pending', workPlan=[{**task, 'refs':['missing']}])
+        self.assertEqual(caught.exception.code, 'INVALID_WORK_REF')
+        run_ref = caught.exception.details['pythonRunRef']
+        saved = self.store.get_python_run(OWNER, run_ref)
+        self.assertEqual(saved['registrationContext']['computationIntent']['userRequest'], second)
+        self.assertEqual(saved['outputs'][0]['value'], '10')
+        begin('继续登记刚才已完成的计算')
+        recovered = await self.service.python(registerRunRef=run_ref, requestKey='ready',
+                                              workPlan=[{**task, 'refs':['month']}])
+        artifact = self.store.get_analysis(OWNER, recovered['analysisRef'])
+        self.assertEqual(artifact['completionContext']['userRequest'], second)
+        self.assertEqual(artifact['completionContext']['selectedContextRequests'],
+                         [{'contextRef':'previous','request':original}])
+        self.assertEqual(artifact['pythonRuns'][-1]['runRef'], run_ref)
+        self.assertNotIn('registrationContext', artifact['pythonRuns'][-1])
+        material = {'computationIntent':artifact['computationIntent'], 'userRequest':'只复核原报告'}
+        self.assertEqual(calculation_material(material, 'key')['userRequest'], second)
+        self.assertEqual(self.store.get_analysis(OWNER, base['analysisRef']), base)
+        self.assertEqual(base['computationIntent']['userRequest'], original)
+
     async def test_large_material_preparation_does_not_block_session_checkpoint_loop(self):
         import asyncio
         import json

@@ -12,6 +12,59 @@ from analysis_extension.turn_completion import TurnCompletion
 
 
 class BudgetPreparationTests(PresentationCase):
+    def test_reselecting_one_month_replaces_only_generated_composition_checks(self):
+        from analysis_extension.prepared_inputs import scoped_preparation_base
+
+        original = {'objectiveRef': 'by-month', 'capability': 'DATA_COMPOSITION',
+                    'sourceRef': 'actual', 'role': 'PRIMARY', 'factRefs': ['a1', 'a2']}
+        chosen = {**original, 'dataPeriod': '2026年2月', 'factRefs': ['a2']}
+        counterpart = {**chosen, 'objectiveRef': 'budget-detail', 'sourceRef': 'budget', 'factRefs': ['b2']}
+        generated = {'taskId': 'prepared_formulas', 'operator': 'FORMULA_CHECK',
+                     'targetRefs': ['root-a1', 'root-a2']}
+        explicit = {'taskId': 'requested', 'operator': 'FORMULA_CHECK', 'targetRefs': ['root-a1']}
+        base = {'computationIntent': {'objectives': [original]}, 'facts': [],
+                'plan': {'preparedWorkIds': ['prepared_formulas', 'prepared_values'],
+                         'workPlan': [generated, {'taskId': 'prepared_values'}, explicit],
+                         'preparedOperationIds': ['old', 'keep'],
+                         'operations': [{'id': name, 'operator': 'FORMULA_CHECK', 'inputRefs': [ref]}
+                                        for name, ref in [('old', 'root-a1'), ('keep', 'root-a2')]]}}
+        roots = {'root-a2', 'root-b2'}
+        refreshed = scoped_preparation_base(base, roots, [], {}, [chosen, counterpart])
+        self.assertEqual(refreshed['plan']['workPlan'], [explicit])
+        self.assertEqual(refreshed['supersededPreparedChecks'], {'old'})
+        marked = {**base, 'workRefs': [{'taskId': 'prepared_values'}]}
+        self.assertIn({'taskId': 'prepared_values'}, scoped_preparation_base(
+            marked, roots, [], {}, [chosen, counterpart])['plan']['workPlan'])
+        self.assertIs(scoped_preparation_base(base, roots, [generated], {}, [chosen, counterpart]), base)
+
+        for changes in (None, [], [{**chosen, 'sourceRef': 'different-source'}],
+                        [{**chosen, 'role': 'REFERENCE'}], [{**chosen, 'factRefs': ['a3']}],
+                        [{**chosen, 'factRefs': []}], [counterpart]):
+            with self.subTest(changes=changes):
+                self.assertIs(scoped_preparation_base(base, roots, [], {}, changes), base)
+        selected_before = {**base, 'computationIntent': {'objectives': [{**original, 'dataPeriod': '2026年1月'}]}}
+        self.assertIs(scoped_preparation_base(selected_before, roots, [], {}, [chosen]), selected_before)
+
+    def test_investigation_can_select_months_after_comparing_its_frozen_input_groups(self):
+        from analysis_extension.prepared_inputs import _composition_rows_refined
+
+        group = {'sourceRef': 'observed', 'inputRef': 'in1', 'role': 'PRIMARY',
+                 'complete': True, 'factRefs': ['january', 'february'], 'formulaFactRefs': ['root1']}
+        reference = {**group, 'sourceRef': 'planned', 'inputRef': 'in2', 'role': 'REFERENCE',
+                     'factRefs': ['budget1', 'budget2'], 'formulaFactRefs': []}
+        base = {'scope': {'inputGroups': [group, reference]}}
+        chosen = {'capability': 'DATA_COMPOSITION', 'objectiveRef': 'detail', 'sourceRef': 'observed',
+                  'role': 'PRIMARY', 'dataPeriod': '2027年2月', 'factRefs': ['february']}
+        budget = {**chosen, 'objectiveRef': 'budget-detail', 'sourceRef': 'planned',
+                  'role': 'REFERENCE', 'factRefs': ['budget2']}
+        self.assertTrue(_composition_rows_refined(base, [chosen, budget]))
+        for goals in ([budget], [{**chosen, 'sourceRef': 'other'}], [{**chosen, 'role': 'REFERENCE'}],
+                      [{**chosen, 'factRefs': ['budget2']}], [{**chosen, 'dataPeriod': None}]):
+            with self.subTest(goals=goals):
+                self.assertFalse(_composition_rows_refined(base, goals))
+        self.assertFalse(_composition_rows_refined({'scope': {'inputGroups': [group, group]}}, [chosen]))
+        self.assertFalse(_composition_rows_refined({'scope': {'inputGroups': [{**group, 'complete': False}]}}, [chosen]))
+
     async def test_formula_evidence_does_not_expand_adopted_population_statistics(self):
         from analysis_extension.source_views import register
         capture, selection, _, receipt = self.source(False)

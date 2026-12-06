@@ -16,6 +16,12 @@ from .execution_resources import PYTHON_DEFAULT_TIMEOUT_SECONDS, PYTHON_MAX_TIME
 from .python_products import bind_single_grid, load_files, products, deliver_files
 
 
+def input_with_receipt(record, source):
+    """Join the stored source of this exact input without changing its calculation identity."""
+    keys = ('pythonRunRef', 'captureRef', 'captureRefs', 'sourceContextId', 'taskName', 'formName', 'cellKey')
+    return {**deepcopy(record), **{key: deepcopy(source[key]) for key in keys if key in source}}
+
+
 def input_record(ref, value, facts=None):
     """执行与复用使用同一输入投影，补核验引用不应使未改变的数据重新计算。"""
     record = {'ref': ref, **{key: deepcopy(value[key]) for key in
@@ -81,13 +87,16 @@ async def execute_python(code, inputs, timeout_seconds, *, execution_context=Non
 
 def validate_python_work_plan(work_plan, operations, base=None):
     """在构建或执行前指出脚本产物与原生算子混用，避免生成报告后才发现待办无法完成。"""
+    from .completion import validate_source_task_fields
     known = {value['derivedId'] for value in (base or {}).get('derivedValues', [])}
     known.update(reference for operation in operations
                  if isinstance(operation, dict) and isinstance(operation.get('id'), str)
                  for reference in (operation['id'], 'derived_' + operation['id']))
     for task in work_plan or []:
-        if (not isinstance(task, dict) or task.get('kind') != 'COMPUTATION'
-                or task.get('operator') in (None, 'PYTHON')):
+        if not isinstance(task, dict):
+            continue
+        validate_source_task_fields(task)
+        if task.get('kind') != 'COMPUTATION' or task.get('operator') in (None, 'PYTHON'):
             continue
         if not isinstance(task.get('refs', []), list):
             continue
@@ -103,12 +112,13 @@ def validate_python_work_plan(work_plan, operations, base=None):
 async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef=None, inputRefs=None, timeoutSeconds=PYTHON_DEFAULT_TIMEOUT_SECONDS,
                   captureRefs=None, selections=None, scope=None, fileInputs=None, gridInputs=None, workPlan=None,
                   answerOutputs=None, operations=None, fallbackReason=None, supersedesRunRefs=None, retryOfRunRef=None,
-                  inputSetRef=None, dimensionFilter=None, filterInputRef=None, registerRunRef=None):
+                  inputSetRef=None, dimensionFilter=None, filterInputRef=None, registerRunRef=None, allocation=None, monthlyPlan=None,
+                  _recover_missing_history=True):
     await service.authorize()
     if registerRunRef is not None:
         if any(arg is not None for arg in (code, purpose, fallbackReason, analysisRef, inputRefs, captureRefs,
                                            selections, scope, fileInputs, gridInputs, operations, retryOfRunRef,
-                                           supersedesRunRefs, inputSetRef, dimensionFilter, filterInputRef)):
+                                           supersedesRunRefs, inputSetRef, dimensionFilter, filterInputRef, allocation, monthlyPlan)):
             raise AnalysisError('PYTHON_REGISTRATION', '登记已完成运行只提交 registerRunRef、requestKey、workPlan 和需要的 answerOutputs。')
         execution = service.store.get_python_run(service.owner, registerRunRef)
         if execution.get('status') != 'COMPLETED' or not execution.get('registrationError') or not execution.get('sourceAnalysisRef'):
@@ -121,10 +131,21 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
         if any(not isinstance(t, dict) or not isinstance(t.get('taskId'), str) for t in workPlan):
             raise AnalysisError('INVALID_WORK_PLAN', '每个工作项需要 taskId。')
         actual = {t['taskId']: t for t in workPlan}
+        from .completion import formula_correction
+        from .plan_revisions import effective_tasks
+        committed = {t['taskId']: t for t in effective_tasks(base)}
         for task_id, previous in expected.items():
+            prior = committed.get(task_id)
+            if prior and prior['kind'] != previous.get('kind') and formula_correction(base, prior, previous) is None:
+                # Older runs could execute before a conflicting edit to a source task was rejected.
+                # continue_plan carries the committed task forward and validates any explicit revision.
+                continue
             updated = actual.get(task_id, {})
-            if (not updated or any(previous.get(k) != updated.get(k) for k in ('kind', 'operator', 'objectiveRef', 'requiredEvidence'))
-                    or not set(previous.get('targetRefs', [])) <= set(updated.get('targetRefs', []))):
+            # Historical runs may have an inadmissible calculation method on a source task.
+            # Its business identity still applies. Only genuine computation tasks own methods and targetRefs.
+            if (not updated or any(previous.get(k) != updated.get(k) for k in ('kind', 'objectiveRef', 'requiredEvidence'))
+                    or previous.get('kind') == 'COMPUTATION' and (previous.get('operator') != updated.get('operator')
+                        or not set(previous.get('targetRefs', [])) <= set(updated.get('targetRefs', [])))):
                 raise AnalysisError('PYTHON_REGISTRATION', '仅修正结果绑定时须保留原工作项和目标。', {'taskId': task_id})
         seed = {'registerRunRef': registerRunRef, 'workPlan': workPlan, 'answerOutputs': answerOutputs}
         return register_outputs(service, base, execution, workPlan, answerOutputs, seed, 'register-python:' + requestKey)
@@ -167,7 +188,9 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
         gridInputs = [{'captureRef': item['captureRef'], 'fileRef': item['ref']}
                       for item in prepared['files'] if item.get('kind') == 'GRID_FILE'] or None
     from .code_decisions import decision, log_decision
-    capability_decision = decision(fallbackReason, purpose, code)
+    if monthlyPlan is not None and (code is not None or allocation is not None):
+        raise AnalysisError('ALLOCATION_EVIDENCE', 'monthlyPlan 根据选定分项与历史生成计划，定制脚本使用 code 和 allocation。')
+    capability_decision = decision(fallbackReason, purpose, code) if monthlyPlan is None else None
     if type(timeoutSeconds) is not int or not 1 <= timeoutSeconds <= PYTHON_MAX_TIMEOUT_SECONDS:
         raise AnalysisError('PYTHON_TIMEOUT_LIMIT', f'执行时间限定为 1—{PYTHON_MAX_TIMEOUT_SECONDS} 秒。')
     retry = None
@@ -191,6 +214,8 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
         inputSetRef = retry.get('inputSetRef')
         dimensionFilter = retry.get('dimensionFilter')
         filterInputRef = retry.get('filterInputRef')
+        if allocation is None and monthlyPlan is None:
+            allocation = deepcopy(retry.get('allocation'))
         if inputSetRef:
             from .prepared_inputs import task_basis
             prepared = service.store.get_input_set(service.owner, inputSetRef)
@@ -251,16 +276,16 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
         from .protocol import validate_artifact
         validate_artifact(base)
         validate_analysis(service, base)
+        if workPlan:
+            from .completion import continue_plan
+            continue_plan(base, base['plan']['scope'], workPlan)
     if service.turn is not None and base is not None:
         from .grouping_policy import grouping_issues
         issues = grouping_issues(service.turn, base)
         if issues:
             raise AnalysisError('GROUPING_RESULT_REQUIRED', issues[0]['message'], {'issues': issues})
     known = {item.get('factId', item.get('derivedId')): item for item in base['facts'] + base['derivedValues']} if base else {}
-    def usable_input(value):
-        return (value.get('calculationValidation', 'PASS') == 'PASS'
-                and value.get('precision') != 'display_only'
-                and value.get('valueState') in ('PRESENT', 'NO_VALUE', 'NOT_APPLICABLE'))
+    from .prepared_inputs import usable_input
 
     excluded_operations = []
     if inputRefs is None:
@@ -355,10 +380,89 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
                        for ref in supersedesRunRefs)):
             raise AnalysisError('INVALID_SUPERSEDED_RUN', '替代声明须明确引用本分析或同一冻结输入集中的旧执行；不能跨分析替换。')
         superseded_runs = [previous_runs[ref] for ref in dict.fromkeys(supersedesRunRefs)]
+    state = service.turn.state if service.turn else {}
+    from .allocation_evidence import allocation_operand_window
+    window = allocation_operand_window(state, monthlyPlan or allocation, inputs, state.get('allocationHistory'))
+    if window and base and (allocation is not None or monthlyPlan is not None):
+        from .allocation_material import component_quota_window
+        from .empty_sources import allocation_empty_reads
+        window = component_quota_window(base, window, state.get('queryIntent'))
+        empty = allocation_empty_reads(service, base)
+        if empty:
+            window = {**window, 'emptyHistoryReads': empty}
+    if window and (monthlyPlan is not None or allocation is not None):
+        from .allocation_evidence import requested_allocation_places
+        window = {**window, 'requestedPlaces': requested_allocation_places(state.get('request', ''))}
+    if not window and (monthlyPlan is not None or allocation is not None):
+        raise AnalysisError('ALLOCATION_PERIOD', '先在本轮 AnalysisTask 声明用户给定的历史期间 historyPeriod，再核对月度计划。')
+    from .monthly_plan import bind_plan_coordinates
+    if monthlyPlan is not None:
+        from .monthly_plan import compile_plan
+        spec = bind_plan_coordinates(monthlyPlan, inputs, base)
+        try:
+            allocation, code = compile_plan(spec, window, inputs)
+        except AnalysisError as error:
+            missing_quotas = (error.details or {}).get('requiredInput') == 'ANNUAL_QUOTAS'
+            if (not missing_quotas and window.get('requestedMembers') and error.code in ('UNKNOWN_FILTER_MEMBER', 'ALLOCATION_EVIDENCE')):
+                from .allocation_evidence import annual_member_names, missing_quota_members
+                from .monthly_plan import annual_period
+                period = annual_period(spec.get('annualPeriod'), inputs)
+                annual_rows = [r for r in inputs if (r.get('dimensions') or {}).get('DATATIME') == period
+                               and (r.get('dimensions') or {}).get('MD_SCENE') == spec.get('annualScenario')
+                               and r.get('valueState') == 'PRESENT']
+                missing_quotas = bool(missing_quota_members(window, annual_member_names(annual_rows, spec['memberDimension'])))
+            if missing_quotas and base:
+                from .allocation_material import annual_component_request, revision_quota_inputs
+                from .query_contract import model_arguments
+                recovered = await revision_quota_inputs(service, spec, window)
+                if recovered:
+                    raise AnalysisError('ALLOCATION_INPUTS_AVAILABLE', '上一版已核实各分项的年度额度。请采用这些额度和本轮读取的历史实际，再按选定规则编制。',
+                                        {**recovered, 'requiresSourceQuery': False, 'nextTool': 'AnalysisTask',
+                                         'declare': {'mode':'ANALYSIS','goal':state.get('goal') or state['request'],
+                                                     'subjectSources':recovered['subjectSources']}}) from error
+                if retry := annual_component_request(base, window, state.get('queryIntent')):
+                    raise AnalysisError('ALLOCATION_EVIDENCE', '当前输入缺少所需分项的年度额度，可直接按原表、机构和年度查询。',
+                                        {**(error.details or {}), 'requiredInput': 'ANNUAL_QUOTAS', 'budgetQuery': model_arguments(retry)}) from error
+            if _recover_missing_history and error.code == 'ALLOCATION_EVIDENCE' and (error.details or {}).get('missingPeriods'):
+                from .allocation_material import recover_history
+                observed = [input_with_receipt(row, known[row['ref']]) for row in inputs]
+                recovered = await recover_history(service, spec, window, observed)
+                if recovered:
+                    if window.get('requiredMethod') == 'HISTORY_SHARE' and not workPlan and not supersedesRunRefs:
+                        from .allocation_material import calculate_observed_plan
+                        result = await calculate_observed_plan(service, recovered, spec)
+                        result['allocationCorrection'] = {'method': 'HISTORY_SHARE', 'actualCount': recovered['actualCount'],
+                                                          'inputReason': '补齐所选分项各自的历史回执'}
+                        return result
+                    raise AnalysisError('ALLOCATION_INPUTS_AVAILABLE', '原输入缺少历史月份。已按分项的业务坐标取得本轮实际。请明确采用这组来源后重算。',
+                        {**recovered, 'requiresSourceQuery': False, 'nextTool': 'AnalysisTask',
+                         'declare': {'mode':'ANALYSIS','goal':state.get('goal') or state['request'],
+                                     'subjectSources': recovered['subjectSources']},
+                         'next': '采用上述完整 subjectSources。随后按本次 monthlyPlan 在新输入上计算，原冻结输入仍可独立复核。'}) from error
+            raise
+        capability_decision = decision('按已选历史及固定规则逐项分配年度额度', purpose, code)
+    elif allocation is not None:
+        allocation = bind_plan_coordinates(allocation, inputs, base)
+    if allocation and not allocation.get('baseline'):
+        from .allocation_evidence import referenced_history_plan
+        previous = referenced_history_plan(service, allocation, inputs)
+        if previous:
+            allocation = {**allocation, 'baseline': previous}
     from .execution_environment import image_fingerprint
     request = {'numericPolicyVersion': NUMERIC_POLICY, 'runtimeVersion': image_fingerprint(),
                'python': {'analysisRef': analysisRef, 'inputRefs': inputRefs, 'code': code,
                          'purpose': purpose, 'timeoutSeconds': timeoutSeconds}, 'inputDigest': digest(inputs)}
+    registration_context = (retry or {}).get('registrationContext')
+    if registration_context is None and base and service.turn is not None and service.turn.state.get('request'):
+        from .completion_issues import calculation_context
+        current = calculation_context(service.turn, base)
+        if (any(base.get(field) != value for field, value in current.items())
+                or ('objectiveCoverage' in base and 'objectiveCoverage' not in current)):
+            registration_context = current
+    if registration_context:
+        request['python']['computationContextDigest'] = digest(registration_context)
+    if allocation is not None:
+        request['python']['allocation'] = {'basis': deepcopy(allocation), 'window': window}
     if retryOfRunRef:
         request['python']['retryOfRunRef'] = retryOfRunRef
     if inputSetRef:
@@ -403,9 +507,11 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
     saved_files = [{key: value for key, value in item.items() if key != '_path'} for item in files]
     execution = {'runRef': run_ref, 'code': code, 'purpose': purpose, 'inputRefs': inputRefs,
                  'inputSetRef': inputSetRef,
+                 **({'registrationContext': deepcopy(registration_context)} if registration_context else {}),
                  **({'dimensionFilter': deepcopy(dimensionFilter)} if dimensionFilter is not None else {}),
                  **({'filterInputRef': filterInputRef} if filterInputRef is not None else {}),
                  'supersedesRunRefs': list(dict.fromkeys(supersedesRunRefs or [])),
+                 **({'allocation': deepcopy(allocation)} if allocation is not None else {}),
                  'capabilityDecision': capability_decision,
                  'excludedOperationInputs': excluded_operations,
                  'inputDigest': digest(inputs), 'startedAt': now(), 'timeoutSeconds': timeoutSeconds,
@@ -415,9 +521,8 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
                  'executionDeadline': time() + policy.queue_seconds + 2 * policy.prepare_seconds
                     + timeoutSeconds + 3 * policy.cleanup_seconds + 60,
                  # 来源凭据单独冻结，不参与计算输入摘要；补充同值来源不会使旧计算失效。
-                 'inputRecords': [{**deepcopy(value), **{key: deepcopy(known[value['ref']][key]) for key in
-                    ('pythonRunRef', 'captureRef', 'captureRefs', 'sourceContextId', 'taskName', 'formName', 'cellKey')
-                    if key in known[value['ref']]}} for value in inputs if value['ref'] not in {item['ref'] for item in files}],
+                 'inputRecords': [input_with_receipt(value, known[value['ref']]) for value in inputs
+                                  if value['ref'] not in {item['ref'] for item in files}],
                  'businessValidation': 'NOT_REVIEWED', 'runtime': 'ISOLATED_PYTHON'}
     from .computation_replacement import replacement_changes
     execution['replacementChanges'] = [replacement_changes(prior, execution) for prior in superseded_runs]
@@ -437,6 +542,16 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
         if positions:
             execution['singleGridSourceBinding'] = {'ref': inputs[0]['ref'], 'outputIndices': positions}
         values = products(outputs, known, inputRefs, base['scope']['scopeId'] if base else run_ref, run_ref)
+        if allocation is not None:
+            from .allocation_evidence import verify_allocation
+            proof = verify_allocation(allocation, window, inputs, values)
+            for value in values:
+                if value['derivedId'] == 'derived_' + run_ref + '_' + allocation['output']:
+                    if previous := allocation.get('baseline'):
+                        from .allocation_evidence import compare_allocation
+                        prior = service.store.get_analysis(service.owner, previous['analysisRef'])
+                        proof['comparison'] = compare_allocation(proof, value, prior, previous['outputRef'])
+                    value['allocationEvidence'] = proof
         for value in values:
             value['reviewInputRefs'] = list(inputRefs)
         deliver_files(service, values)
@@ -464,7 +579,15 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
         if isinstance(error, AnalysisError):
             error.details = {**(error.details or {}), 'pythonRunRef': run_ref,
                              'nextRead': {'section': 'python', 'pythonRunRef': run_ref}}
-            error.details.update(requiresSourceQuery=False, retryInput={'retryOfRunRef': run_ref})
+            if not error.details.setdefault('requiresSourceQuery', False):
+                error.details['retryInput'] = {'retryOfRunRef': run_ref}
+            if error.code == 'ALLOCATION_EVIDENCE' and not error.details['requiresSourceQuery'] and allocation and monthlyPlan is None:
+                from .monthly_plan import history_retry_plan
+                plan = history_retry_plan(allocation, window, inputs)
+                if plan:
+                    error.details['recovery'] = {'tool': 'AnalysisPython', 'retryOfRunRef': run_ref,
+                                                 'requestKey': 'monthly-plan-' + run_ref, 'purpose': purpose,
+                                                 'monthlyPlan': plan, 'answerOutputs': ['monthly_plan']}
             if analysisRef:
                 error.details['analysisRef'] = analysisRef
         raise
@@ -510,13 +633,17 @@ def register_outputs(service, base, saved, workPlan, answerOutputs, request, key
     values = execution['outputs']
     grids = [v for v in execution.get('fileInputs', []) if v.get('kind') == 'GRID_FILE']
     artifact = deepcopy(base)
+    if context := execution.get('registrationContext'):
+        artifact.pop('objectiveCoverage', None)
+        artifact.update(deepcopy(context))
     artifact['captureRefs'] = list(dict.fromkeys([*artifact['captureRefs'], *[value['captureRef'] for value in grids]]))
     artifact['derivedValues'] += values
     existing_runs = {run['runRef']: run for run in artifact.get('pythonRuns', [])}
     for ref in execution.get('supersedesRunRefs', []):
         if ref not in existing_runs:
             existing_runs[ref] = service.store.get_python_run(service.owner, ref)
-    artifact['pythonRuns'] = [*existing_runs.values(), execution]
+    artifact['pythonRuns'] = [{k: v for k, v in run.items() if k != 'registrationContext'}
+                              for run in [*existing_runs.values(), execution]]
     artifact.update(claims=[], viewPlan=[], findings=[], actions=[], baseAnalysisRef=analysisRef)
     for field in ('freeDocument', 'delivery'):
         artifact.pop(field, None)
@@ -548,7 +675,7 @@ def register_outputs(service, base, saved, workPlan, answerOutputs, request, key
         artifact = service.store.build(service.owner, request, artifact, key, analysisRef)
     except AnalysisError as error:
         execution['registrationError'] = error.as_dict()
-        execution['registrationPlan'] = deepcopy(workPlan or [])
+        execution['registrationPlan'] = deepcopy(saved.get('registrationPlan', workPlan or []))
         service.store.save_python_run(service.owner, run_ref, execution)
         error.details = {**(error.details or {}), 'pythonRunRef': run_ref, 'executionStatus': 'COMPLETED',
                          'registrationStatus': 'FAILED', 'requiresSourceQuery': False,

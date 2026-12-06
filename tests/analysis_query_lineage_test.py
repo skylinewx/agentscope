@@ -208,6 +208,30 @@ class QueryLineageTest(PresentationCase):
         self.assertEqual(result['intentDraft']['sharedConditions'], [])
         self.assertNotIn('预算', result.get('contextText', ''))
 
+    def test_target_scenarios_override_only_their_share_of_a_confirmed_default(self):
+        for embedded in (False, True):
+            with self.subTest(embedded=embedded):
+                source, capture = self.source(scenario_in_targets=embedded)
+                turn = self.service.turn
+                turn.state.update(request='科目0的预算多少、实际花了多少，再列科目1')
+                prior = {'draft': {'id': 'previous-scene', 'dimensionHint': '本期情景', 'sourceText': '预算',
+                                   'selector': {'type': 'VALUES', 'members': ['预算']}},
+                         'appliesToAllTargets': True, 'bindings': [{'dimCode': 'MD_SCENE', 'valueDomain': 'SCENE'}]}
+                turn.state['inheritedDimensionScopes'] = [deepcopy(prior)]
+                request = {'basis': {'kind': 'MEMBERS', 'sourceRef': source['sourceRef']},
+                           'intentDraft': {'targets': [
+                               {'id': 'budget', 'businessPhrases': [{'text': '科目0'}, {'text': '预算数'}]},
+                               {'id': 'actual', 'businessPhrases': [{'text': '科目0'}, {'text': '实际值'}]},
+                               {'id': 'other', 'businessPhrases': [{'text': '科目1'}]}]}}
+                result = prepare_request(turn, capture, request)
+                draft = result['intentDraft']
+                self.assertEqual(draft['sharedConditions'], [])
+                self.assertEqual([s['targetIds'] for s in draft['dimensionScopes']], [['other']])
+                self.assertEqual(turn.state['inheritedDimensionScopes'], [prior])
+
+                request['intentDraft']['targets'].pop()
+                self.assertEqual(prepare_request(turn, capture, request)['intentDraft']['dimensionScopes'], [])
+
     def test_partial_shared_update_keeps_confirmed_scenario_without_old_value_filter(self):
         for embedded in (False, True):
             with self.subTest(embedded=embedded):

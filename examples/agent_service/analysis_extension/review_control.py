@@ -222,7 +222,7 @@ def record_review_issue(turn, item, material_key, material):
 
 def record_repair(turn, call_id, code):
     """参数修正、内容修正和暂时故障分别计数，共享持续时间及总次数边界。"""
-    if code == 'ANALYSIS_RETRY_LIMIT':
+    if code in ('ANALYSIS_RETRY_LIMIT', 'ALLOCATION_INPUTS_AVAILABLE'):
         return
     def record(state):
         calls = state.setdefault('repairCalls', {})

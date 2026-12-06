@@ -74,6 +74,10 @@ class AnalysisStore:
                     digest TEXT NOT NULL, PRIMARY KEY(owner,ref));
                 CREATE TABLE IF NOT EXISTS turn_progress(owner TEXT NOT NULL, turn_key TEXT NOT NULL,
                     data TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(owner,turn_key));
+                CREATE TABLE IF NOT EXISTS publication_waiters(user_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL, turn_key TEXT NOT NULL, PRIMARY KEY(user_id,agent_id,session_id));
+                CREATE TABLE IF NOT EXISTS active_analysis_turns(owner TEXT PRIMARY KEY, turn_key TEXT NOT NULL,
+                    messages TEXT NOT NULL, digest TEXT, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS native_results(owner TEXT NOT NULL, ref TEXT NOT NULL,
                     turn_key TEXT NOT NULL, sequence INTEGER NOT NULL, digest TEXT NOT NULL, created REAL NOT NULL,
                     PRIMARY KEY(owner,ref));
@@ -82,7 +86,47 @@ class AnalysisStore:
                     run TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, code TEXT NOT NULL, at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS maintenance_runs(name TEXT PRIMARY KEY, completed REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS blob_usage(id INTEGER PRIMARY KEY CHECK(id=1), bytes INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS blob_write_commit(id INTEGER PRIMARY KEY CHECK(id=1), marker TEXT NOT NULL);
             """)
+
+    def admit_user_turn(self, owner, turn_key, messages):
+        with self._transaction() as db:
+            db.execute('INSERT INTO active_analysis_turns VALUES(?,?,?,NULL,?) ON CONFLICT(owner) DO UPDATE SET '
+                       'turn_key=excluded.turn_key,messages=excluded.messages,digest=NULL,updated=excluded.updated '
+                       'WHERE turn_key<>excluded.turn_key', (owner.key, turn_key, json.dumps(messages, ensure_ascii=False), time.time()))
+
+    def interrupted_turn(self, owner, loaded_key):
+        """A result waking an older session snapshot must still belong to the last admitted question."""
+        with closing(self._connect()) as db:
+            row = db.execute('SELECT turn_key,messages,digest FROM active_analysis_turns WHERE owner=?', (owner.key,)).fetchone()
+        if row is None or row['turn_key'] == loaded_key:
+            return None
+        if row['digest']:
+            return self._read(row['digest'])
+        return {'messages': json.loads(row['messages'])}
+
+    def watch_publication(self, owner, turn_key, checkpoint=None):
+        with self._transaction() as db:
+            if checkpoint is not None:
+                active = db.execute('SELECT turn_key FROM active_analysis_turns WHERE owner=?', (owner.key,)).fetchone()
+                if active and active['turn_key'] != turn_key:
+                    return
+                if active:
+                    blob = self._put(db, checkpoint)
+                    db.execute('UPDATE active_analysis_turns SET digest=?,updated=? WHERE owner=?', (blob, time.time(), owner.key))
+            db.execute('INSERT INTO publication_waiters VALUES(?,?,?,?) ON CONFLICT(user_id,agent_id,session_id) '
+                       'DO UPDATE SET turn_key=excluded.turn_key',
+                       (owner.user_id, owner.agent_id, owner.session_id, turn_key))
+
+    def waiting_publications(self):
+        with closing(self._connect()) as db:
+            return [(Owner(row[0], row[1], row[2]), row[3]) for row in
+                    db.execute('SELECT user_id,agent_id,session_id,turn_key FROM publication_waiters')]
+
+    def unwatch_publication(self, owner, turn_key):
+        with self._transaction() as db:
+            db.execute('DELETE FROM publication_waiters WHERE user_id=? AND agent_id=? AND session_id=? AND turn_key=?',
+                       (owner.user_id, owner.agent_id, owner.session_id, turn_key))
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=30, factory=BlobConnection)
@@ -98,10 +142,16 @@ class AnalysisStore:
             db.quota_ready = False
             db.blob_write_marker = None
             yield db
-            db.commit()
-            # Use a transaction-specific marker: another process may acquire the DB lock immediately after commit.
             if db.blob_write_marker is not None:
-                db.blob_write_marker.unlink(missing_ok=True)
+                db.execute("INSERT INTO blob_write_commit VALUES(1,?) ON CONFLICT(id) DO UPDATE SET marker=excluded.marker",
+                           (db.blob_write_marker.name,))
+            db.commit()
+            if db.blob_write_marker is not None:
+                try:
+                    db.blob_write_marker.unlink(missing_ok=True)
+                except OSError:
+                    # The quota and its marker receipt are already committed. The next writer can remove the file.
+                    pass
         except BaseException:
             db.rollback()
             raise
@@ -121,15 +171,19 @@ class AnalysisStore:
         """O(1) quota reads; a crash/rollback marker requests one physical reconciliation under the DB lock."""
         row = db.execute("SELECT bytes FROM blob_usage WHERE id=1").fetchone()
         if not db.quota_ready or reconcile:
-            markers = list(self.root.glob('blob-write-*.pending'))
-            stale = [path for path in markers if path != db.blob_write_marker]
+            stale = {path.name: path for path in self.root.glob('blob-write-*.pending') if path != db.blob_write_marker}
+            if stale:
+                # BEGIN IMMEDIATE excludes other live mutations. Another writer may still be cleaning up after commit.
+                committed = db.execute("SELECT marker FROM blob_write_commit WHERE id=1").fetchone()
+                if committed is not None and committed[0] in stale:
+                    stale.pop(committed[0]).unlink(missing_ok=True)
             if row is None or stale or reconcile:
                 used = sum(path.stat().st_size for path in self.blobs.iterdir() if path.is_file())
                 db.execute("INSERT INTO blob_usage VALUES(1,?) ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes", (used,))
                 # Retain markers until commit; rollback must request reconciliation again.
                 if stale:
                     self._mark_blob_write(db)
-                    for path in stale:
+                    for path in stale.values():
                         path.unlink(missing_ok=True)
                 row = (used,)
             db.quota_ready = True
@@ -316,11 +370,18 @@ class AnalysisStore:
             for record in records:
                 capture = record['selection']['captureRef']
                 ref = 'src_' + digest([owner.key, record['selection']])[:32]
-                value = {**record, 'sourceRef': ref, 'sourceViewVersion': 1}
+                value = {**record, 'sourceRef': ref, 'sourceViewVersion': 2}
                 db.execute('INSERT OR IGNORE INTO source_views VALUES(?,?,?,?,?)',
                            (ref, owner.key, capture, json.dumps(value, ensure_ascii=False, allow_nan=False), time.time()))
                 saved = db.execute('SELECT data FROM source_views WHERE ref=? AND owner=?', (ref, owner.key)).fetchone()
-                values.append(json.loads(saved['data']))
+                persisted = json.loads(saved['data'])
+                if persisted.get('sourceViewVersion', 1) == 1:
+                    # The selector and its reference are immutable. Version two
+                    # derives the display label from rows belonging to this column.
+                    persisted.update(label=value['label'], sourceViewVersion=2)
+                    db.execute('UPDATE source_views SET data=? WHERE ref=? AND owner=?',
+                               (json.dumps(persisted, ensure_ascii=False, allow_nan=False), ref, owner.key))
+                values.append(persisted)
         return values
 
     def pin_source_views(self, owner: Owner, references):
@@ -550,6 +611,11 @@ class AnalysisStore:
                 apply_publication_completion(expected, request)
                 if result.get('methodRevisions') != expected.get('methodRevisions'):
                     raise AnalysisError('IMMUTABLE_FACTS', '方法修订必须来自已保存执行和本次明确请求。')
+            if result.get('freeDocument'):
+                from .plan_revisions import delivery_calculation_status
+                report_basis = {**expected, 'freeDocument': result['freeDocument'],
+                                'workRefs': expected.get('workRefs', []) if request.get('workRefs') is None else request['workRefs']}
+                expected = {**expected, 'calculationValidation': delivery_calculation_status(report_basis)}
             for field in set(expected) - {"claims", "viewPlan", "findings", "actions", "technicalDetails",
                                           "workRefs", "unresolvedItems", "partialReason"}:
                 if expected[field] != result.get(field):
@@ -716,6 +782,26 @@ class AnalysisStore:
             blob = self._put(db, request)
             db.execute('INSERT OR IGNORE INTO publication_proposals VALUES(?,?,?,?)', (ref, owner.key, analysis_ref, blob))
         return ref
+
+    def committed_publication(self, owner, key, analysis_ref):
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT ref FROM requests WHERE owner=? AND phase='publish' AND key=? AND ref=?",
+                             (owner.key, key, analysis_ref)).fetchone()
+        return self.get_analysis(owner, row['ref']) if row else None
+
+    def matching_publication_proposal(self, owner, analysis_ref, arguments):
+        """Resolve an older checkpoint by exact frozen content, never by recency."""
+        expected = {k: v for k, v in arguments.items() if v is not None and k not in
+                    ('analysisRef', 'requestKey', 'finalize', 'previewOnly')}
+        expected.setdefault('technicalDetails', False)
+        with closing(self._connect()) as db:
+            refs = db.execute('SELECT ref FROM publication_proposals WHERE owner=? AND analysis=?',
+                              (owner.key, analysis_ref)).fetchall()
+        for row in refs:
+            request = self.get_publication_proposal(owner, row['ref'])
+            if {k: v for k, v in request.items() if k != 'analysisRef' and v is not None} == expected:
+                return row['ref']
+        return None
 
     def get_publication_proposal(self, owner, ref):
         with closing(self._connect()) as db:

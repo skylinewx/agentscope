@@ -51,6 +51,30 @@ class BasisUpgradeTests(PresentationCase):
         record = register(self.service.turn, {'captureRef': ref, 'stepId': 'batch', 'batchId': 'batch-A', 'columnNames': ['metric1']})
         return record, self.store.get_capture(OWNER, ref), receipt
 
+    async def test_member_projection_replaces_only_its_own_dimensions(self):
+        source, capture, _ = self.source()
+        turn = self.service.turn
+        turn.state.update(request='沿用这些对象，查12月收入', inheritedDimensionScopes=[{
+            'conditionId': 'office', 'appliesToAllTargets': True,
+            'draft': {'id': 'office', 'dimensionHint': '机构', 'sourceText': '甲机构',
+                      'selector': {'type': 'VALUES', 'members': ['甲机构']}},
+            'confirmedSource': {'contextId': 'ctx', 'querySessionId': 'session',
+                                'executionId': 'previous', 'scopeId': 'office'},
+            'bindings': [{'dimCode': 'MD_ORG', 'valueDomain': 'OFFICES'}]}])
+        request = {'purpose': 'QUERY', 'basis': {'kind': 'MEMBERS', 'sourceRef': source['sourceRef']},
+                   'intentDraft': {'targets': [{'id': 'income', 'businessPhrases': [{'text': '收入'}]}]}}
+        for axes, changes, keep_org in [(['CHANNEL'], ['period'], True),
+                                        (['MD_ORG'], ['period'], False),
+                                        (['CHANNEL'], ['population', 'period'], False)]:
+            with self.subTest(axes=axes, changes=changes):
+                turn.state['followupContext'] = {'mode': 'CONTINUE', 'changedFields': changes}
+                with patch('analysis_extension.source_views.member_dimensions', return_value=axes):
+                    result = prepare_request(turn, capture, request)
+                self.assertEqual(result['basis']['memberDimensions'], axes)
+                selectors = result['intentDraft'].get('dimensionScopes', [])
+                self.assertEqual([s['selector']['members'] for s in selectors if s['dimensionHint'] == '机构'],
+                                 [['甲机构']] if keep_org else [])
+
     async def test_repeated_fact_views_keep_original_filtered_query_proof(self):
         source, _, _ = self.source(filtered=True)
         first, _ = fact_view(self.service.turn, source['sourceRef'], {'operator': 'GT', 'value': '0'}, reopened=True)
@@ -82,6 +106,40 @@ class BasisUpgradeTests(PresentationCase):
             'intentDraft': {'targets': [{'id': 'income', 'businessPhrases': [{'text': '收入'}]}]}})
         self.assertEqual(request['basis']['memberDimensions'], ['MD_ORG'])
         self.assertNotIn('valueFilter', request['intentDraft'])
+
+    async def test_budget_comparison_waits_for_filtered_units_before_preparing_composition(self):
+        source, origin, _ = self.source()
+        self.assertEqual(source['rowCount'], 2)
+        for threshold, fact_ids in [('0', ['f0-0']), ('100000000', [])]:
+            with self.subTest(threshold=threshold):
+                question = f'先筛选预算数大于{threshold}元的单位，再分析入选单位利润的预实差异和构成'
+                turn = self.service.turn = TurnCompletion(self.service, {'turnKey': threshold, 'request': question})
+                declared = await self.service.task(mode='REPORT', objectives=[
+                    {'capability': 'VALUES', 'question': '按预算数筛选单位'},
+                    {'capability': 'DATA_COMPOSITION', 'question': '入选单位的利润构成', 'membersFromObjective': 1}])
+                producer, child = declared['objectives']
+                self.assertEqual([producer['capability'], child['capability']], ['VALUES', 'DATA_COMPOSITION'])
+                self.assertEqual(child['membersFromObjective'], producer['objectiveRef'])
+                child_request = {'objectiveRef': child['objectiveRef'], 'intentDraft': {
+                    'targets': [{'id': 'profit', 'businessPhrases': [{'text': '利润'}]}]}}
+                with self.assertRaises(AnalysisError) as pending:
+                    prepare_request(turn, origin, child_request)
+                self.assertEqual(pending.exception.code, 'OBJECTIVE_MEMBERS_PENDING')
+
+                # Replay the native filter receipt against the producer's prepared request.
+                filtered, capture = fact_view(turn, source['sourceRef'], {'operator': 'GT', 'value': threshold})
+                prepared = prepare_request(turn, origin, {**capture['request'], 'objectiveRef': producer['objectiveRef'],
+                                                          'basis': {'kind': 'FACTS', 'sourceRef': source['sourceRef']}})
+                self.assertEqual(prepared['purpose'], 'QUERY')
+                capture.pop('captureRef')
+                capture['request'] = prepared
+                turn.state['queryCaptureRefs'] = [self.store.capture(OWNER, capture)]
+                prepared_child = prepare_request(turn, origin, child_request)
+                self.assertEqual(filtered['rowCount'], len(fact_ids))
+                self.assertEqual(prepared_child['purpose'], 'PREPARE_MATERIALS')
+                self.assertEqual(prepared_child['basis']['kind'], 'MEMBERS')
+                self.assertEqual(prepared_child['basis']['source']['factIds'], fact_ids)
+                self.assertNotIn('valueFilter', prepared_child['intentDraft'])
 
     async def test_archive_view_detects_changed_value_and_cross_source(self):
         source, capture, _ = self.source()

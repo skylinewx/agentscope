@@ -6,6 +6,34 @@ from analysis_extension.prepared_inputs import _confirmed_grain
 
 
 class ConfirmedPreparedGrainTest(TestCase):
+    def test_reopened_facts_can_use_catalog_of_their_original_selection(self):
+        from copy import deepcopy
+        from analysis_extension.prepared_inputs import _selection_catalog
+        capture, form, context, origin = self.fixture('EXPENSE', '费用类别')
+        # Keep the ordinary query receipt for its native form coordinates.
+        cell_receipt = deepcopy(origin)
+        cell_receipt['data']['dimensionCatalog'] = []
+        update(capture, cell_receipt)
+        binding = context['target']['formBindingKey']
+        origin['data']['resultSets'] = [{'context':context, 'resultSetId':'costs','rows':[{'factId':'cost'}]}]
+        origin['context'].update(sourceId='ledger', snapshotId='v1')
+        observed = deepcopy(origin)
+        observed['data'].update(dimensionCatalog=[], resolution={'sourceSelection':{
+            'executionId':'original','resultSetId':'costs','factIds':['cost']}})
+        originals = {'original':[(capture,origin)]}
+        labels = _selection_catalog(originals,capture,observed,binding)
+        self.assertEqual(_confirmed_grain(capture,form,context,['费用类别'],labels), ['EXPENSE'])
+        for change in ('snapshot','binding','fact','execution','resultSet'):
+            with self.subTest(change=change):
+                request, key = deepcopy(observed), binding
+                selected = request['data']['resolution']['sourceSelection']
+                if change=='snapshot': request['context']['snapshotId']='v2'
+                elif change=='binding': key='other'
+                elif change=='fact': selected['factIds']=['different']
+                elif change=='execution': selected['executionId']='different'
+                else: selected['resultSetId']='different'
+                self.assertFalse(_selection_catalog(originals,capture,request,key))
+
     def fixture(self, dimension='MD_ORG', label='组织机构'):
         context = {'target': {'formBindingKey': 'BUDTASK/T|BUDVIEW/V'},
                    'effectiveDimensions': {dimension: 'object-1', 'SCENE': 'BUDGET'}}

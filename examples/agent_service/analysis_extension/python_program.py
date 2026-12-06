@@ -7,8 +7,10 @@ import json
 from decimal import Decimal, localcontext
 
 if __package__:
+    from .budget_allocation import allocate_periods, period_weights, remaining_forecast
     from .numeric_policy import configure, DecimalDivision, decimal_divide, analysis_method, normalize_output
 else:
+    from budget_allocation import allocate_periods, period_weights, remaining_forecast
     from numeric_policy import configure, DecimalDivision, decimal_divide, analysis_method, normalize_output
 
 
@@ -45,6 +47,7 @@ def evaluate(code, inputs, grid_rows):
     tree = ast.fix_missing_locations(DecimalDivision().visit(tree))
     namespace = {'__builtins__': builtins, '__name__': '__analysis__', 'inputs': inputs,
         'D': Decimal, 'Decimal': Decimal, 'grid_rows': grid_rows,
+        'allocate_periods': allocate_periods, 'period_weights': period_weights, 'remaining_forecast': remaining_forecast,
         '_decimal_divide': decimal_divide, '_analysis_method': analysis_method,
         'json_read': lambda text: json.loads(text, parse_float=str), 'json_write': json_write,
         'csv_read': lambda text, delimiter=',': list(csv.reader(io.StringIO(text), delimiter=delimiter)),

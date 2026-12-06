@@ -5,7 +5,7 @@ from .models import AnalysisError
 from .business_dataset import row_values
 
 WATERFALL_BINDING_HELP = (
-    '完整构成可直接在当前段落放 <div data-analysis-waterfalls="公式数据集key"></div>，宿主按本层来源绘制并标明差额。自定义显示时，'
+    '完整构成可在当前段落放 <div data-analysis-waterfalls="公式数据集key"></div>，宿主按每层来源绘制时期折线或贡献瀑布，并标明差额。自定义瀑布图时，'
     '在当前模板中按 node.waterfall.steps 顺序为每步创建轨道及其子条形。DOM 创建后调用 '
     'window.analysisCharts.bindHorizontalWaterfall(rows.map(({bar, track, labelElement}, stepIndex) => '
     '({element: bar, track, labelElement, stepIndex})), {setKey, nodeRef: node.factRef})。'
@@ -39,7 +39,35 @@ def reference(document, binding):
     return 'bound:' + json.dumps(identity, ensure_ascii=False, separators=(',', ':'))
 
 
+def expand_groups(observation):
+    """Restore the measured bindings before validating them against the frozen document."""
+    fields = {'stepIndex': {'setKey', 'nodeRef'}, 'factRef': {'setKey'}, 'valueKey': set(), 'trendRef': set()}
+    groups = observation['groups']
+    if not isinstance(groups, list) or len(groups) > 2400:
+        raise AnalysisError('INVALID_PREVIEW_CHECK', '数值覆盖分组超过容量。')
+    roles = {'charted': [], 'presented': []}
+    for group in groups:
+        field = group.get('field') if isinstance(group, dict) else None
+        if (not isinstance(field, str) or field not in fields
+                or set(group) != fields[field] | {'field', 'charted', 'presented'}):
+            raise AnalysisError('INVALID_PREVIEW_CHECK', '数值覆盖分组的绑定坐标无效。')
+        coordinates = {key: group[key] for key in fields[field]}
+        if not all(isinstance(value, str) for value in coordinates.values()):
+            raise AnalysisError('INVALID_PREVIEW_CHECK', '数值覆盖分组的绑定坐标无效。')
+        for role, bindings in roles.items():
+            members = group[role]
+            if not isinstance(members, list) or len(bindings) + len(members) > 1200:
+                raise AnalysisError('INVALID_PREVIEW_CHECK', '数值覆盖引用超过容量。')
+            member_type = int if field == 'stepIndex' else str
+            if any(type(member) is not member_type for member in members):
+                raise AnalysisError('INVALID_PREVIEW_CHECK', '数值覆盖成员引用无效。')
+            bindings.extend({**coordinates, field: member} for member in members)
+    return {'complete': observation['complete'], **roles}
+
+
 def evaluate(document, observation):
+    if isinstance(observation, dict) and set(observation) == {'groups', 'complete'}:
+        observation = expand_groups(observation)
     if (not isinstance(observation, dict) or set(observation) != {'charted', 'presented', 'complete'}
             or type(observation['complete']) is not bool):
         raise AnalysisError('INVALID_PREVIEW_CHECK', '数值覆盖需要实际图形、数值展示引用及完整性。')

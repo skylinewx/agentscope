@@ -149,6 +149,10 @@ class ObjectiveContractTests(TestCase):
             with self.assertRaises(AnalysisError):
                 validate_coverage({'coverage': [{'objective': 1, 'status': 'COVERED', 'evidenceRefs': [wrong]}]}, material)
         validate_coverage({'coverage': [{'objective': 1, 'status': 'COVERED', 'evidenceRefs': ['f1']}]}, material)
+        validate_coverage({'coverage': [
+            {'objective': 1, 'status': 'COVERED', 'evidenceRefs': ['rank']},
+            {'objective': 1, 'status': 'COVERED', 'evidenceRefs': ['f1']},
+            {'objective': 1, 'status': 'COVERED', 'evidenceRefs': []}]}, material)
         validate_coverage({'coverage': [{'objective': 1, 'status': 'MISSING', 'evidenceRefs': []}],
                            'issues': [{'severity': 'BLOCKING'}]}, material)
 
@@ -165,6 +169,22 @@ class ObjectiveContractTests(TestCase):
         with self.assertRaises(AnalysisError):
             objectives.query_objective(state, {})
         self.assertEqual(objectives.query_objective(state, {'basis': {'sourceRef': 'b'}})['sourceRef'], 'b')
+
+    def test_rephrased_subject_and_reference_keep_their_independent_bindings(self):
+        state = {'turnKey': 'cohorts'}
+        primary = {'capability': 'DATA_COMPOSITION', 'role': 'PRIMARY', 'question': '亏损单位构成',
+                   'sourceRef': 'loss-units'}
+        reference = {'capability': 'VALUES', 'role': 'REFERENCE', 'question': '全部单位对照'}
+        state['objectives'] = objectives.merge(state, [primary, reference])
+        refs = [goal['objectiveRef'] for goal in state['objectives']]
+        revised = [dict(reference, question='全部单位分布', sourceRef='all-units'),
+                   dict(primary, question='两家亏损单位的构成')]
+        merged = objectives.merge(state, revised)
+        self.assertEqual(refs, [goal['objectiveRef'] for goal in merged])
+        self.assertEqual(['loss-units', 'all-units'], [goal['sourceRef'] for goal in merged])
+        independent = objectives.merge(state, [dict(revised[0], independent=True), revised[1]])
+        self.assertEqual(3, len(independent))
+        self.assertNotIn('sourceRef', independent[1])
 
     def test_reviewer_receives_markdown_and_exact_object_number_and_formula_result(self):
         from analysis_extension.review_business_markdown import render_business_markdown

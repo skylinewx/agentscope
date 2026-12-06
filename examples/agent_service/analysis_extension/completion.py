@@ -93,7 +93,11 @@ def continue_plan(base, scope, work_plan):
             if task.get('kind') != previous_task['kind']:
                 corrected = formula_correction(base, previous_task, task)
                 if corrected is None:
-                    raise AnalysisError('INVALID_WORK_PLAN', '原工作项类型须保留。纠正未绑定的关系项时请选择同一数据构成目标及其全部真实公式结果。', {'taskId': key})
+                    hint = ('纠正未绑定的关系项时请选择同一数据构成目标及其全部真实公式结果。'
+                            if previous_task['kind'] == 'RELATION' else '可省略该项以沿用已登记的工作，新计算使用独立的工作项。')
+                    raise AnalysisError('INVALID_WORK_PLAN', '原工作项类型须保留。' + hint, {
+                        'taskId': key, 'registeredKind': previous_task['kind'],
+                        'requestedKind': task.get('kind'), 'requiresSourceQuery': False})
                 task = corrected
             if previous_task.get('objectiveRef') and task.get('objectiveRef', previous_task['objectiveRef']) != previous_task['objectiveRef']:
                 raise AnalysisError('INVALID_WORK_PLAN', '重建不能替换工作项的分析对象。', {'taskId': key})
@@ -261,6 +265,16 @@ def automatic_value_refs(artifact):
     return {tasks[0]['taskId']: [fact['factId'] for fact in facts]}
 
 
+def validate_source_task_fields(task):
+    kind = task.get('kind')
+    if kind in ('VALUES', 'RELATION') and ('operator' in task or 'targetRefs' in task):
+        reference = 'factId' if kind == 'VALUES' else 'relationRef'
+        raise AnalysisError('INVALID_WORK_PLAN', 'operator/targetRefs 仅用于 COMPUTATION 工作项。',
+                            {'taskId': task.get('taskId'), 'expectedKind': kind, 'requiresSourceQuery': False,
+                             'hint': f'保留该 {kind} 项，在 refs 中使用来源 {reference}。脚本输出可用作答复产物；'
+                                     '需要登记计算时，另列 COMPUTATION 工作项并以输出名绑定。'})
+
+
 def completion_summary(artifact):
     plan = artifact.get('plan', {}).get('workPlan', [])
     if not isinstance(plan, list) or len(plan) > 100:
@@ -321,8 +335,7 @@ def completion_summary(artifact):
         if task.get('requiredEvidence') == 'FORMULAS' and (task['kind'] != 'COMPUTATION' or not task.get('targetRefs')):
             raise AnalysisError('INVALID_WORK_PLAN', '构成分析工作项需要 COMPUTATION 和明确的 targetRefs；概览对象不自动成为公式目标。')
         targets = task.get('targetRefs', [])
-        if ('operator' in task or 'targetRefs' in task) and task['kind'] != 'COMPUTATION':
-            raise AnalysisError('INVALID_WORK_PLAN', 'operator/targetRefs 仅用于 COMPUTATION 工作项。', {'taskId': task['taskId']})
+        validate_source_task_fields(task)
         if ('operator' in task and (not isinstance(task['operator'], str) or task['operator'] not in OPERATORS | {'PYTHON'})
                 or not isinstance(targets, list) or len(targets) > 1000
                 or any(not isinstance(ref, str) or ref not in known or 'factId' not in known[ref] for ref in targets)
@@ -388,7 +401,9 @@ def completion_summary(artifact):
                     if isinstance(reference, dict) and value.get('operator') in ('DESCRIBE', 'COUNT'):
                         statistical_subjects.update(calculation_targets)
             else:
-                ready = value.get('valueState') in ('PRESENT', 'NO_VALUE', 'NOT_APPLICABLE')
+                ready = (value.get('valueState') in ('PRESENT', 'NO_VALUE', 'NOT_APPLICABLE') or
+                         value.get('valueState') in ('NULL', 'NO_DATA') and 'factId' in value
+                         and value.get('value') is None and value.get('calculationValidation', 'PASS') == 'PASS')
                 detail = {'valueState': value.get('valueState')}
             items.append({'ref': reference, 'ready': ready, **detail})
         if any(item['ready'] and item.get('operatorMatches') for item in items):

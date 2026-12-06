@@ -8,6 +8,17 @@ import analysis_report_review_delivery_test as review_fixtures
 from analysis_extension.report_review import save_review
 
 
+async def open_export(page, html):
+    url = 'http://127.0.0.1/budget-report.html'
+    async def serve(route):
+        if route.request.url == url:
+            await route.fulfill(status=200, content_type='text/html; charset=utf-8', body=html)
+        else:
+            await route.abort()
+    await page.route('**/*', serve)
+    await page.goto(url)
+
+
 @skipUnless(os.environ.get('RUN_ANALYSIS_BROWSER_TESTS') == '1', 'explicit real browser regression')
 class ReportReviewBrowserTests(PresentationCase):
     async def test_current_report_export_keeps_current_text_and_visible_review_status(self):
@@ -26,8 +37,7 @@ class ReportReviewBrowserTests(PresentationCase):
             browser = await playwright.chromium.launch(headless=True, **({'channel': os.environ['ANALYSIS_TEST_BROWSER_CHANNEL']} if os.environ.get('ANALYSIS_TEST_BROWSER_CHANNEL') else {}))
             try:
                 page = await browser.new_page(viewport={'width': 420, 'height': 900})
-                await page.route('**/*', lambda route: route.abort())
-                await page.set_content(self.delivery.report(self.ref, export['exportRef'])['html'])
+                await open_export(page, self.delivery.report(self.ref, export['exportRef'])['html'])
                 for summary in await page.locator('[role=status] summary').all(): await summary.click()
                 text = await page.locator('[role=status]').inner_text()
                 self.assertIn('当前成果的审核详情', text)
@@ -51,8 +61,7 @@ class ReportReviewBrowserTests(PresentationCase):
             try:
                 for width in (420, 900):
                     page = await browser.new_page(viewport={'width': width, 'height': 900})
-                    await page.route('**/*', lambda route: route.abort())
-                    await page.set_content(self.delivery.report(self.ref, export['exportRef'])['html'])
+                    await open_export(page, self.delivery.report(self.ref, export['exportRef'])['html'])
                     self.assertIn('AI 审核尚未全部完成', await page.locator('[role=status]').inner_text())
                     await page.locator('summary').click()
                     self.assertIn('调用未完成', await page.locator('[role=status]').inner_text())
@@ -63,7 +72,7 @@ class ReportReviewBrowserTests(PresentationCase):
                 record['parts'][1].update(status='REVISE', issues=[{'severity': 'BLOCKING', 'message': '当前版本需要修正数值'}])
                 save_review(self.turn, record)
                 page = await browser.new_page()
-                await page.set_content(self.delivery.report(self.ref, export['exportRef'])['html'])
+                await open_export(page, self.delivery.report(self.ref, export['exportRef'])['html'])
                 await page.locator('summary').click()
                 text = await page.locator('[role=status]').inner_text()
                 self.assertIn('需要修正数值', text)

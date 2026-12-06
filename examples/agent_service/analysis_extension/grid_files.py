@@ -195,6 +195,9 @@ def resolve_input(service, specification):
     _verify_file(path, value)
     value['captureRef'] = capture['captureRef']
     value['numberFormat'] = capture.get('numberFormat')
+    from .adapters.budget_query import runtime_value_types
+    if types := runtime_value_types(receipt, compact=True).get(value['observationId']):
+        value['gridValueTypes'] = types
     return value
 
 

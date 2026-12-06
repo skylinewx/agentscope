@@ -217,6 +217,26 @@ class PublicationLoopTests(PresentationCase):
     observe = TurnFixtures.observe
     generic_result = TurnFixtures.generic_result
 
+    async def test_only_host_composed_delivery_can_finish_from_the_current_report_receipt(self):
+        turn = self.turn()
+        self.service.turn = turn
+        self.service.preview_reviewer = lambda artifact: review_answer(None, turn, artifact, '')
+        middleware = AnalysisMiddleware(self.store, OWNER, [], self.service.authorize)
+        middleware.service = self.service
+        with patch('analysis_extension.turn_completion._model_review', AsyncMock(return_value=with_coverage({'issues': []}))):
+            await self.generic_result(turn)
+        published = self.store.get_analysis(OWNER, turn.state['analysisRef'])
+        self.assertEqual(published['freeDocument']['contentDigest'], published['reportDelivery']['contentDigest'])
+        self.assertEqual(middleware._approved_delivery(), turn.state['delivery']['markdown'])
+        self.assertNotIn('hostCloseout',turn.state)
+        answer = middleware._approved_delivery(seal=True)
+        self.assertEqual(turn.state['hostCloseout']['answer'],answer)
+        self.assertEqual(turn.state['hostCloseout']['semanticReview'],'PASS')
+        turn.state.pop('hostCloseout')
+        turn.state['queryIntent'] = {'population':'a different scope'}
+        self.assertIsNone(middleware._approved_delivery(seal=True))
+        self.assertNotIn('hostCloseout',turn.state)
+
     async def test_approved_delivery_requires_current_intent_and_real_publication(self):
         turn = self.turn()
         self.service.turn = turn

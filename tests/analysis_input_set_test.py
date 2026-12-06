@@ -9,6 +9,42 @@ from analysis_extension.tools import AnalysisTask, AnalysisPython
 
 
 class InputSetTests(PresentationCase):
+    async def test_missing_month_reads_keep_exact_cell_receipt_of_frozen_quota(self):
+        import json
+        from unittest.mock import AsyncMock
+        from analysis_fixtures import fixture
+        from analysis_extension.allocation_material import source_selections
+        from analysis_extension.turn_completion import TurnCompletion
+
+        request = '按2025年全年的实际支出，把2026年年度额度拆到各月。'
+        self.service.turn = TurnCompletion(self.service, {'turnKey':'monthly-source', 'request':request})
+        await self.service.task(action='declare', mode='ANALYSIS', goal=request, historyPeriod='2025年全年')
+        raw, selections, scope = fixture(('1200',))
+        content = raw['response']['content'][0]
+        receipt = json.loads(content['text'])
+        cell = receipt['data']['stepResults'][1]['formResults'][0]['page']['cells'][0]
+        cell['dimensions']['MD_SCENE'] = 'BUDGET'
+        content['text'] = json.dumps(receipt)
+        ref = self.store.capture(OWNER, raw)
+        selections[0]['captureRef'] = scope['population']['captureRef'] = ref
+        built = await self.service.build([ref], selections, scope, [], 'monthly-quota')
+        frozen = self.store.get_input_set(OWNER, built['inputSetRef'])
+        self.assertNotIn('captureRefs', frozen['records'][0])
+        self.service.allocation_reader = AsyncMock()
+        monthly = {'annualPeriod':'2026年','annualScenario':'BUDGET','memberDimension':'ACCOUNT',
+                   'members':['profit'],'historyScenario':'ACTUAL','method':'HISTORY_SHARE','places':0}
+        with patch('analysis_extension.allocation_material.actual_inputs', new_callable=AsyncMock) as acquire:
+            acquire.return_value = {'subjectSources': []}
+            with self.assertRaises(AnalysisError) as error:
+                await self.service.python(inputSetRef=built['inputSetRef'], monthlyPlan=monthly,
+                                          purpose='按各月实际占比编制预算', requestKey='monthly-plan')
+        self.assertEqual(error.exception.code, 'ALLOCATION_INPUTS_AVAILABLE')
+        quotas = acquire.await_args.args[1]
+        self.assertEqual(source_selections(quotas, 'ACCOUNT'), [
+            {'captureRef':ref,'stepId':'form-0','observationId':'observation-0',
+             'grain':['ACCOUNT'],'cellKeys':['2:1']}])
+        self.assertEqual(self.store.get_input_set(OWNER, built['inputSetRef']), frozen)
+
     async def test_build_prepares_complete_inputs_without_model_reference_list(self):
         capture, selections, scope = saved_fixture(self.store, ('1.005', '2', None))
         built = await self.service.build([capture], selections, scope, [], 'input-set')

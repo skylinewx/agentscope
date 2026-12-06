@@ -81,9 +81,7 @@ class _Storage:
             raise RuntimeError("storage is down")
 
     async def upsert_message(self, *_: object, **__: object) -> None:
-        """Accept persisted replies, or fail them on demand."""
-        if self.fail_writes:
-            raise RuntimeError("storage is down")
+        """Allow reply checkpoints so the worker can reach its terminal event."""
 
 
 class _WorkspaceManager:

@@ -63,6 +63,24 @@ class DocumentDataTests(PresentationCase):
         for refs in ([], ['missing'], ['root','root']):
             with self.assertRaises(AnalysisError): formula_dataset(value, facts, refs, None)
 
+    def test_unresolved_operand_is_visible_without_fabricating_a_value_or_sum(self):
+        for reason in ('DEPENDENCY_NOT_RESOLVED', 'AMBIGUOUS_CELL'):
+            with self.subTest(reason=reason):
+                value, facts = self.formula('A1+B1')
+                trace = value['formulaTrace']
+                raw = trace['nodes'][0]
+                raw['dependencies'][1]['factRef'] = None
+                raw.update(status='BLOCKED', localCheck={'status': 'BLOCKED'})
+                trace['pendingDependencies'] = [{'targetFactRef': 'root', 'address': 'B1', 'reason': reason}]
+                layer = formula_dataset(value, facts, ['root'], None)['nodes'][0]
+                self.assertEqual([op['factRef'] for op in layer['operands']], ['a'])
+                self.assertEqual(layer['unresolvedOperands'], [{'address': 'B1', 'reason': reason}])
+                self.assertEqual(layer['expressionTree']['right'], {'kind':'unresolved', 'address':'B1'})
+                self.assertEqual(layer['values']['sourceValue']['value'], '5')
+                self.assertIsNone(layer['values']['localValue']['value'])
+                self.assertFalse(layer['additive'])
+                self.assertNotIn('waterfall', layer)
+
     def test_small_linear_coefficients_and_terminal_hierarchy_keep_their_meaning(self):
         value, facts = self.formula('A1*0.00000001-B1')
         node = formula_dataset(value, facts, None, None)['nodes'][0]

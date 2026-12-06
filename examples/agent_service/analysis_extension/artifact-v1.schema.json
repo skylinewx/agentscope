@@ -772,6 +772,19 @@
         },
         "markdown": {"type": "string", "maxLength": 524288},
         "figureSources": {"type": "array", "items": {"type": "string"}},
+        "allocationOutputRefs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "allocationBaselines": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["analysisRef", "outputRef"],
+            "properties": {
+              "analysisRef": {"type": "string", "minLength": 1},
+              "outputRef": {"type": "string", "minLength": 1}
+            }
+          }
+        },
         "sourceTableCounts": {
           "type": "object",
           "additionalProperties": false,
@@ -972,6 +985,7 @@
           "enum": [
             "PRESENT",
             "NO_VALUE",
+            "NO_DATA",
             "NOT_APPLICABLE",
             "FAILED",
             "NOT_QUERIED",

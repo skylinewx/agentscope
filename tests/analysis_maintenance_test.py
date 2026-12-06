@@ -155,6 +155,7 @@ class MaintenanceStorageTests(TestCase):
         self.assert_usage()
 
     def test_another_process_skips_active_maintenance_and_crash_lock_is_reusable(self):
+        service_dir = Path(store_cleanup.__file__).resolve().parents[1]
         script = ('import sys; from pathlib import Path; '
                   'from analysis_extension.store_cleanup import maintenance_lock; '
                   'lock=maintenance_lock(Path(sys.argv[1])); print(lock.__enter__()); lock.__exit__(None,None,None)')
@@ -162,12 +163,12 @@ class MaintenanceStorageTests(TestCase):
             self.assertTrue(acquired)
             self.assertEqual(self.store.collect_expired_if_due()['reason'], 'IN_PROGRESS')
             child = subprocess.run([sys.executable, '-c', script, str(self.store.root)],
-                                   capture_output=True, text=True, timeout=5, check=True)
+                                   cwd=service_dir, capture_output=True, text=True, timeout=5, check=True)
             self.assertEqual(child.stdout.strip(), 'False')
         # A process exiting without __exit__ also releases the OS-backed SQLite lock.
         crash_script = script.replace('print(lock.__enter__()); lock.__exit__(None,None,None)', 'print(lock.__enter__())')
         child = subprocess.run([sys.executable, '-c', crash_script, str(self.store.root)],
-                               capture_output=True, text=True, timeout=5, check=True)
+                               cwd=service_dir, capture_output=True, text=True, timeout=5, check=True)
         self.assertEqual(child.stdout.strip(), 'True')
         self.assertTrue(self.store.collect_expired_if_due()['performed'])
 

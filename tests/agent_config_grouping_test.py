@@ -155,6 +155,7 @@ class AgentConfigGroupingTest(IsolatedAsyncioTestCase):
                 "name",
                 "resource_config",
                 "system_prompt",
+                "template_sync",
                 "workspace_id",
             ],
         )

@@ -11,23 +11,46 @@ def is_business_query(capture):
     return capture.get('originalToolName') == 'execute_budget_query'
 
 
-def runtime_value_types(receipt):
+def entry_precision(*sources):
+    for source in sources:
+        if source.get('precisionSetting') is True and type(source.get('dataPrecision')) is int:
+            return {'precisionSetting': True, 'dataPrecision': source['dataPrecision']}
+    return {}
+
+
+def attach_period_rules(receipt, facts):
+    """Carry the form's calendar rule only to the same observed cell and business coordinates."""
+    data = receipt.get('data', {})
+    origins = {o['originId']: o for o in data.get('origins', ())}
+    rules = {}
+    def coordinate(observation, cell, dimensions):
+        return observation, cell, tuple(sorted(dimensions.items()))
+    for result in data.get('resultSets', ()):
+        for row in result.get('rows', ()):
+            proof = row.get('periodAggregation') or {}
+            if proof.get('method') != 'SUM' or not proof.get('ruleSource'):
+                continue
+            for reference in row.get('originRefs', ()):
+                runtime = origins.get(reference, {}).get('runtime') or {}
+                if runtime.get('observationId') and runtime.get('cell'):
+                    key = coordinate(runtime['observationId'], runtime['cell'], row['dimensions'])
+                    rules.setdefault(key, set()).add(proof['ruleSource'])
+    if not rules:
+        return
+    for fact in facts:
+        key = coordinate(fact.get('selectionObservationId') or fact.get('observationId'),
+                         fact.get('selectionCellKey') or fact.get('cellKey'), fact.get('dimensions') or {})
+        sources = rules.get(key)
+        if sources and len(sources) == 1:
+            fact['periodAggregation'] = {'method': 'SUM', 'ruleSource': next(iter(sources))}
+
+
+def runtime_value_types(receipt, *, compact=False):
     """Types are declared by the source business result, never inferred from display text."""
     data = receipt.get('data', {})
     origins = {origin.get('originId'): origin for origin in data.get('origins', [])}
     result = {}
-    for step in data.get('stepResults', []):
-        for form in step.get('formResults', []):
-            oid = ((form.get('runtime') or {}).get('observation') or {}).get('observationId')
-            if not oid:
-                continue
-            labels = result.setdefault((oid, None), {})
-            for field in form.get('dimensions') or []:
-                dim, member, label = field.get('code'), field.get('value'), field.get('valueLabel')
-                if dim and member is not None and label:
-                    name = str(label).removeprefix(str(member) + ' ').strip()
-                    if name and name != str(member):
-                        labels.setdefault((dim, member), set()).add(name)
+    inferred = {}
     for result_set in data.get('resultSets', []):
         for row in result_set.get('rows', []):
             if not row.get('valueType'):
@@ -36,9 +59,24 @@ def runtime_value_types(receipt):
                 origin = origins.get(ref, {})
                 if origin.get('sourceType') == 'FORM_RUNTIME':
                     runtime = origin.get('runtime', {})
-                    key = (runtime.get('observationId'), runtime.get('cell'))
-                    previous = result.setdefault(key, row['valueType'])
+                    oid, key = runtime.get('observationId'), runtime.get('cell')
+                    if not oid or not key:
+                        continue
+                    types = result.setdefault(oid, {'cells': {}, 'measures': {}})
+                    previous = types['cells'].setdefault(key, row['valueType'])
                     _require(previous == row['valueType'], '同一运行格返回了相互冲突的类型。')
+                    model, bracket, _ = str(row.get('cellExp') or '').partition('[')
+                    measure = row.get('measureCode')
+                    if model and bracket and measure:
+                        known = types['measures'].setdefault(model, {})
+                        if known.setdefault(measure, row['valueType']) != row['valueType']:
+                            known[measure] = None   # Keep exact cell types when this physical measure is heterogeneous.
+                        if compact:
+                            inferred[oid, key] = (model, measure)
+    for (oid, key), (model, measure) in inferred.items():
+        types = result[oid]
+        if types['cells'][key] == types['measures'][model][measure]:
+            del types['cells'][key]
     return result
 
 
@@ -48,20 +86,32 @@ def runtime_dimension_names(receipt):
     origins = {origin.get('originId'): origin for origin in data.get('origins', [])}
     result = {}
     for result_set in data.get('resultSets', []):
+        formula = (result_set.get('analysis') or {}).get('scenarioFormula') or {}
         for row in result_set.get('rows', []):
             members = {**result_set.get('context', {}).get('effectiveDimensions', {}),
                        **row.get('dimensions', {})}
             for ref in row.get('originRefs', []):
                 origin = origins.get(ref, {})
-                if origin.get('sourceType') != 'FORM_RUNTIME':
-                    continue
                 runtime = origin.get('runtime', {})
-                names = result.setdefault((runtime.get('observationId'), runtime.get('cell')), {})
+                observation = runtime.get('observationId')
+                if not observation or not runtime.get('cell'):
+                    continue
+                if origin.get('sourceType') == 'BATCH_QUERY':
+                    # The batch read owns the value and its labels. Only the address
+                    # belongs to the template observation.
+                    if (not origin.get('scenarioFallback') or observation != formula.get('templateObservationId')
+                            or not formula.get('valueScenario') or members.get('MD_SCENE') != formula['valueScenario']
+                            or not formula.get('observationId')):
+                        continue
+                    observation = formula['observationId']
+                elif origin.get('sourceType') != 'FORM_RUNTIME':
+                    continue
+                names = result.setdefault((observation, runtime['cell']), {})
                 for dimension, label in row.get('dimensionNames', {}).items():
                     member = members.get(dimension)
                     if label and member is not None:
                         names.setdefault((dimension, member), set()).add(label)
-                        result.setdefault((runtime.get('observationId'), None), {}).setdefault((dimension, member), set()).add(label)
+                        result.setdefault((observation, None), {}).setdefault((dimension, member), set()).add(label)
     return result
 
 
@@ -300,6 +350,8 @@ def _validate(capture, receipt):
                     if 'cellTargets' in table.get('request', {}) and table.get('disposition') == 'SUCCEEDED'}
     for result_set in data.get('resultSets', []):
         context = result_set.get('context', {})
+        from ..budget_period_selection import checked_period_groups
+        checked_period_groups(result_set)
         check_context(context, context)
         target = targets.get(result_set.get('targetId'))
         _require(selection == 'FULL_FORM' or target is not None, '返回了未请求的业务目标。')

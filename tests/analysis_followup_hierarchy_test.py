@@ -2,6 +2,7 @@ from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
 from unittest.mock import patch, Mock
 from concurrent.futures import ThreadPoolExecutor
@@ -248,6 +249,56 @@ class BlobQuotaTest(TestCase):
             list(pool.map(self.put, range(20)))
         with self.store._transaction() as db:
             self.assertEqual(self.store._blob_usage(db), sum(p.stat().st_size for p in self.store.blobs.iterdir()))
+        self.assertFalse(list(self.store.root.glob('blob-write-*.pending')))
+
+    def test_another_store_can_write_while_committed_marker_is_being_removed(self):
+        self.put('seed')
+        other_store = AnalysisStore(self.temp.name)
+        at_cleanup, resume = Event(), Event()
+        unlink = Path.unlink
+        iterdir = Path.iterdir
+        scans = []
+
+        def hold_first_cleanup(path, *args, **kwargs):
+            if path.parent == self.store.root and path.suffix == '.pending' and not at_cleanup.is_set():
+                at_cleanup.set()
+                if not resume.wait(15):
+                    raise TimeoutError('Second writer did not finish')
+            return unlink(path, *args, **kwargs)
+
+        def observe_scans(path):
+            if path == self.store.blobs:
+                scans.append(path)
+            return iterdir(path)
+
+        with patch.object(Path, 'unlink', hold_first_cleanup), ThreadPoolExecutor(1) as pool:
+            writer = pool.submit(self.put, 'first writer')
+            try:
+                self.assertTrue(at_cleanup.wait(15))
+                with patch.object(Path, 'iterdir', observe_scans), other_store._transaction() as db:
+                    other_store._put(db, {'value': 'second writer'})
+            finally:
+                resume.set()
+            writer.result()
+        self.assertEqual(scans, [])
+        with self.store._transaction() as db:
+            self.assertEqual(self.store._blob_usage(db), sum(p.stat().st_size for p in self.store.blobs.iterdir()))
+        self.assertFalse(list(self.store.root.glob('blob-write-*.pending')))
+
+    def test_postcommit_cleanup_can_be_retried_without_losing_a_successful_write(self):
+        self.put('seed')
+        unlink = Path.unlink
+
+        def reject_marker_cleanup(path, *args, **kwargs):
+            if path.parent == self.store.root and path.suffix == '.pending':
+                raise PermissionError('Marker temporarily busy')
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, 'unlink', reject_marker_cleanup):
+            content = self.put('durably stored')
+        self.assertEqual(self.store._read(content), {'value': 'durably stored'})
+        self.assertEqual(len(list(self.store.root.glob('blob-write-*.pending'))), 1)
+        self.put('next')
         self.assertFalse(list(self.store.root.glob('blob-write-*.pending')))
 
     def test_rollback_orphans_are_counted_before_next_quota_check(self):

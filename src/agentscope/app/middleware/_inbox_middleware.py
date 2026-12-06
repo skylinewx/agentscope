@@ -98,6 +98,11 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 if isinstance(source, dict) and source.get('label') == 'tool_output':
                     call_id = source.get('backgroundToolCallId')
                     agent.state.middle_context.get('background_tools_v1', {}).pop(call_id, None)
+                elif isinstance(source, dict) and source.get('label') == 'background_recovery':
+                    pending = agent.state.middle_context.get('background_tools_v1', {})
+                    for call_id, sig in (source.get('calls') or {}).items():
+                        if call_id in pending and pending[call_id].get('signature') == sig:
+                            pending[call_id]['recoverDelivery'] = True
 
             logger.info(
                 "InboxMiddleware: injecting %d HintBlock(s) into context "

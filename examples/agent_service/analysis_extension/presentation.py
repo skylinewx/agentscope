@@ -18,7 +18,7 @@ MANIFEST_MAX_BYTES = 64 * 1024
 PAGE_SIZE = 12
 MAX_PAGE_SIZE = 100
 CHART_ROWS = 12
-STATES = {"PRESENT": "已取得", "NO_VALUE": "来源无值", "NOT_APPLICABLE": "不适用",
+STATES = {"PRESENT": "已取得", "NO_VALUE": "来源无值", "NO_DATA": "无数据", "NOT_APPLICABLE": "不适用",
           "FAILED": "读取或解析失败", "NOT_QUERIED": "尚未查询", "CONFLICT": "存在冲突"}
 NAMES = {"COUNT": "有效数值", "SUM": "所选范围合计", "DIFFERENCE": "差额", "RATIO": "比值",
          "LINEAR": "已确认公式的算术构成", "CONVERT": "按规则换算"}

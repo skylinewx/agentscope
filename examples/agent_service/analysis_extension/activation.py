@@ -13,6 +13,9 @@ CONFIG_FIELDS = frozenset({"schemaVersion", "activation", "capabilities", "sourc
 def validate_config(config):
     if not isinstance(config, dict) or config.get("schemaVersion") != 1:
         raise AnalysisError("UNSUPPORTED_VERSION", "分析扩展配置版本不受支持。")
+    # Older deployments may still have the retired sample override.
+    if 'allocationPrecision' in config:
+        config = {k:v for k,v in config.items() if k != 'allocationPrecision'}
     if set(config) - CONFIG_FIELDS:
         raise AnalysisError("INVALID_CONFIG", "分析配置包含不支持的字段。")
     if config.get("activation", "auto") not in ("auto", "disabled"):

@@ -40,8 +40,8 @@ def describe(items, scope, operation):
         'grain': sorted(item.get('grain', [])),
         'dimensions': {key: value for key, value in item.get('dimensions', {}).items() if key not in varying},
     }) for item in items}
-    if len(signatures) != 1:
-        raise AnalysisError('METRIC_CONFLICT', 'DESCRIBE 不能混合指标、时期、单位、粒度或来源口径；请按实际输入分别统计。')
+    if len(signatures) != 1 and not _monthly_observations(items, varying):
+        raise AnalysisError('METRIC_CONFLICT', 'DESCRIBE 需要同口径观测。逐月统计请选同一来源列、同一情景的月度数据。')
     places = operation.get('decimalPlaces', 2)
     top = operation.get('top')
     direction = operation.get('direction', 'desc')
@@ -124,8 +124,29 @@ def describe(items, scope, operation):
     }
 
 
+def _monthly_observations(items, varying):
+    """A monthly series may vary by date, while each other business coordinate is fixed."""
+    from .period_trends import observed_period
+
+    if 'DATATIME' not in varying:
+        return False
+    periods = [observed_period(fact) for fact in items]
+    if any(not p or p[4] != 'Y' for p in periods) or len(set(periods)) != len(items):
+        return False
+    columns = ('captureRef', 'stepId', 'batchId', 'columnName', 'bindingRef')
+    if not all(items[0].get(key) for key in columns):
+        return False
+    return len({digest([
+        *(fact.get(key) for key in columns), fact.get('sourceMeasureCode'), fact.get('metricKey'),
+        fact.get('unit'), fact.get('scale'), fact.get('dataContext'), fact.get('calcType'),
+        fact.get('aggregation'), sorted(fact.get('grain', [])),
+        {k: v for k, v in (fact.get('dimensions') or {}).items() if k != 'DATATIME'},
+    ]) for fact in items}) == 1
+
+
 def formula_check_summary(trace):
     """分开目标本层与全部表内计算层，避免把一个 MATCH 概括为整条公式闭合。"""
+    from .formula_check_summary import checked_without_amount
     nodes = [node for node in trace.get('nodes', []) if node.get('expression') and not node.get('boundary')]
     matched = [node for node in nodes if node.get('localCheck', {}).get('status') == 'MATCH']
     mismatched = [node for node in nodes if node.get('localCheck', {}).get('status') == 'MISMATCH']
@@ -141,7 +162,7 @@ def formula_check_summary(trace):
             'arithmeticPolicy': trace.get('arithmeticPolicy'),
             'nullAsZeroRefs': trace.get('nullAsZeroRefs', []),
             'localMismatchedCount': len(mismatched), 'localUnavailableCount': len(blocked),
-            'allLocalChecksCompleted': bool(nodes) and not blocked,
+            'allLocalChecksCompleted': bool(nodes) and all(checked_without_amount(n.get('localCheck') or {}) for n in blocked),
             'allLocalChecksMatch': bool(nodes) and len(matched) == len(nodes),
             'exceptions': exceptions[:20], 'exceptionCount': len(exceptions),
             **({'differenceGuidance': '列出来源值、复算值和差额。差额方向只说明相差多少；归因需要另有业务依据。'} if mismatched else {}),
@@ -167,7 +188,7 @@ def document_inputs(artifact):
                                        'dimensions': {**target.get('effectiveDimensions', {}), **target.get('dimensions', {})}},
                         localStatus=trace['targetLocalCheck']['status'], recursiveStatus=trace['status'],
                         checkSummary=formula_check_summary(trace),
-                        usage='首次组织本表公式图形时读 report-generation 的 references/formula-visualization-examples.md；已读同版本则复用。绑定此 FORMULA dataset，完整多项加减按 node.waterfall.steps 全部贡献绘制横向瀑布图，保留后台已返回的相关下层，可折叠；展开深度由后台决定，未见底不影响已有内容展示，不要求继续展开；明细表和部分项目比较不能代替完整构成。乘除等非线性用关系图或计算步骤，单输入传递用衔接说明，不追查表外。预算原始空值保留，contributions 已使用实际运算输入；不因 operand.value 为 null 而跳过已有 waterfall。无数值的计算字段保留 null，不用 Python 重写公式。')
+                        usage='首次组织本表公式图形时读 report-generation 的 references/formula-visualization-examples.md；已读同版本则复用。绑定此 FORMULA dataset，同指标按时期的加总用 node.periodTrend 展示各期来源值；其他加减节点按 node.waterfall.steps 绘制贡献瀑布图，保留后台已返回的相关下层，可折叠；展开深度由后台决定，未见底不影响已有内容展示，不要求继续展开；明细表和部分项目比较不能代替完整构成。乘除等非线性用关系图或计算步骤，单输入传递用衔接说明，不追查表外。预算原始空值保留，contributions 已使用实际运算输入；不因 operand.value 为 null 而跳过已有 waterfall。无数值的计算字段保留 null，不用 Python 重写公式。')
         elif operator == 'DESCRIBE' and value.get('statistics'):
             item.update(dataset={'valueRef': value['derivedId']}, kind='TABULAR',
                         scalarFields=['value', *value['counts'], *value['statistics']],

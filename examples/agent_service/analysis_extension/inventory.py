@@ -1,6 +1,7 @@
 """Read-only, bounded discovery over captured data in one authorized session."""
 import json
 from .adapters import default_sources
+from .dimension_display import inspect_record
 from .actions import source_identity
 from .models import AnalysisError, digest, bounded_page
 
@@ -85,7 +86,7 @@ def inventory(store, owner, offset, limit, member_dimension=None, search=None, d
                     expected not in (item.get('measureCode'), item.get('sourceMeasureCode')) if key == 'measureCode'
                     else item.get(key) != expected) for key, expected in filters.items()): continue
             if search and search not in json.dumps(item, ensure_ascii=False): continue
-            rows.append(item)
+            rows.append(inspect_record(item, member_dimension))
     from .inspect_pages import character_page
     def pack(selected):
         if detail == "full": return {"items": selected, "contexts": {}}

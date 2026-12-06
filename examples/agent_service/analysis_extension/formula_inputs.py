@@ -2,6 +2,7 @@
 from copy import deepcopy
 
 from .models import AnalysisError
+from .formulas import reference_candidates
 
 
 def expand_selections(sources, captures, selections):
@@ -32,9 +33,14 @@ def expand_selections(sources, captures, selections):
             adapter = sources.for_capture(captures[reference])
             catalogs[catalog_key] = (adapter.catalog(captures[reference], grid_selection={**current, 'includeFormulaDependencies': True})
                                     if adapter.adapter_id == 'budget-v2' else adapter.catalog(captures[reference]))
-        cells = [item for item in catalogs[catalog_key] if item.get('stepId') == current['stepId']
+        items = [item for item in catalogs[catalog_key] if item.get('stepId') == current['stepId']
                  and all(current.get(key) is None or item.get(key) == current[key]
                          for key in ('observationId', 'bindingRef', 'executionPeriod'))]
+        cells = [item for item in items if item.get('cellKey')]
+        if items and not cells:
+            raise AnalysisError('FORMULA_STRUCTURE_NOT_CAPTURED',
+                                '所选步骤返回了金额行。请使用同一业务坐标的表样观察读取该格的构成关系。',
+                                {'captureRef': reference, 'stepId': current['stepId'], 'cellKeys': current['cellKeys']})
         observations = {item.get('observationId') for item in cells}
         if len(observations) != 1:
             raise AnalysisError('FORMULA_OBSERVATION_AMBIGUOUS', '公式选择器须定位一个已捕获的观察，不能跨对象或时期拼接依赖。')
@@ -55,7 +61,7 @@ def expand_selections(sources, captures, selections):
             if not isinstance(structure, dict):
                 raise AnalysisError('FORMULA_STRUCTURE_NOT_CAPTURED', '当前观察没有标准公式结构，请通过 FORM_VIEW_QUERY 重新取得目标依赖。')
             for address in structure.get('references', []):
-                candidates = by_address.get(address, [])
+                candidates = reference_candidates(structure, address, by_address, by_key)
                 # 不猜缺失/歧义地址；核对结果会保留具体断点。
                 if len(candidates) == 1:
                     visit(candidates[0], depth + 1)

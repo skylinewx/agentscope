@@ -4,20 +4,77 @@ from decimal import Decimal, DecimalException, Inexact, localcontext
 import re
 
 from .comparison_scenes import affine
+from .budget_variance import comparison_coordinate, variance_dataset, variance_selection
 from .formulas import Expression
-from .formula_arithmetic import local_input_value
+from .formula_arithmetic import default_yuan_operand, local_input_value
 from .formatting import number_text, validate_number_format
-from .models import AnalysisError, decimal_value, decimal_text
+from .models import AnalysisError, decimal_value, decimal_text, digest
+
+
+def budget_actual_pair(value, facts, contexts):
+    if value.get('operator') == 'ARITHMETIC':
+        return budget_actual_operands(value.get('inputRefs') or [], facts, contexts)
+    return None
+
+
+def budget_actual_operands(refs, facts, contexts):
+    """The comparison chart plots the two source amounts in budget/actual order."""
+    if len(refs) != 2 or any(not isinstance(ref, str) or ref not in facts for ref in refs):
+        return None
+    by_scene = {facts[ref].get('dimensions', {}).get('MD_SCENE'): facts[ref] for ref in refs}
+    if set(by_scene) != {'BUDGET', 'ACTUAL'}:
+        return None
+    budget, actual = by_scene['BUDGET'], by_scene['ACTUAL']
+    source = comparison_coordinate(budget, contexts)
+    same_units = (budget.get('unit'), budget.get('scale')) == (actual.get('unit'), actual.get('scale'))
+    if not (same_units or default_yuan_operand(budget, actual) or default_yuan_operand(actual, budget)):
+        return None
+    if source is None or source != comparison_coordinate(actual, contexts) or any(f.get('valueState') != 'PRESENT'
+            or f.get('valueType', 'DECIMAL_STRING') != 'DECIMAL_STRING' for f in (budget, actual)):
+        return None
+    return budget, actual
+
+
+def selected_budget_actual(artifact, facts, contexts):
+    """Identify one comparable subject from an explicit selection or the two formula targets."""
+    groups = [g for g in artifact.get('scope', {}).get('inputGroups', []) if g.get('role') in ('PRIMARY', 'REFERENCE')]
+    if groups:
+        if (len(groups) != 2 or not any(g['role'] == 'PRIMARY' for g in groups)
+                or any(not g.get('complete') or len(g.get('factRefs', [])) != 1 for g in groups)):
+            return None, None
+        refs = [g['factRefs'][0] for g in groups]
+    else:
+        refs = list(dict.fromkeys((v.get('formulaTrace') or {}).get('targetFactRef')
+                    for v in artifact.get('derivedValues', []) if v.get('operator') == 'FORMULA_CHECK'))
+    pair = budget_actual_operands(refs, facts, contexts)
+    return ('source_pair_' + digest([f['factId'] for f in pair])[:24], pair) if pair else (None, None)
+
+
+def ordered_table(ref, records):
+    from .business_dataset import table
+    columns = [{'name': name, 'label': label, 'type': kind} for name, label, kind in (
+        ('factRef', '来源引用', 'STRING'), ('objectLabel', '对象', 'STRING'), ('value', '数值', 'DECIMAL_STRING'),
+        ('display', '展示值', 'STRING'), ('unit', '计量单位', 'STRING'))]
+    return table(columns, records, ref=ref, kind='ORDERED')
+
+
+def budget_actual_dataset(ref, pair, fmt):
+    unit = pair[0].get('unit') or pair[1].get('unit') or ''
+    records = [{**fact_record(fact, fmt), 'objectLabel': label, 'unit': unit}
+               for fact, label in zip(pair, ('预算数', '实际数'))]
+    return ordered_table(ref, records)
 
 
 def compile_datasets(artifact, specifications):
     if not isinstance(specifications, list) or len(specifications) > 50:
         raise AnalysisError('INVALID_DOCUMENT_DATASET', 'datasets 最多 50 个集合。', {'path': '/document/datasets'})
     facts = {f['factId']: f for f in artifact['facts']}
+    contexts = {item['sourceContextId']: item for item in artifact.get('sourceContexts', [])}
     from .presentation_options import label_resolver
     labels = artifact.get('presentation', {}).get('labels') or []
     measure_names = label_resolver(artifact)(labels, '/presentation/labels')['measure'] if labels else {}
     derived = {v['derivedId']: v for v in artifact['derivedValues']}
+    selected_ref, selected_pair = selected_budget_actual(artifact, facts, contexts)
     result, refs = {}, set()
     for index, spec in enumerate(specifications):
         path = f'/document/datasets/{index}'
@@ -28,6 +85,19 @@ def compile_datasets(artifact, specifications):
             if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,63}', key) or key in result:
                 raise AnalysisError('INVALID_DOCUMENT_DATASET', '集合 key 必须唯一，使用字母开头的 1～64 位标识。')
             ref = spec.get('valueRef')
+            fmt = spec.get('format')
+            if fmt is not None: validate_number_format(fmt)
+            if isinstance(ref, str) and ref.startswith('budget_variance_') and 'nodeRefs' not in spec:
+                selection = variance_selection(artifact, facts, contexts)
+                if selection and ref == selection[0]:
+                    result[key], used = variance_dataset(selection, fmt)
+                    refs.update(used)
+                    continue
+            if selected_pair and ref == selected_ref and 'nodeRefs' not in spec:
+                source_refs = [f['factId'] for f in selected_pair]
+                result[key] = {**budget_actual_dataset(ref, selected_pair, fmt), 'valueRef': ref, 'inputRefs': source_refs}
+                refs.update(source_refs)
+                continue
             value = derived.get(ref) if isinstance(ref, str) else None
             if value is None:
                 raise AnalysisError('INVALID_VALUE_REF', '集合 valueRef 引用当前版本的 SORT/RANK、FORMULA_CHECK 或 RECONCILE 结果。')
@@ -38,19 +108,16 @@ def compile_datasets(artifact, specifications):
                                   and bool(value.get('formulaTrace', {}).get('nodes')))
             if value.get('calculationValidation') != 'PASS' and not formula_diagnostic:
                 raise AnalysisError('UNSUPPORTED_CLAIM', '该计算未通过执行条件检查，不能绑定集合。')
-            fmt = spec.get('format')
-            if fmt is not None: validate_number_format(fmt)
             if 'nodeRefs' in spec and value['operator'] != 'FORMULA_CHECK':
                 raise AnalysisError('INVALID_DOCUMENT_DATASET', 'nodeRefs 仅用于 FORMULA_CHECK。')
-            if value['operator'] in ('SORT', 'RANK'):
-                from .business_dataset import table, rows as named_rows
-                columns = [{'name': name, 'label': label, 'type': kind} for name, label, kind in (
-                    ('factRef', '来源引用', 'STRING'), ('objectLabel', '对象', 'STRING'),
-                    ('value', '数值', 'DECIMAL_STRING'), ('display', '展示值', 'STRING'), ('unit', '计量单位', 'STRING'))]
-                data = table(columns, [fact_record(facts[ref], fmt) for ref in value['orderedFactIds']],
-                             ref=ref, kind='ORDERED')
+            pair = budget_actual_pair(value, facts, contexts)
+            if pair:
+                data = budget_actual_dataset(ref, pair, fmt)
+            elif value['operator'] in ('SORT', 'RANK'):
+                from .business_dataset import rows as named_rows
+                data = ordered_table(ref, [fact_record(facts[key], fmt) for key in value['orderedFactIds']])
                 data.update(direction=value.get('direction', 'desc'),
-                            unavailable=named_rows(columns, [fact_record(facts[ref], fmt) for ref in
+                            unavailable=named_rows(data['columns'], [fact_record(facts[key], fmt) for key in
                                        value.get('unavailableFactIds', [])], prefix=ref + ':unavailable'))
             elif value['operator'] == 'FORMULA_CHECK':
                 data = formula_dataset(value, facts, spec.get('nodeRefs'), fmt, measure_names)
@@ -101,8 +168,9 @@ def fact_context(fact):
 
 
 def fact_record(fact, fmt):
+    from .dimension_display import visible_headers
     return {**fact_context(fact), 'factRef': fact['factId'], 'objectLabel': fact.get('objectLabel', ''),
-            'headers': deepcopy(fact.get('headers', [])), 'unit': fact.get('unit') or '',
+            'headers': visible_headers(fact), 'unit': fact.get('unit') or '',
             'valueState': fact['valueState'], **amount(fact['value'] if fact['valueState'] == 'PRESENT' else None, fmt)}
 
 
@@ -116,23 +184,31 @@ def formula_dataset(value, facts, node_refs, fmt, aliases=None):
             or len(set(node_refs)) != len(node_refs)):
         raise AnalysisError('INVALID_DOCUMENT_DATASET', 'nodeRefs 选择实际 formulaTrace.nodes[].factRef，不能重复；每层保留全部直接操作数。')
     nodes = []
+    pending = {(entry['targetFactRef'], entry.get('address')): entry.get('reason')
+               for entry in trace.get('pendingDependencies', []) if entry.get('targetFactRef')}
     for ref in node_refs:
         node = known[ref]
+        if ref not in facts:
+            raise AnalysisError('INVALID_DOCUMENT_DATASET', '构成节点尚无可定位的来源记录。')
         if not node.get('expression') or node.get('boundary'):
             raise AnalysisError('INVALID_DOCUMENT_DATASET', 'nodeRefs 须选择可展开的公式节点，叶子/外部边界不会生成计算层。')
         from .formula_labels import component_labels
         from .formatting import formula_text
-        references = dict.fromkeys([ref] + [dep['factRef'] for dep in node['dependencies']])
+        dependencies = node['dependencies']
+        bound = [dep for dep in dependencies if dep.get('factRef') in facts]
+        unresolved = [{'address': dep['address'], 'reason': pending.get((ref, dep['address'])) or 'DEPENDENCY_NOT_RESOLVED'}
+                      for dep in dependencies if dep.get('factRef') not in facts]
+        references = dict.fromkeys([ref] + [dep['factRef'] for dep in bound])
         labels = component_labels([facts[key] for key in references], aliases or {})
-        operands = [{**fact_record(facts[dep['factRef']], fmt), 'shortLabel': labels[dep['factRef']]} for dep in node['dependencies']]
+        operands = [{**fact_record(facts[dep['factRef']], fmt), 'shortLabel': labels[dep['factRef']]} for dep in bound]
         for operand in operands:
             if node.get('arithmeticPolicy'):
                 operand['calculationValue'] = amount(local_input_value(node, facts[operand['factRef']]), fmt)
                 operand['nullAsZero'] = operand['factRef'] in node.get('localCheck', {}).get('nullAsZeroRefs', [])
-        address_refs = {dep['address']: dep['factRef'] for dep in node['dependencies']}
+        address_refs = {dep['address']: dep['factRef'] for dep in bound}
         tree = Expression(node['expression']).tree
-        local_checked = node.get('localCheck', {}).get('status') in ('MATCH', 'MISMATCH')
-        recursive_checked = node.get('status') in ('MATCH', 'MISMATCH')
+        local_checked = not unresolved and node.get('localCheck', {}).get('status') in ('MATCH', 'MISMATCH')
+        recursive_checked = not unresolved and node.get('status') in ('MATCH', 'MISMATCH')
         item = {**fact_record(facts[ref], fmt), 'operands': operands, 'shortLabel': labels[ref],
                 'sourceExpression': node['expression'],
                 'displayExpression': formula_text(tree, {addr: labels[key] for addr, key in address_refs.items()}),
@@ -152,6 +228,10 @@ def formula_dataset(value, facts, node_refs, fmt, aliases=None):
                 'nullAsZeroRefs': deepcopy(node.get('localCheck', {}).get('nullAsZeroRefs', [])),
                 'zeroDivisorCount': node.get('localCheck', {}).get('zeroDivisorCount', 0),
                 'additive': False}
+        if unresolved:
+            item.update(unresolvedOperands=unresolved, localStatus='BLOCKED', recursiveStatus='BLOCKED')
+            nodes.append(item)
+            continue
         # Exact coefficients are an optional capability, never a business attribution.
         try:
             with localcontext() as context:
@@ -168,16 +248,54 @@ def formula_dataset(value, facts, node_refs, fmt, aliases=None):
                     contributions.append({'factRef': dep['factRef'], 'coefficient': decimal_text(coefficient), **amount(raw, fmt)})
                 item.update(additive=True, contributions=contributions,
                             constant=amount(decimal_text(coefficients.get(None, Decimal(0))), fmt))
-                waterfall = formula_waterfall(item, fmt)
-                if waterfall is not None:
-                    item['waterfall'] = waterfall
+                trend = formula_period_trend(item, facts[ref], [facts[op['factRef']] for op in operands])
+                if trend is not None:
+                    item['periodTrend'] = trend
+                else:
+                    waterfall = formula_waterfall(item, fmt)
+                    if waterfall is not None:
+                        item['waterfall'] = waterfall
         except (AnalysisError, DecimalException):
             pass  # A nonlinear formula retains its tree and operands, without fake additive bars.
         nodes.append(item)
     from .native_analysis import formula_check_summary
     return {'kind': 'FORMULA', 'targetFactRef': trace['targetFactRef'], 'nodes': nodes,
+            **({'scenarioFormula': deepcopy(trace['scenarioFormula'])} if trace.get('scenarioFormula') else {}),
             'checkSummary': formula_check_summary(trace),
             'differenceConvention': 'source minus calculated; local uses direct source inputs; recursive expands internal formulas'}
+
+
+def formula_period_trend(node, parent, inputs):
+    """Prove an additive partition of one cell's period using the bound formula and full coordinates."""
+    from .budget_period_selection import bounds
+    from .dimension_display import hidden_dimensions
+    from .period_trends import Group, observed_period, plot_geometry
+    outer = bounds(observed_period(parent))
+    if (not outer or len(inputs) < 2 or 'DATATIME' in hidden_dimensions(parent)
+            or node['constant']['value'] != '0' or any(Decimal(c['coefficient']) != 1 for c in node['contributions'])):
+        return None
+
+    def identity(fact):
+        return (fact.get('bindingRef'), fact.get('sourceContextId'), fact.get('measureCode') or fact.get('sourceMeasureCode'),
+                fact.get('unit'), fact.get('scale'), {k: v for k, v in (fact.get('dimensions') or {}).items() if k != 'DATATIME'})
+
+    expected = identity(parent)
+    if not all(expected[:3]) or any(identity(fact) != expected for fact in inputs):
+        return None
+    periods = [observed_period(fact) for fact in inputs]
+    spans = [bounds(period) for period in periods]
+    if (None in spans or any('DATATIME' in hidden_dimensions(fact) for fact in inputs)
+            or len({period[4] for period in periods}) != 1 or len(set(periods)) != len(periods)):
+        return None
+    spans.sort()
+    if spans[0][0] != outer[0] or spans[-1][1] != outer[1] or any(a[1] != b[0] for a, b in zip(spans, spans[1:])):
+        return None
+    group = Group(('formula', node['factRef']), node['shortLabel'], node.get('unit') or '', parent.get('formName') or '')
+    for fact, period in zip(inputs, periods):
+        value = fact.get('value') if fact.get('valueState') == 'PRESENT' else None
+        group.add((), (), period, None, value, fact['factId'])
+    chart = group.chart()
+    return plot_geometry(chart) if chart else None
 
 
 def formula_waterfall(node, fmt):
@@ -223,7 +341,10 @@ def formula_waterfall(node, fmt):
 def reference_tree(tree, references):
     """Keep operator precedence and fact identity, without cell expressions in UI data."""
     kind = tree[0]
-    if kind == 'ref': return {'kind': 'ref', 'factRef': references[tree[1]]}
+    if kind == 'ref':
+        if tree[1] not in references:
+            return {'kind': 'unresolved', 'address': tree[1]}
+        return {'kind': 'ref', 'factRef': references[tree[1]]}
     if kind == 'number': return {'kind': 'number', 'value': tree[1]}
     if kind == 'sum': return {'kind': 'sum', 'operands': [reference_tree(t, references) for t in tree[1]]}
     if kind == 'unary': return {'kind': 'unary', 'operator': tree[1], 'operand': reference_tree(tree[2], references)}

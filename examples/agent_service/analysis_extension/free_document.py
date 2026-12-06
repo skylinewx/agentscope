@@ -69,6 +69,11 @@ class DocumentCheck(HTMLParser):
         self.source = source
         self.lines = source.splitlines(keepends=True)
         self.head_end = None
+        self.body_end = None
+        self.main_end = None
+        self.summary_end = None
+        self.section_summaries = []
+        self.first_trend_start = None
         self.counts = {'html': 0, 'head': 0, 'body': 0}
         self.ids = set()
         self.scripts = 0
@@ -82,7 +87,17 @@ class DocumentCheck(HTMLParser):
             fail('INVALID_DOCUMENT_BINDING', '占位符仅用于 HTML 文本；脚本使用 window.analysisData。', '/document/html')
         self.text_slots.update(keys)
 
+    def source_offset(self):
+        line, col = self.getpos()
+        return sum(map(len, self.lines[:line-1])) + col
+
     def handle_endtag(self, tag):
+        if tag == 'body':
+            self.body_end = self.source_offset()
+        elif tag == 'main':
+            self.main_end = self.source_offset()
+        elif tag == 'section' and self.section_summaries and self.section_summaries.pop():
+            self.summary_end = self.source_offset()
         if tag == self.raw_text:
             self.raw_text = None
 
@@ -99,17 +114,21 @@ class DocumentCheck(HTMLParser):
         if tag in ('script', 'style'):
             self.raw_text = tag
         pairs = dict(attrs)
+        if tag == 'section':
+            self.section_summaries.append(bool({'summary', 'conclusion'} &
+                                               set(((pairs.get('class') or '') + ' ' + (pairs.get('id') or '')).split())))
         if 'data-analysis-trend' in pairs:
             if tag != 'div' or self.counts['body'] != 1 or self.raw_text:
                 fail('INVALID_DOCUMENT_BINDING', '时期折线图放在正文的 div 容器内。', '/document/html')
             self.trend_refs.append(pairs['data-analysis-trend'] or '')
+            if self.first_trend_start is None:
+                self.first_trend_start = self.source_offset()
         if len(pairs) != len(attrs):
             fail('INVALID_DOCUMENT_HTML', '同一元素不能包含重复属性。', '/document/html')
         if tag in self.counts:
             self.counts[tag] += 1
         if tag == 'head':
-            line, col = self.getpos()
-            self.head_end = sum(map(len, self.lines[:line-1])) + col + len(self.get_starttag_text())
+            self.head_end = self.source_offset() + len(self.get_starttag_text())
         if tag in ('base', 'iframe', 'frame', 'frameset', 'object', 'embed', 'portal'):
             fail('DOCUMENT_EXTERNAL_CONTENT', f'页面不接受 {tag}；图形在当前文档内生成。', '/document/html')
         if tag == 'meta' and 'http-equiv' in pairs:
@@ -134,7 +153,7 @@ class DocumentCheck(HTMLParser):
                     fail('DOCUMENT_EXTERNAL_CONTENT', '页面仅使用内部锚点、内联图形及内嵌图片。', '/document/html', attribute=attr)
 
 
-def compile_document(artifact, document):
+def compile_document(artifact, document, *, service=None):
     if not isinstance(document, dict) or set(document) - {'title', 'markdown', 'html', 'bindings', 'datasets'} or ('markdown' in document) == ('html' in document):
         fail('INVALID_DOCUMENT', 'document 需要 title 和一份冻结的 Markdown 或 HTML 正文。')
     title, source = (document.get(k) for k in ('title', 'html'))
@@ -142,12 +161,39 @@ def compile_document(artifact, document):
     if not isinstance(title, str) or not title.strip() or len(title) > 300:
         fail('INVALID_DOCUMENT', '页面需要简短的业务标题。', '/document/title')
     from .display_tables import display_facts
+    from .allocation_evidence import estimate_notes, report_comparison_view, report_plan_refs, report_values
     artifact = {**artifact, 'facts': display_facts(artifact['facts'])}
     figures = []
     appendix_counts = {}
+    selected = [v['derivedId'] for v in artifact.get('derivedValues', ()) if v.get('derivedId') and v.get('allocationEvidence')]
     if 'markdown' in document:
         from .report_markdown import compile_source
         source, specifications, figures = compile_source(artifact, document, appendix_counts)
+        selected = report_plan_refs(artifact, figures, source if '|' in document['markdown'] else None)
+    review_view, baselines = (report_comparison_view(service, artifact, selected=selected) if service is not None
+                              else ({**artifact, 'derivedValues':report_values(artifact, selected)}, {}))
+    notes = list(dict.fromkeys(note for value in review_view.get('derivedValues', [])
+                               for note in estimate_notes(value.get('allocationEvidence') or {})))
+    for value in review_view.get('derivedValues', ()):
+        comparison = (value.get('allocationEvidence') or {}).get('comparison') or {}
+        if comparison.get('baselineOrigin') == 'RECONSTRUCTED':
+            note = f"本次按{comparison['historyPeriod']}的实际支出和同一套年度额度重建了历史版月表，两版差额以这张月表为基准。"
+            if note not in notes:
+                notes.append(note)
+    if 'markdown' in document:
+        additions = []
+        if notes and isinstance(document['markdown'], str) and document['markdown'].strip():
+            # Keep the downloadable text and the rendered conclusion in agreement.
+            lines = [re.sub(r'([\\`*_\[\]{}<>#|])', r'\\\1', note) for note in notes]
+            extra = [line for line in lines if line not in document['markdown']]
+            additions.extend(extra)
+        if (getattr(service, 'turn', None) and service.turn.state.get('allocationHistory')
+                and any(v.get('allocationEvidence') for v in artifact.get('derivedValues', ()))):
+            from .allocation_display import missing_plan_figures
+            additions.extend(missing_plan_figures(review_view, source, figures))
+        if additions:
+            document = {**document, 'markdown': document['markdown'].rstrip() + '\n\n' + '\n\n'.join(additions)}
+            source, specifications, figures = compile_source(artifact, document, appendix_counts)
         document = {**document, 'datasets': specifications}
     if not isinstance(source, str) or not source.strip():
         fail('INVALID_DOCUMENT', '页面 HTML 不能为空。', '/document/html')
@@ -235,16 +281,35 @@ def compile_document(artifact, document):
     partial = artifact.get('partialReason')
     unknown = used - set(payload) - ({PARTIAL_SLOT} if partial else set())
     if unknown:
-        fail('INVALID_DOCUMENT_BINDING', 'HTML 中的占位标识未在 bindings 声明。', '/document/html', unknownKeys=sorted(unknown))
+        source_path = '/document/markdown' if 'markdown' in document else '/document/html'
+        fail('INVALID_DOCUMENT_BINDING', '正文中的数值占位符缺少来源。请在 document.bindings 中绑定当前分析的事实或计算结果。',
+             source_path, unknownKeys=sorted(unknown), bindingPath='/document/bindings',
+             bindingOperation='replace' if 'bindings' in document else 'add')
     checked = DocumentCheck(source)
     checked.feed(source)
     checked.close()
     if checked.counts != {'html': 1, 'head': 1, 'body': 1} or checked.head_end is None:
         fail('INVALID_DOCUMENT_HTML', '提交完整 HTML 文档，包含唯一的 html、head、body。', '/document/html')
+    inserts = []
+    if 'html' in document and notes:
+        position = checked.summary_end or checked.main_end or checked.body_end
+        if position is None:
+            fail('INVALID_DOCUMENT_HTML', '分月编制报告需要闭合正文以展示建议数的依据。', '/document/html')
+        paragraphs = ''.join('<p>' + escape(note).replace('{', '&#123;') + '</p>' for note in notes)
+        inserts.append((position, paragraphs))
     if partial and PARTIAL_SLOT not in checked.text_slots:
         fail('PARTIAL_RESULT_UNDISCLOSED', '部分交付须在可见正文放置 {{analysisPartialReason}}，位置与样式由模型决定。', '/document/html')
-    from .period_trends import selected_trends, trend_catalog
-    trends = selected_trends(trend_catalog(artifact), checked.trend_refs)
+    from .period_trends import covering_period_comparison, selected_trends, trend_catalog
+    catalog = trend_catalog(artifact)
+    if 'html' in document and (pair := covering_period_comparison(catalog)) and pair not in checked.trend_refs:
+        # Keep authored figures bound to their original refs. Supply the shared-axis comparison once.
+        position = checked.first_trend_start if checked.first_trend_start is not None else checked.body_end
+        if position is not None:
+            inserts.append((position, f'<div data-analysis-trend="{escape(pair)}"></div>'))
+            checked.trend_refs.append(pair)
+    for position, markup in sorted(inserts, key=lambda item: item[0], reverse=True):
+        source = source[:position] + markup + source[position:]
+    trends = selected_trends(catalog, checked.trend_refs)
     if 'markdown' in document:
         refs.update(fact['factId'] for fact in artifact['facts'])
     if not bindings and not datasets and not trends and not refs:
@@ -266,13 +331,17 @@ def compile_document(artifact, document):
                 fail('ORDER_DATASET_REQUIRED', '已声明的排序须绑定 document.datasets 并遍历 rows，不能仅绑定金额后手排。',
                      '/document/datasets', valueRef=ref, taskId=task['taskId'])
     frame_data = {'values': payload, 'sets': datasets, 'staticKeys': sorted(checked.text_slots & set(payload))}
-    if trends:
-        frame_data['trends'] = trends
+    frame_data['trends'] = trends or {}
     data_json = json.dumps(frame_data, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c').replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
     frame_key = digest({'rendererVersion': 'static-bindings-3', 'source': source,
                         'data': payload, 'sets': datasets, 'trends': trends, 'partialReason': partial})
     runtime = Path(__file__).with_name('document_runtime.js').read_text('utf-8').replace('FRAME_KEY', json.dumps(frame_key))
-    trend_runtime = Path(__file__).with_name('document_trend.js').read_text('utf-8') if trends else ''
+    formula_trends = [node['periodTrend']['trendRef'] for dataset in datasets.values() if dataset.get('kind') == 'FORMULA'
+                      for node in dataset.get('nodes', []) if node.get('periodTrend')]
+    trend_refs = list(dict.fromkeys([*trends, *formula_trends]))
+    trend_runtime = Path(__file__).with_name('document_trend.js').read_text('utf-8') if trend_refs else ''
+    if any(chart.get('periodComparison') for chart in trends.values()):
+        trend_runtime += '\n' + Path(__file__).with_name('document_period_comparison.js').read_text('utf-8')
     runtime = runtime.replace('/* TREND_COMPONENT */', trend_runtime)
     if 'data-analysis-waterfalls' in source:
         component = Path(__file__).with_name('document_waterfalls.js').read_text('utf-8')
@@ -296,12 +365,29 @@ def compile_document(artifact, document):
     compiled = replace(source[:checked.head_end]) + injection + replace(source[checked.head_end:])
     if len(compiled.encode('utf-8')) > MAX_DOCUMENT_BYTES:
         fail('DOCUMENT_TOO_LARGE', '绑定后的页面超过展示容量，请缩小展示范围。')
+    from .allocation_display import require_proposal_source, shows_monthly_proposal, verify_report_tables
+    turn = getattr(service, 'turn', None)
+    if turn:
+        from .budget_variance import attainment_basis, check_attainment_conclusion
+        from .turn_completion import _VisibleText
+        question = turn.state.get('request') or ''
+        basis = attainment_basis(artifact, question)
+        if basis:
+            visible = _VisibleText()
+            visible.feed(source)
+            check_attainment_conclusion(basis, question, document.get('markdown') or ''.join(visible.parts))
+    if turn and (window := turn.state.get('allocationHistory')) and shows_monthly_proposal(artifact, compiled):
+        require_proposal_source(service, review_view, window, '/document')
+    forecast = turn.state.get('forecastFollowup') if turn and not turn.state.get('comparisonPlan') else None
+    verify_report_tables(review_view, compiled, forecast=forecast)
     return {'version': DOCUMENT_VERSION, 'title': title.strip(), 'html': compiled,
+            **({'allocationBaselines': baselines} if baselines else {}),
+            **({'allocationOutputRefs': selected} if selected and 'markdown' in document else {}),
             **({'markdown': document['markdown'], 'figureSources': figures, 'sourceTableCounts': appendix_counts} if 'markdown' in document else {}),
             'contentDigest': digest(compiled), 'frameKey': frame_key,
             'bindings': deepcopy(bindings), 'valueRefs': sorted(refs | dataset_refs),
             'datasets': datasets, 'datasetBindings': deepcopy(document.get('datasets', [])),
-            **({'periodTrendRefs': list(trends)} if trends else {}),
+            **({'periodTrendRefs': trend_refs} if trend_refs else {}),
             'staticBindingKeys': sorted(checked.text_slots), 'hasScripts': bool(checked.scripts),
             'numericBindingKeys': sorted(key for key, value in payload.items() if value['value'] is not None and value['field'] != 'unit'),
             'bindingCount': len(bindings), 'datasetCount': len(datasets)}

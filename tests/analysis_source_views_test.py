@@ -11,6 +11,164 @@ from analysis_extension.followup_scope import remember_subject
 
 
 class SourceViewTests(PresentationCase):
+    async def test_published_comparison_exposes_only_used_reference_rows_without_changing_subject(self):
+        from unittest.mock import patch
+        from analysis_extension.source_views import followup_directory
+
+        capture = self.prepare_sources()
+        raw = {'captureRef': capture, 'stepId': 'batch', 'batchId': 'batch-A', 'columnNames': ['metric1']}
+        primary = register(self.service.turn, {**raw, 'rowIndices': [0]})
+        scope = {'analysisRef': 'report:1', 'selections': [{**primary['selection'], 'role': 'PRIMARY',
+                                                            'sourceRef': primary['sourceRef']}]}
+        context = {'contextRef': 'comparison', 'kind': 'DELIVERED', 'analysisRef': 'report:1',
+                   'request': '按月对照两组数', 'subjectScope': scope, 'captureRefs': [capture]}
+        turn = TurnCompletion(self.service, {'request': '哪个月差额最大？', 'businessContexts': [context],
+                                             'inheritedScope': scope, 'selectedContextRefs': ['comparison']})
+        reference = {**raw, 'columnNames': ['metric2'], 'role': 'REFERENCE'}
+        fact = {'inputRole': 'REFERENCE', 'columnName': 'metric2', 'batchId': 'batch-A',
+                'stepId': 'batch', 'captureRefs': [capture], 'rowIndex': 1, 'objectId': 'shown'}
+        artifact = {'publicationState': 'PUBLISHED', 'scope': {'referenceMembers': ['shown']},
+                    'plan': {'selections': [reference]}, 'facts': [fact, {**fact, 'rowIndex': 0, 'objectId': 'other'}]}
+        with patch.object(self.store, 'get_analysis', return_value=artifact):
+            self.assertEqual(directory(turn)['total'], 1)
+            catalog = followup_directory(turn, None, 0, 6, None)
+            self.assertIn('AnalysisInspect', catalog['markdown'])
+            rows = [s for s in catalog['sources'] if 'REFERENCE' in s.get('roles', [])]
+            self.assertEqual(len(rows), 1)
+            chosen = self.store.get_source_view(OWNER, rows[0]['sourceRef'])['selection']
+            self.assertEqual((chosen['columnNames'], chosen['rowIndices']), (['metric2'], [1]))
+            self.assertEqual(directory(turn, source_ref=rows[0]['sourceRef'])['total'], 1)
+            self.assertEqual(followup_directory(turn, '按月对照两组数', 0, 6, ['comparison'])['total'], 2)
+            artifact['publicationState'] = 'DRAFT'
+            self.assertEqual(followup_directory(turn, None, 0, 6, ['comparison'])['total'], 1)
+        self.assertNotIn('adoptedInputs', turn.state)
+
+    async def test_full_multi_metric_requery_uses_the_original_native_target(self):
+        from analysis_extension.history_references import whole_table_requery
+        capture, receipt = business_fixture()
+        capture['request']['intentDraft'] = {'targets':[{'id':'service',
+            'businessPhrases':[{'text':'服务预算'}]}], 'sharedConditions':[]}
+        receipt['data']['resolution']['intentDraft'] = deepcopy(capture['request']['intentDraft'])
+        for index, rs in enumerate(receipt['data']['resultSets']):
+            for row in rs['rows']:
+                row['measureCode'] = ['AMOUNT','QUANTITY'][index]
+        update(capture, receipt)
+        ref = self.store.capture(OWNER, capture)
+        selections = [{'captureRef':ref, 'stepId':'batch', 'batchId':'batch-A', 'columnNames':[col]}
+                      for col in ('metric1','metric2')]
+        prev = {'turnKey':'earlier', 'contextRef':'ctx-svc', 'kind':'DELIVERED', 'status':'DIRECT',
+                'request':'查询年度服务预算', 'intent':{'metric':'服务预算','period':'2026年'},
+                'subjectScope':{'scopeRef':'original','selections':selections}, 'captureRefs':[ref]}
+        question = '再查一下服务预算'
+        turn = self.service.turn = TurnCompletion(self.service, {'turnKey':'again','request':question,
+            'businessContexts':[prev], 'queryCaptureRefs':[], 'failures':{}, 'buildRefs':[]})
+        refs = [{'use':'REQUERY', 'mention':question, 'contextRef':prev['contextRef']}]
+        reads = []
+        async def reader(current, original, request):
+            self.assertIs(current, turn)
+            self.assertEqual(original['request'], capture['request'])
+            reads.append(request)
+            current.state['queryCaptureRefs'].append('this-turn')
+            return ['this-turn'], None
+        self.service.requery_reader = reader
+        result = await self.service.task(mode='DIRECT',goal=question,references=refs,intent={'metric':'预算','period':'2026年'})
+        self.assertEqual(result['requeriedTable'], {'captureRefs':['this-turn'],'error':None})
+        self.assertEqual(reads[0]['intentDraft'], capture['request']['intentDraft'])
+        self.assertTrue({'contextId','querySessionId','requestId','conditionContext'}.isdisjoint(reads[0]))
+        self.assertEqual(len(reads), 1)
+        self.assertIsNone(whole_table_requery(turn, refs, {'metric':'另一个指标'}))
+        self.assertIsNone(whole_table_requery(turn, refs, {'period':'2027年'}))
+        turn.state['request'] = '再查一下服务预算，只看数量'
+        self.assertIsNone(whole_table_requery(turn, [{**refs[0], 'mention':turn.state['request']}], {'metric':'服务预算'}))
+        turn.state['request'] = question
+        turn.state['businessContexts'][0]['subjectScope']['selections'] = selections[:1]
+        self.assertIsNone(whole_table_requery(turn, refs, {'metric':'预算'}))
+
+    def test_labels_follow_selected_column_and_row_in_a_shared_result_set(self):
+        capture, receipt = business_fixture()
+        data = receipt['data']
+        first, second = data['resultSets']
+        for index, result in enumerate((first, second), 1):
+            for position, row in enumerate(result['rows'], 1):
+                row['title'] = f'对象{position}的指标{index}'
+        first['rows'].extend(second['rows'])
+        data['targets'] = [{'id':'t0','label':'经营指标','allOf':[]}]
+        data['resolution']['interpretations'] = deepcopy(data['targets'])
+        first['resolvedTerms'] = []
+        data['resultSets'] = [first]
+        data['summary']['resultSetCount'] = 1
+        update(capture, receipt)
+        capture_ref = self.store.capture(OWNER, capture)
+        selection = {'captureRef':capture_ref, 'stepId':'batch', 'batchId':'batch-A'}
+        turn = self.service.turn = TurnCompletion(self.service, {
+            'turnKey':'shared', 'request':'查询两个指标', 'queryCaptureRefs':[capture_ref],
+            'buildRefs':[], 'failures':{},
+        })
+        left = register(turn, {**selection, 'columnNames':['metric1']})
+        right = register(turn, {**selection, 'columnNames':['metric2']})
+        one = register(turn, {**selection, 'columnNames':['metric2'], 'rowIndices':[1]})
+        self.assertEqual([v['label'] for v in (left,right,one)],
+                         ['对象1的指标1','对象1的指标2','对象2的指标2'])
+        self.assertEqual([v['rowCount'] for v in (left,right,one)], [2,2,1])
+        self.assertEqual(len({v['sourceRef'] for v in (left,right,one)}), 3)
+        # A previously indexed view keeps its original reference and facts when
+        # it is next used, even if its old display label came from another column.
+        import json
+        legacy = {**right, 'sourceViewVersion':1,'label':left['label']}
+        with self.store._transaction() as db:
+            db.execute('UPDATE source_views SET data=? WHERE ref=? AND owner=?',
+                       (json.dumps(legacy), right['sourceRef'], OWNER.key))
+        from analysis_extension.source_views import select
+        adopted, = select(turn, [{'sourceRef':right['sourceRef']}])
+        self.assertEqual(adopted['label'], '对象1的指标2')
+        refreshed = self.store.get_source_view(OWNER, right['sourceRef'])
+        self.assertEqual(refreshed['selection'], right['selection'])
+        self.assertEqual(refreshed['label'], right['label'])
+
+    async def test_immediate_source_directory_and_matching_dual_declaration(self):
+        ref=self.prepare_sources()
+        raw={'captureRef':ref,'stepId':'batch','batchId':'batch-A','columnNames':['metric1']}
+        first=register(self.service.turn,raw)
+        recent=register(self.service.turn,{**raw,'rowIndices':[0]})
+        contexts=[]
+        for i,view in enumerate((first,recent)):
+            contexts.append({'turnKey':str(i),'contextRef':f'ctx{i}','kind':'DELIVERED','status':'DIRECT',
+                'request':['查看年度预算','查询全年预计构成'][i],'goal':'查数','intent':{},
+                'subjectScope':{'scopeRef':str(i),'selections':[view['selection']]},'captureRefs':[ref]})
+        question='刚才这笔预计中，哪项金额最高？'
+        turn=self.service.turn=TurnCompletion(self.service,{'turnKey':'now','request':question,'businessContexts':contexts,
+            'inheritedScope':contexts[0]['subjectScope'],'queryCaptureRefs':[],'failures':{},'buildRefs':[]})
+        sources=await self.service.task(action='sources')
+        self.assertEqual([r['sourceRef'] for r in sources['sources']],[recent['sourceRef']])
+        self.assertIn('查询全年预计构成',sources['markdown'])
+        ref_spec={'mention':'刚才这笔预计','use':'FACTS','sourceRef':recent['sourceRef'],'contextRef':'ctx1'}
+        with self.assertRaises(AnalysisError) as other:
+            await self.service.task(mode='DIRECT',goal=question,references=[ref_spec],subjectSources=[{'sourceRef':first['sourceRef']}])
+        self.assertEqual(other.exception.code,'DUPLICATE_INPUT')
+        await self.service.task(mode='DIRECT',goal=question,references=[ref_spec],subjectSources=[{'sourceRef':recent['sourceRef']}])
+        self.assertEqual(len(turn.state['adoptedInputs']),1)
+        self.assertEqual(turn.state['adoptedInputs'][0]['sourceRef'],recent['sourceRef'])
+
+    async def test_exact_no_data_and_source_null_survive_an_analysis_build(self):
+        from analysis_exact_cells_test import exact_fixture
+        capture, receipt = exact_fixture()
+        data = receipt['data']
+        batch = data['stepResults'][0]['batchResults'][0]['data']
+        batch['cellResults'][2].update(value=None, valueState='NO_DATA')
+        data['resultSets'][1]['rows'][0].update(value=None, valueState='NO_DATA')
+        batch['cellSummary'].update(presentCount=2, missingCount=1)
+        update(capture, receipt)
+        ref = self.store.capture(OWNER, capture)
+        turn = self.service.turn = TurnCompletion(self.service, {'turnKey': 'states', 'request': '分析两项数据',
+            'queryCaptureRefs': [ref], 'buildRefs': [], 'failures': {}})
+        sources = directory(turn)['sources']
+        await self.service.task(mode='ANALYSIS', goal='分析两项数据',
+                                subjectSources=[{'sourceRef': s['sourceRef']} for s in sources])
+        result = await self.service.build(operations=[], requestKey='mixed-value-states')
+        facts = self.store.get_analysis(OWNER, result['analysisRef'])['facts']
+        self.assertEqual({(f['sourceValueState'], f['valueState']) for f in facts if f['value'] is None},
+                         {('NULL_VALUE', 'NO_VALUE'), ('NO_DATA', 'NO_DATA')})
+
     async def test_searching_a_comparison_question_includes_its_reused_subject(self):
         ref = self.prepare_sources()
         raw = {'captureRef': ref, 'stepId': 'batch', 'batchId': 'batch-A', 'columnNames': ['metric1']}
@@ -220,6 +378,48 @@ class SourceViewTests(PresentationCase):
             with self.assertRaises(AnalysisError):
                 await self.service.task(mode='DIRECT', references=[{'use': use, 'mention': phrase, 'sourceCode': 'unknown'}])
 
+    async def test_form_reference_and_exact_preparation_share_one_verified_path(self):
+        from analysis_extension.followup_scope import prepare_request
+        from analysis_extension.history_references import apply_source_paths
+        capture, receipt = business_fixture()
+        cap = self.store.capture(OWNER, capture)
+        original = self.store.get_capture(OWNER, cap)
+        selection = {'captureRef': cap, 'stepId': 'batch', 'batchId': 'batch-A',
+                     'columnNames': ['metric1'], 'rowIndices': [0]}
+        previous = {'contextRef': 'old', 'turnKey': 'query', 'kind': 'DELIVERED', 'request': '查询费用',
+                    'status': 'DIRECT', 'captureRefs': [cap], 'subjectScope': {'selections': [selection]}}
+        turn = self.service.turn = TurnCompletion(self.service, {'turnKey': 'next', 'request': '在原表查这笔费用的构成',
+            'businessContexts': [previous], 'failures': {}, 'buildRefs': []})
+        ref = register(turn, selection)['sourceRef']
+        turn.state['historyReferences'] = [{'use': 'FORM', 'role': 'PRIMARY', 'sourceRef': ref,
+                                            'code': 'LRB', 'name': '利润表'}]
+        request = prepare_request(turn, original, {'purpose': 'PREPARE_MATERIALS',
+            'basis': {'kind': 'FACTS', 'sourceRef': ref}}, host_prepared=True)
+        self.assertEqual(request['basis']['source']['factIds'], ['f0-0'])
+        self.assertFalse(request.get('scope', {}).get('formCodes'))
+        # A fact from the other result set cannot prove the inherited form here.
+        request['basis']['source']['factIds'].append('f1-1')
+        apply_source_paths(turn, original, request, 'PRIMARY')
+        self.assertEqual(request['scope']['formCodes'], ['LRB'])
+
+    def test_accepted_components_reach_direct_review_without_a_new_query(self):
+        from analysis_extension.turn_completion import query_evidence, query_review_payloads
+        from analysis_extension.query_empty_result import empty_query_answer
+        previous = {'analysisRef': 'version-previous', 'rootFactRef': 'total-cell', 'form': '管理费用',
+                    'dimensions': {'MD_SCENE': 'FORECAST'}, 'count': 2, 'value': '100',
+                    'items': [{'name': '服务费', 'value': '80', 'unit': '元', 'state': 'PRESENT'},
+                              {'name': '固定电话费', 'value': '20', 'unit': '元', 'state': 'PRESENT'}]}
+        turn = self.service.turn = TurnCompletion(self.service, {'turnKey': 'again', 'request': '这笔预计哪项最大',
+            'queryCaptureRefs': [], 'failures': {}, 'buildRefs': [], 'referencedComponents': previous})
+        evidence = query_evidence(turn)
+        self.assertEqual(evidence['referencedComponents'], previous)
+        payload, = query_review_payloads({'userRequest': turn.state['request'], 'candidateAnswer': '服务费，80 元'}, evidence)
+        for text in ('version-previous', 'FORECAST', '固定电话费', '20', '服务费', '80'):
+            self.assertIn(text, payload.markdown)
+        self.assertIsNone(empty_query_answer(evidence))
+        del turn.state['referencedComponents']
+        self.assertIsNone(query_evidence(turn))
+
     async def test_directory_is_read_only_and_sources_are_owner_bound(self):
         self.prepare_sources()
         result = directory(self.service.turn)
@@ -249,6 +449,19 @@ class SourceViewTests(PresentationCase):
         restored = next_context_state(deepcopy(self.service.turn.state))
         self.assertNotIn('adoptedInputs', restored)
         self.assertEqual(len(restored['businessContexts'][-1]['adoptedInputs']), 2)
+
+    async def test_repeating_an_adopted_capture_preserves_both_selections(self):
+        ref = self.prepare_sources()
+        sources = directory(self.service.turn)['sources']
+        await self.service.task(mode='ANALYSIS', goal='比较所选指标', materials=[{'role': 'PRIMARY', 'kinds': ['VALUES']}],
+            subjectSources=[{'sourceRef': item['sourceRef'], 'role': 'PRIMARY'} for item in sources])
+        result = await self.service.build(captureRefs=[ref], operations=[], requestKey='repeat-adopted')
+        groups = self.store.get_analysis(OWNER, result['analysisRef'])['scope']['inputGroups']
+        self.assertEqual({g['sourceRef'] for g in groups}, {s['sourceRef'] for s in sources})
+        with self.assertRaises(AnalysisError) as changed:
+            await self.service.build(captureRefs=[ref, 'different'], scope={'label': '扩大范围'},
+                                     operations=[], requestKey='different-captures')
+        self.assertEqual(changed.exception.code, 'ADOPTED_INPUTS_MISMATCH')
 
     async def test_direct_build_remains_reviewable_after_result_is_indexed_next_turn(self):
         from unittest.mock import patch, AsyncMock

@@ -183,6 +183,73 @@ def identity_grouping_matches(capture, receipt, requirements, artifact):
     return matched
 
 
+def selected_period_requirements(capture, receipt, requirements, artifact):
+    """A chosen form can have complete native periods while another interpretation has unread periods."""
+    from .actions import source_identity
+    from .adapters.budget_v2 import data_context
+    from .budget_period_selection import checked_period_groups
+    data = receipt.get('data') or {}
+    inputs = (artifact or {}).get('scope', {}).get('inputGroups', [])
+    failures = data.get('unresolvedGroups') or []
+    if (capture.get('originalToolName') != 'execute_budget_query' or receipt.get('status') != 'PARTIAL'
+            or receipt.get('error') or receipt.get('resumeRef') or not inputs or not all(g.get('sourceRef') for g in inputs)
+            or not failures or any(f.get('code') != 'PERIOD_GROUP_INCOMPLETE' for f in failures)):
+        return set()
+    ref = capture['captureRef']
+    scoped = [(i, req) for i, req in enumerate(requirements) if req.get('captureRef') == ref
+              and req.get('candidates') == [{'dimCode': 'DATATIME'}]
+              and list(req.get('source') or []) == list(source_identity(capture))
+              and req.get('context') == data_context(receipt.get('context'))]
+    if not scoped:
+        return set()
+    selected = {fact.get('bindingRef') for fact in artifact.get('facts', []) if ref in fact.get('captureRefs', [])}
+    if not selected or None in selected:
+        return set()
+    results = data.get('resultSets') or []
+    chosen = [row for row in results if row['context']['target'].get('formBindingKey') in selected]
+    target_ids = {row.get('targetId') for row in chosen}
+    if (not chosen or not data.get('targets') or None in target_ids
+            or any(row.get('targetId') not in target_ids for row in results)):
+        return set()
+    # A second interpretation of one target may be outside the chosen inputs. A
+    # second requested target or an explicitly named second form remains required.
+    for target in data.get('targets', []):
+        rows = [r['context'] for r in chosen if r['targetId'] == target.get('id')]
+        if not rows:
+            return set()
+        scope = target.get('scope') or {}
+        for names, field in (('formNames', 'formName'), ('taskNames', 'taskName'),
+                             ('formCodes', 'formCode'), ('taskCodes', 'taskCode')):
+            covered = {r.get(field) or r['target'].get(field) for r in rows}
+            if not set(scope.get(names) or []) <= covered:
+                return set()
+    def form_key(row):
+        target = row['context']['target']
+        return target.get('taskCode'), target.get('formCode')
+    unselected_forms = {form_key(row) for row in results if row['context']['target'].get('formBindingKey') not in selected}
+    unselected_forms -= {form_key(row) for row in chosen}
+    if any(not f.get('taskCode') or not f.get('formCode') or
+           (f['taskCode'], f['formCode']) not in unselected_forms for f in failures):
+        return set()
+    for row in chosen:
+        if (row['context'].get('dataPeriodSelection') or {}).get('requestedGrain') not in ('Y', 'J', 'N'):
+            return set()
+        groups = checked_period_groups(row)
+        if not groups or not all(group['requestedReadComplete'] for group, _ in groups):
+            return set()
+    result_bindings = {row['context']['target'].get('formBindingKey') for row in results}
+    findings = {((item.get('binding') or item.get('bindingRef')), item.get('groupingKeyword')): item
+                for item in data.get('grouping', []) if item.get('basis') == 'DATA_PERIOD'
+                and item.get('groupBy') == {'dimCode': 'DATATIME'}}
+    resolved = set()
+    for index, req in scoped:
+        finding = findings.get((req.get('bindingRef'), req.get('keyword')))
+        if (finding and req['bindingRef'] in result_bindings
+                and all(findings.get((binding, req['keyword']), {}).get('status') == 'SUPPORTED' for binding in selected)):
+            resolved.add(index)
+    return resolved
+
+
 def grouping_issues(turn, artifact=None):
     """选定口径须有真实原生结果；明细已处于分组粒度时保留原生恒等路径。"""
     from .actions import source_identity
@@ -192,6 +259,7 @@ def grouping_issues(turn, artifact=None):
     if not requirements:
         return []
     matched = set()
+    selected_periods = set()
     refs = artifact['captureRefs'] if artifact is not None else turn.state.get('queryCaptureRefs', [])
     for ref in refs:
         capture = turn.service.store.get_capture(turn.service.owner, ref)
@@ -201,6 +269,8 @@ def grouping_issues(turn, artifact=None):
         if receipt.get('status') not in ('SUCCEEDED', 'PARTIAL'):
             continue
         matched.update(identity_grouping_matches(capture, receipt, requirements, artifact))
+        if not turn.state.get('selectedGroupingCaptureRefs'):
+            selected_periods.update(selected_period_requirements(capture, receipt, requirements, artifact))
         for step_id, table, _ in budget_batch.tables(receipt):
             if table.get('disposition') != 'SUCCEEDED' or not table.get('request', {}).get('aggregation'):
                 continue
@@ -215,6 +285,7 @@ def grouping_issues(turn, artifact=None):
                         and any(group in groups for group in requirement['candidates'])):
                     matched.add(index)
     completed_keywords = {requirements[index]['keyword'] for index in matched}
+    matched.update(selected_periods)
     issues = [{'code': 'GROUPING_RESULT_REQUIRED',
              'message': '本轮要求的分组尚未完成。须采用同来源、任务表样和范围的原生分组结果；直接维度已在完整查询明细中且无需再聚合时可继续分析，属性分组仍须原生聚合。未识别、元数据不完整与明确不支持须分别说明。',
              'groupingStatus': item['status'], 'groupingKeyword': item['keyword'],

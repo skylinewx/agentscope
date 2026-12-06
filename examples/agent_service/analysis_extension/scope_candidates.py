@@ -8,6 +8,68 @@ from .models import AnalysisError
 MODELS = {'BUDGET_TASK': '任务', 'BUDGET_FORM_TEMPLATE': '表样'}
 
 
+def check_released_form_subject(turn, origin, request):
+    """Keep the original business slice when a failed, provisional form interpretation is withdrawn."""
+    from .actions import source_identity
+    from .query_contract import model_arguments
+    state = turn.state
+    scope = request.get('scope') or {}
+    draft = request.get('intentDraft') or {}
+    targets = draft.get('targets') or []
+    intent = state.get('queryIntent') or {}
+    if (state.get('mode') != 'DIRECT' or len(targets) < 2 or request.get('basis') or request.get('groupBy')
+            or draft.get('valueFilter') or intent.get('form') or any(scope.get(k) for k in ('formNames','formCodes','bindings'))
+            or (state.get('intentDecisions', {}).get('form') or {}).get('operation') != 'CLEAR'):
+        return
+    question = state.get('request') or ''
+    phrases = {p.get('text') for t in targets for p in t.get('businessPhrases', []) if p.get('text')}
+    target_ids = {t.get('id') for t in targets}
+    # Distinct periods, target-specific filters, or named user operands are separate business requests.
+    if (len(phrases) < 2 or any(p in question for p in phrases)
+            or any(set(t) - {'id', 'periodText', 'businessPhrases'} for t in targets)
+            or len({t.get('periodText') for t in targets}) != 1
+            or any(s.get('targetIds') and set(s['targetIds']) != target_ids for s in draft.get('dimensionScopes', []))):
+        return
+    looked_up = set()
+    for ref in reversed(state.get('queryCaptureRefs', [])):
+        cap = turn.service.store.get_capture(turn.service.owner, ref)
+        old = cap.get('request') or {}
+        if (cap.get('originalToolName') != 'execute_budget_query' or source_identity(cap) != source_identity(origin)
+                or cap.get('turnKey') != state.get('turnKey') or old.get('question') != question
+                or old.get('contextId') != request.get('contextId')):
+            continue
+        forms = (old.get('scope') or {}).get('formNames') or []
+        prior = (old.get('intentDraft') or {}).get('targets') or []
+        if len(prior) != 1 or len(prior[0].get('businessPhrases', [])) != 1:
+            continue
+        term = prior[0]['businessPhrases'][0].get('text')
+        if not term or term not in question or '《' + term + '》' in question:
+            continue
+        if not forms and (old.get('scope') or {}) == scope:
+            # The original topic has already reached the service. Further reads may explore its results.
+            receipt = turn.service.sources.for_capture(cap).raw_receipt(cap['response'])
+            if receipt.get('status') == 'SUCCEEDED':
+                looked_up.add(term)
+            continue
+        if forms != [term] or term in looked_up or intent.get('metric') not in (None, '', term):
+            continue
+        receipt = turn.service.sources.for_capture(cap).raw_receipt(cap['response'])
+        if (receipt.get('error') or {}).get('code') != 'QUERY_SCOPE_SELECTION_REQUIRED':
+            continue
+        example = model_arguments(request)
+        target = example['intentDraft']['targets'][0]
+        target['businessPhrases'] = [{'text': term}]
+        example['intentDraft']['targets'] = [target]
+        for selector in example['intentDraft'].get('dimensionScopes', []):
+            if selector.get('targetIds'):
+                selector['targetIds'] = [target['id']]
+        raise AnalysisError('QUERY_BUSINESS_SUBJECT_NARROWED',
+            f'“{term}”原来同时是查询目标和待核实的表名。撤销表名后，请先按这个业务原词查询，'
+            '由本体返回匹配的指标；保留已确认的筛选和时期。',
+            {'subject':term, 'failedCaptureRef':ref, 'nextTask':{'mode':'DIRECT','goal':question,
+             'intent':{'metric':term,'form':None}, 'queryTargets':[target['id']]}, 'nextQuery':example})
+
+
 def candidates(receipt, capture):
     if capture.get('originalToolName') != 'search_entities' or receipt.get('status') != 'SUCCEEDED':
         return []

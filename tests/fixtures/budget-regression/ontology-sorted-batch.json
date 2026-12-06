@@ -1,0 +1,445 @@
+{
+  "request": {
+    "contractVersion": "2.0",
+    "contextId": "fixture-context",
+    "querySessionId": "fixture-session",
+    "plan": {
+      "steps": [
+        {
+          "id": "binding",
+          "operation": "RESOLVE_ENTITY",
+          "resourceRefs": [
+            "urn:budget:task-form:v1:dXJuOnd4OmJ1ZGdldDpzb3VyY2Uvc2hhcmVkLWJ1ZGdldC1maXh0dXJlL3Jlc291cmNlL0JVREdFVF9UQVNLL1RBU0s.dXJuOnd4OmJ1ZGdldDpzb3VyY2Uvc2hhcmVkLWJ1ZGdldC1maXh0dXJlL3Jlc291cmNlL0JVREdFVF9GT1JNX1RFTVBMQVRFL1BST0ZJVA"
+          ]
+        },
+        {
+          "id": "batch",
+          "operation": "BATCH_DATA_QUERY",
+          "inputs": [
+            "binding"
+          ],
+          "batchQuery": {
+            "metrics": [
+              {
+                "selection": {
+                  "periodCode": "2026N0001",
+                  "measureCode": "Z",
+                  "targetDimensions": {
+                    "ACCOUNT": "PROFIT"
+                  }
+                }
+              },
+              {
+                "selection": {
+                  "periodCode": "2026N0001",
+                  "measureCode": "Z",
+                  "targetDimensions": {
+                    "ACCOUNT": "COST"
+                  }
+                }
+              }
+            ],
+            "batchDimensions": [
+              {
+                "dimCode": "DATATIME",
+                "values": [
+                  "2026N0001"
+                ]
+              },
+              {
+                "dimCode": "MD_ORG",
+                "all": true
+              }
+            ],
+            "orderBy": [
+              {
+                "field": "metric1",
+                "direction": "DESC"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "receipt": {
+    "contractVersion": "2.0",
+    "status": "SUCCEEDED",
+    "context": {
+      "contextId": "fixture-context",
+      "sourceId": "shared-budget-fixture",
+      "snapshotId": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+      "asOf": "2026-11-14T02:00:00Z",
+      "schemaHash": "b2a5cd54457551b9549cac622cd4a580e3aeec8fb79e7939951e7b956aedfcb8",
+      "semanticCatalogVersion": "fixture-catalog",
+      "projectionGeneration": null,
+      "permissionStatus": "NOT_INTEGRATED"
+    },
+    "querySessionId": "fixture-session",
+    "executionId": "fixture-execution",
+    "data": {
+      "stepResults": [
+        {
+          "stepId": "batch",
+          "operation": "BATCH_DATA_QUERY",
+          "rows": [],
+          "formResults": [],
+          "batchResults": [
+            {
+              "resultType": "BATCH_RESULT",
+              "batchId": "cceeb48a-af93-4432-8b57-7e840f679c2e",
+              "disposition": "SUCCEEDED",
+              "message": "批量查询成功",
+              "readAt": "2026-11-14T02:00:00Z",
+              "request": {
+                "batchDimensions": [
+                  {
+                    "dimCode": "DATATIME",
+                    "values": [
+                      "2026N0001"
+                    ]
+                  },
+                  {
+                    "dimCode": "MD_ORG",
+                    "all": true
+                  }
+                ],
+                "orderBy": [
+                  {
+                    "field": "metric1",
+                    "direction": "DESC"
+                  }
+                ],
+                "budTaskId": "task",
+                "metrics": [
+                  {
+                    "name": "metric1",
+                    "cellExp": "M_N[Z,MD_SCENE=\"BUDGET\",ACCOUNT=\"PROFIT\"]",
+                    "dimValMap": {
+                      "MD_ORG": "A",
+                      "MD_SCENE": "BUDGET",
+                      "MD_STAGE": "FINAL",
+                      "DATATIME": "2026N0001"
+                    },
+                    "viewId": "view"
+                  },
+                  {
+                    "name": "metric2",
+                    "cellExp": "M_N[Z,MD_SCENE=\"BUDGET\",ACCOUNT=\"COST\"]",
+                    "dimValMap": {
+                      "MD_ORG": "A",
+                      "MD_SCENE": "BUDGET",
+                      "MD_STAGE": "FINAL",
+                      "DATATIME": "2026N0001"
+                    },
+                    "viewId": "view"
+                  }
+                ]
+              },
+              "metrics": [
+                {
+                  "name": "metric1",
+                  "context": {
+                    "baseContext": {
+                      "contextId": "fixture-context",
+                      "sourceId": "shared-budget-fixture",
+                      "snapshotId": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+                      "asOf": "2026-11-14T02:00:00Z",
+                      "schemaHash": "b2a5cd54457551b9549cac622cd4a580e3aeec8fb79e7939951e7b956aedfcb8",
+                      "semanticCatalogVersion": "fixture-catalog",
+                      "projectionGeneration": null,
+                      "permissionStatus": "NOT_INTEGRATED"
+                    },
+                    "target": {
+                      "formBindingKey": "urn:budget:task-form:v1:dXJuOnd4OmJ1ZGdldDpzb3VyY2Uvc2hhcmVkLWJ1ZGdldC1maXh0dXJlL3Jlc291cmNlL0JVREdFVF9UQVNLL1RBU0s.dXJuOnd4OmJ1ZGdldDpzb3VyY2Uvc2hhcmVkLWJ1ZGdldC1maXh0dXJlL3Jlc291cmNlL0JVREdFVF9GT1JNX1RFTVBMQVRFL1BST0ZJVA",
+                      "formCode": "PROFIT",
+                      "viewId": "view",
+                      "taskCode": "TASK",
+                      "taskId": "task",
+                      "mainTaskId": "task",
+                      "viewSchemeId": "year-scheme",
+                      "formulaSchemeId": "formula",
+                      "organizationCategory": "ORG"
+                    },
+                    "period": "2026N0001",
+                    "requestedDimensions": {
+                      "MD_SCENE": "BUDGET",
+                      "DATATIME": "2026N0001",
+                      "MD_ORG": "A"
+                    },
+                    "effectiveDimensions": {
+                      "MD_ORG": "A",
+                      "MD_SCENE": "BUDGET",
+                      "MD_STAGE": "FINAL",
+                      "DATATIME": "2026N0001"
+                    },
+                    "dimensionOrigins": {
+                      "MD_ORG": "USER",
+                      "MD_SCENE": "USER",
+                      "MD_STAGE": "SOURCE_RESOLVED",
+                      "DATATIME": "USER"
+                    }
+                  },
+                  "selectionObservationId": "bcef0c5f-75c2-4f76-b8a8-be133ebc102a",
+                  "selectionCellKey": "2:2",
+                  "measureCode": "Z",
+                  "cellExp": "M_N[Z,MD_SCENE=\"BUDGET\",ACCOUNT=\"PROFIT\"]",
+                  "selectedDimensions": {
+                    "MD_STAGE": "FINAL",
+                    "DATATIME": "2026N0001",
+                    "MD_ORG": "A",
+                    "MD_SCENE": "BUDGET",
+                    "ACCOUNT": "PROFIT"
+                  },
+                  "cellDimensions": {
+                    "ACCOUNT": "PROFIT",
+                    "DATATIME": "2026N0001",
+                    "MD_SCENE": "BUDGET"
+                  },
+                  "headers": [
+                    "净利润",
+                    "金额"
+                  ],
+                  "requestedExpression": null,
+                  "formName": "合成利润表",
+                  "taskName": "合成年度任务",
+                  "dimensionModels": {},
+                  "periodBinding": "EXECUTION"
+                },
+                {
+                  "name": "metric2",
+                  "context": {
+                    "baseContext": {
+                      "contextId": "fixture-context",
+                      "sourceId": "shared-budget-fixture",
+                      "snapshotId": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+                      "asOf": "2026-11-14T02:00:00Z",
+                      "schemaHash": "b2a5cd54457551b9549cac622cd4a580e3aeec8fb79e7939951e7b956aedfcb8",
+                      "semanticCatalogVersion": "fixture-catalog",
+                      "projectionGeneration": null,
+                      "permissionStatus": "NOT_INTEGRATED"
+                    },
+                    "target": {
+                      "formBindingKey": "urn:budget:task-form:v1:dXJuOnd4OmJ1ZGdldDpzb3VyY2Uvc2hhcmVkLWJ1ZGdldC1maXh0dXJlL3Jlc291cmNlL0JVREdFVF9UQVNLL1RBU0s.dXJuOnd4OmJ1ZGdldDpzb3VyY2Uvc2hhcmVkLWJ1ZGdldC1maXh0dXJlL3Jlc291cmNlL0JVREdFVF9GT1JNX1RFTVBMQVRFL1BST0ZJVA",
+                      "formCode": "PROFIT",
+                      "viewId": "view",
+                      "taskCode": "TASK",
+                      "taskId": "task",
+                      "mainTaskId": "task",
+                      "viewSchemeId": "year-scheme",
+                      "formulaSchemeId": "formula",
+                      "organizationCategory": "ORG"
+                    },
+                    "period": "2026N0001",
+                    "requestedDimensions": {
+                      "MD_SCENE": "BUDGET",
+                      "DATATIME": "2026N0001",
+                      "MD_ORG": "A"
+                    },
+                    "effectiveDimensions": {
+                      "MD_ORG": "A",
+                      "MD_SCENE": "BUDGET",
+                      "MD_STAGE": "FINAL",
+                      "DATATIME": "2026N0001"
+                    },
+                    "dimensionOrigins": {
+                      "MD_ORG": "USER",
+                      "MD_SCENE": "USER",
+                      "MD_STAGE": "SOURCE_RESOLVED",
+                      "DATATIME": "USER"
+                    }
+                  },
+                  "selectionObservationId": "bcef0c5f-75c2-4f76-b8a8-be133ebc102a",
+                  "selectionCellKey": "3:2",
+                  "measureCode": "Z",
+                  "cellExp": "M_N[Z,MD_SCENE=\"BUDGET\",ACCOUNT=\"COST\"]",
+                  "selectedDimensions": {
+                    "MD_STAGE": "FINAL",
+                    "DATATIME": "2026N0001",
+                    "MD_ORG": "A",
+                    "MD_SCENE": "BUDGET",
+                    "ACCOUNT": "COST"
+                  },
+                  "cellDimensions": {
+                    "ACCOUNT": "COST",
+                    "DATATIME": "2026N0001",
+                    "MD_SCENE": "BUDGET"
+                  },
+                  "headers": [
+                    "成本",
+                    "金额"
+                  ],
+                  "requestedExpression": null,
+                  "formName": "合成利润表",
+                  "taskName": "合成年度任务",
+                  "dimensionModels": {},
+                  "periodBinding": "EXECUTION"
+                }
+              ],
+              "data": {
+                "fixedDimValMap": {
+                  "MD_SCENE": "BUDGET"
+                },
+                "fixedDimNameMap": {},
+                "resolvedPeriods": [
+                  {
+                    "dimCode": "DATATIME",
+                    "values": [
+                      "2026N0001"
+                    ]
+                  }
+                ],
+                "rangeSummary": {
+                  "dimensions": [
+                    {
+                      "dimCode": "DATATIME",
+                      "memberCount": 1
+                    },
+                    {
+                      "dimCode": "MD_ORG",
+                      "memberCount": 5
+                    }
+                  ],
+                  "targetCombinationCount": 5,
+                  "alignedRowCount": 5,
+                  "matchedTargetCount": 5,
+                  "filteredOutRowCount": 0
+                },
+                "columns": [
+                  {
+                    "name": "DATATIME",
+                    "label": "时期",
+                    "type": "STRING"
+                  },
+                  {
+                    "name": "DATATIME_NAME",
+                    "label": "时期名称",
+                    "type": "STRING"
+                  },
+                  {
+                    "name": "MD_ORG",
+                    "label": "机构",
+                    "type": "STRING"
+                  },
+                  {
+                    "name": "MD_ORG_NAME",
+                    "label": "机构名称",
+                    "type": "STRING"
+                  },
+                  {
+                    "name": "metric1",
+                    "label": "金额",
+                    "type": "DECIMAL_STRING",
+                    "unit": "",
+                    "fixedDimValMap": {
+                      "ACCOUNT": "PROFIT"
+                    },
+                    "fixedDimNameMap": {}
+                  },
+                  {
+                    "name": "metric2",
+                    "label": "金额",
+                    "type": "DECIMAL_STRING",
+                    "unit": "",
+                    "fixedDimValMap": {
+                      "ACCOUNT": "COST"
+                    },
+                    "fixedDimNameMap": {}
+                  }
+                ],
+                "rows": [
+                  [
+                    "2026N0001",
+                    "2026年",
+                    "A",
+                    "测试单位A",
+                    "30000.00",
+                    "29000.00"
+                  ],
+                  [
+                    "2026N0001",
+                    "2026年",
+                    "B",
+                    "测试单位B",
+                    "20000.00",
+                    "25000.00"
+                  ],
+                  [
+                    "2026N0001",
+                    "2026年",
+                    "C",
+                    "测试单位C",
+                    "10000.00",
+                    "40000.00"
+                  ],
+                  [
+                    "2026N0001",
+                    "2026年",
+                    "E",
+                    "测试单位E",
+                    "0.00",
+                    "200.00"
+                  ],
+                  [
+                    "2026N0001",
+                    "2026年",
+                    "D",
+                    "测试单位D",
+                    null,
+                    null
+                  ]
+                ],
+                "rowCount": 5
+              },
+              "columnRoles": {
+                "DATATIME": {
+                  "kind": "DIMENSION",
+                  "valueColumn": "DATATIME",
+                  "dimCode": "DATATIME"
+                },
+                "DATATIME_NAME": {
+                  "kind": "NAME",
+                  "valueColumn": "DATATIME",
+                  "dimCode": "DATATIME"
+                },
+                "MD_ORG": {
+                  "kind": "DIMENSION",
+                  "valueColumn": "MD_ORG",
+                  "dimCode": "MD_ORG"
+                },
+                "MD_ORG_NAME": {
+                  "kind": "NAME",
+                  "valueColumn": "MD_ORG",
+                  "dimCode": "MD_ORG"
+                },
+                "metric1": {
+                  "kind": "METRIC",
+                  "valueType": "DECIMAL_STRING"
+                },
+                "metric2": {
+                  "kind": "METRIC",
+                  "valueType": "DECIMAL_STRING"
+                }
+              },
+              "diagnostics": {}
+            }
+          ],
+          "exactness": "EXACT"
+        }
+      ]
+    },
+    "evidence": [
+      {
+        "evidenceId": "fixture-evidence",
+        "kind": "BUDGET_BATCH",
+        "fact": {
+          "batchId": "cceeb48a-af93-4432-8b57-7e840f679c2e"
+        }
+      }
+    ],
+    "completeness": {
+      "enumerationExhausted": true,
+      "semanticCompleteness": "UNVERIFIED"
+    }
+  }
+}

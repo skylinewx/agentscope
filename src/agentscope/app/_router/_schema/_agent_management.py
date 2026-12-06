@@ -16,6 +16,11 @@ class SaveManagedAgent(CreateAgentRequest):
     revision: str | None = None
 
 
+class DeleteAgentsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agent_ids: list[str] = Field(min_length=1, max_length=2048)
+
+
 class CopyAgentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=100)

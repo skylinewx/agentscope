@@ -38,6 +38,10 @@ from ._session_summary import SessionSummary
 class StorageBase(ABC):
     """The storage abstract base class."""
 
+    async def local_workspace_bindings(self) -> dict[tuple[str, str], set[str]] | None:
+        """Owners and agents using each local workspace. None means exclusivity is unknown."""
+        return None
+
     async def list_session_summaries(
         self,
         user_id: str,

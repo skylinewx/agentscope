@@ -3,7 +3,11 @@
 
 import asyncio
 import os
+import shutil
+import stat
 import time
+from collections import Counter
+from pathlib import Path
 
 from typing_extensions import deprecated
 
@@ -187,6 +191,57 @@ class LocalWorkspaceManager(WorkspaceManagerBase):
             return
         ws, _ = entry
         await self._safe_close(ws)
+
+    def agent_directory(self, agent_id: str) -> Path:
+        """Resolve exactly one real child of the configured local workspace root."""
+        root = Path(self._basedir)
+        if (not agent_id or agent_id in {".", ".."} or any(c in agent_id for c in "/\\:")
+                or agent_id.rstrip(". ") != agent_id or Path(agent_id).is_reserved()):
+            raise ValueError("智能体工作空间目录名无效。")
+        target = root / agent_id
+        if target.resolve().parent != root or target.resolve() != target:
+            raise ValueError("智能体工作空间路径指向其他目录。")
+        if target.exists() or target.is_symlink():
+            info = target.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError("智能体工作空间不是独立目录。")
+        return target
+
+    async def exclusive_agent_directories(self, user_id: str, targets: list[str]) -> set[str]:
+        if self._isolation != IsolationPolicy.PER_AGENT or self._storage is None:
+            return set()
+        bindings = await self._storage.local_workspace_bindings()
+        if bindings is None:
+            return set()
+        # Local paths use the agent ID across accounts. An explicit workspace ID
+        # can also be borrowed by a session of a different agent.
+        paths = Counter(os.path.normcase(aid) for _, aid in bindings)
+        workspaces = Counter(wid for refs in bindings.values() for wid in refs)
+        cached_paths = {wid: Path(ws.workdir) for wid, (ws, _) in self._cache.items()}
+        return {
+            aid for aid in targets if (user_id, aid) in bindings
+            and paths[os.path.normcase(aid)] == 1
+            and all(workspaces[wid] == 1 and
+                    (wid not in cached_paths or cached_paths[wid] == Path(self._basedir) / aid)
+                    for wid in bindings[user_id, aid])
+        }
+
+    async def remove_private_agent_directory(self, user_id: str, agent_id: str) -> None:
+        """Release cached handles and remove the verified exclusive agent directory."""
+        def remove():
+            directory = self.agent_directory(agent_id)
+            if directory.exists():
+                shutil.rmtree(directory)
+
+        async with self._lock:
+            target = self.agent_directory(agent_id)
+            for wid, (workspace, _) in list(self._cache.items()):
+                if Path(workspace.workdir) == target:
+                    await workspace.close()
+                    self._cache.pop(wid, None)
+            await asyncio.to_thread(remove)
+            self._reserved.pop((user_id, agent_id), None)
 
     async def close_all(self) -> None:
         """Close every cached workspace in parallel.

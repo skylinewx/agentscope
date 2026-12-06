@@ -47,6 +47,7 @@ imports the bus; bus code never imports storage.
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from enum import StrEnum
 
 from ..message_bus import MessageBus, MessageBusKeys
@@ -336,6 +337,8 @@ class SessionService:
         user_id: str,
         agent_id: str,
         session_id: str,
+        *,
+        removing_private_directory: bool = False,
     ) -> bool:
         """Cancel, delete and bus-purge a single session.
 
@@ -404,7 +407,10 @@ class SessionService:
 
         # Best-effort: a workspace that cannot be resolved (backend
         # down, sandbox gone) must not fail a committed deletion.
-        if deleted and self._workspace_manager and workspace_id:
+        if deleted and removing_private_directory:
+            if self._resource_service is not None:
+                await self._resource_service.retire_session_clients(user_id, agent_id, session_id)
+        elif deleted and self._workspace_manager and workspace_id:
             try:
                 workspace = await self._workspace_manager.get_workspace(
                     user_id,
@@ -489,7 +495,10 @@ class SessionService:
         # storage is leader-detach + team-record + index cleanup.
         return await self._storage.delete_team(user_id, team_id)
 
-    async def delete_agent(self, user_id: str, agent_id: str) -> bool:
+    async def delete_agent(
+        self, user_id: str, agent_id: str, *,
+        purge_private_workspace: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
         """Cancel, delete and bus-purge every session and schedule
         owned by an agent, then drop the agent record.
 
@@ -523,7 +532,8 @@ class SessionService:
         # Collected before the sessions go, since a deleted session can
         # no longer tell us which workspace held the agent's skills.
         workspaces: dict[str, str] = {}
-        for session in await self._storage.list_sessions(user_id, agent_id):
+        for summary in await self._storage.list_session_summaries(user_id, agent_id):
+            session = summary.session
             if session.config.workspace_id:
                 workspaces[session.config.workspace_id] = session.id
             if session.team_id is not None:
@@ -551,7 +561,10 @@ class SessionService:
                             if mid != agent_id
                         ]
                         await self._storage.upsert_team(user_id, team)
-            await self.delete_session(user_id, agent_id, session.id)
+            if purge_private_workspace is None:
+                await self.delete_session(user_id, agent_id, session.id)
+            else:
+                await self.delete_session(user_id, agent_id, session.id, removing_private_directory=True)
 
         for schedule in await self._storage.list_schedules(user_id):
             if schedule.agent_id == agent_id:
@@ -560,6 +573,8 @@ class SessionService:
         # Best-effort: a workspace that cannot be resolved (backend
         # down, sandbox gone) must not fail a committed deletion.
         for workspace_id, session_id in workspaces.items():
+            if purge_private_workspace is not None:
+                break
             if not self._workspace_manager:
                 break
             try:
@@ -582,6 +597,9 @@ class SessionService:
         # those re-runs are idempotent no-ops because the records were
         # already removed above. What remains is the agent record,
         # the agent index entry, and team back-reference scrubbing.
+        # Keep the owner record retryable if private files are still locked.
+        if purge_private_workspace is not None:
+            await purge_private_workspace()
         return await self._storage.delete_agent(user_id, agent_id)
 
     async def delete_schedule(

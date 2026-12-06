@@ -13,6 +13,7 @@ import { modelApi } from '@/api/model';
 import type { ChatModelConfig, ModelCard } from '@/api/types';
 import { AnalysisTables } from '@/components/chat/analysis/AnalysisTables';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog';
+import { AgentSelect } from '@/components/select/AgentSelect';
 import { AutocompleteInput } from '@/components/ui/autocomplete-input';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -21,8 +22,9 @@ import { Disclosure } from '@/components/ui/disclosure';
 import { SelectField, SelectOption } from '@/components/ui/select-field';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import i18n from '@/i18n';
+import { loadCredentialModels } from '@/lib/credential-models';
 import type { AnalysisTable } from '@/lib/workspace-analysis';
-import { AgentEditorPage } from '@/pages/agents';
+import { AgentEditorPage, AgentsPage } from '@/pages/agents';
 import { CopyAgentDialog } from '@/pages/agents/CopyAgentDialog';
 import { JsonField, ModelField } from '@/pages/agents/fields';
 import { MemoryFiles } from '@/pages/agents/MemoryFiles';
@@ -242,6 +244,188 @@ function AutocompleteHarness({ inDialog = false }: { inDialog?: boolean }) {
 	);
 }
 const tests: [string, () => Promise<void>][] = [
+	[
+		'批量删除连接中断时只确认服务端已回报的智能体',
+		async () => {
+			const originalFetch = window.fetch;
+			const done: string[] = [];
+			try {
+				const bytes = new TextEncoder().encode('{"id":"甲","removed":true}\n');
+				window.fetch = async () => new Response(new ReadableStream({
+					start(controller) {
+						controller.enqueue(bytes.slice(0, 8));
+						controller.enqueue(bytes.slice(8));
+						controller.close();
+					},
+				}));
+				let interrupted = false;
+				try {
+					await managementApi.deleteBatch(owner.id, ['甲', '乙'], new AbortController().signal,
+						(result) => done.push(result.id));
+				} catch (error) {
+					interrupted = error instanceof Error && error.message.includes('中断');
+				}
+				assert(interrupted && done.join() === '甲', '断流后应保留未确认项供重试');
+			} finally {
+				window.fetch = originalFetch;
+			}
+		},
+	],
+	[
+		'同提供方的凭据共用一次模型查询，每个凭据都可以选择',
+		async () => {
+			const credentials = Array.from({ length: 1351 }, (_, i) => ({
+				...agent, id: String(i), data: { type: i === 0 ? 'other' : 'deepseek' },
+			}));
+			const calls: string[] = [];
+			const groups = await loadCredentialModels(credentials, async (provider) => {
+				calls.push(provider);
+				return provider === 'other' ? [] : ['model'];
+			}, new AbortController().signal, false);
+			assert(calls.length === 2 && groups.deepseek.length === 1350 && !groups.other, '应按提供方合并查询');
+			assert(groups.deepseek[1349].credential.id === '1350', '模型选择应保留每个凭据的 ID');
+		},
+	],
+	[
+		'聊天智能体按名称片段搜索，支持中文输入法、键盘和鼠标选择',
+		async () => {
+			const first = {
+				...agent,
+				id: 'g1-base',
+				data: { ...agent.data, name: '预算回归-G1-base' },
+			};
+			const shared = {
+				...agent,
+				id: 'shared-agent',
+				editable: false,
+				data: { ...agent.data, name: '预算回归-G1-共享' },
+			};
+			const changes: string[] = [];
+			render(
+				<AgentSelect
+					agents={[agent, first, shared]}
+					value={agent.id}
+					onChange={(id) => changes.push(id)}
+				/>,
+			);
+			const trigger = byText<HTMLButtonElement>('button', agent.data.name, container);
+			const openSearch = async () => {
+				trigger.click();
+				await until(() => document.activeElement?.matches('input[role="combobox"]'));
+				return document.activeElement as HTMLInputElement;
+			};
+			let input = await openSearch();
+			const options = () => document.querySelectorAll<HTMLElement>('[role="option"]');
+			type(input, '  回归-g1  ');
+			await until(() => options().length === 2);
+			assert(options()[0].textContent === first.data.name, '名称中间的中英文片段应匹配');
+			assert(options()[1].textContent?.includes(i18n.t('common.readOnly')), '共享标记应保留');
+			key(input, 'Enter', { isComposing: true });
+			assert(!changes.length, '中文输入法确认不能切换智能体');
+			key(input, 'ArrowDown');
+			await until(() => input.getAttribute('aria-activedescendant') === options()[1].id);
+			key(input, 'Enter');
+			await until(() => !input.isConnected && document.activeElement === trigger);
+			assert(changes.join() === shared.id, '回车应按 ID 切换到高亮的共享智能体');
+
+			input = await openSearch();
+			assert(input.value === '' && options().length === 3, '重新打开应显示完整列表');
+			type(input, '不存在的名字');
+			await until(
+				() =>
+					input.closest('[role="dialog"]')?.querySelector('[role="status"]')?.textContent ===
+					i18n.t('chat.agent.noSearchResults'),
+			);
+			key(input, 'Enter');
+			assert(options().length === 0 && changes.length === 1, '无匹配时回车不能切换智能体');
+			type(input, '');
+			await until(() => options().length === 3);
+			key(input, 'Escape');
+			await until(() => !input.isConnected && document.activeElement === trigger);
+			assert(changes.length === 1, '取消搜索应保留原选择');
+
+			input = await openSearch();
+			type(input, 'base');
+			await until(() => options().length === 1);
+			options()[0].click();
+			await until(() => !input.isConnected);
+			assert(changes.join() === `${shared.id},g1-base`, '鼠标应选择筛选后的智能体');
+		},
+	],
+	[
+		'批量删除只处理筛选出的智能体，跨用户同 ID 的失败项可以单独重试',
+		async () => {
+			const other = { ...owner, id: 'other-owner', username: 'other' };
+			const keep = {
+				...agent,
+				id: 'keep',
+				created_at: '2026-01-01',
+				updated_at: '2026-12-01',
+			};
+			const first = {
+				...agent,
+				created_at: '2026-02-01',
+				data: { ...agent.data, name: '批量甲' },
+			};
+			const second = {
+				...first,
+				user_id: other.id,
+				created_at: '2026-03-01',
+				data: { ...agent.data, name: '批量乙' },
+			};
+			let rows = [keep, first, second];
+			const calls: string[] = [];
+			managementApi.list = async () => ({
+				agents: rows,
+				users: [owner, other],
+				admin: true,
+				total: rows.length,
+			});
+			const originalDelete = managementApi.deleteBatch;
+			managementApi.deleteBatch = async (userId, ids, _signal, acknowledge) => {
+				calls.push(userId);
+				assert(ids.length === 1 && ids[0] === agent.id, '筛选外的智能体不能进入删除请求');
+				if (userId === owner.id && calls.length === 2) {
+					acknowledge({ id: agent.id, removed: false, error: '模拟删除失败' });
+				} else {
+					rows = rows.filter((row) => row.id !== agent.id || row.user_id !== userId);
+					acknowledge({ id: agent.id, removed: true });
+				}
+			};
+			try {
+				router = createMemoryRouter([{ path: '/agents', element: <AgentsPage /> }], {
+					initialEntries: ['/agents'],
+				});
+				render(<RouterProvider router={router} />);
+				await until(() => container.querySelector('article h2')?.textContent === '批量乙');
+				type(
+					container.querySelector<HTMLInputElement>('[aria-label="搜索智能体"]')!,
+					'批量',
+				);
+				click('批量删除', container);
+				await until(() => !!container.querySelector('[aria-label="全选当前筛选结果"]'));
+				container.querySelector<HTMLElement>('[aria-label="全选当前筛选结果"]')!.click();
+				await until(() => container.textContent?.includes('已选 2 个'));
+				click('删除所选', container);
+				await until(() => isVisible(document.querySelector('[role="dialog"]')));
+				assert(calls.length === 0, '确认前不应删除');
+				click('确认删除');
+				await until(() =>
+					document.querySelector('[role="alert"]')?.textContent?.includes('模拟删除失败'),
+				);
+				assert(
+					calls.join(',') === [other.id, owner.id].join(','),
+					'删除请求必须使用各自的所属用户',
+				);
+				click('确认删除');
+				await until(() => !isVisible(document.querySelector('[role="dialog"]')));
+				assert(calls.length === 3 && calls[2] === owner.id, '仅重试失败对象');
+				assert(rows.length === 1 && rows[0] === keep, '筛选外的智能体应保留');
+			} finally {
+				managementApi.deleteBatch = originalDelete;
+			}
+		},
+	],
 	[
 		'用户列表状态筛选更新数据并重置分页，筛选框保持紧凑布局',
 		async () => {

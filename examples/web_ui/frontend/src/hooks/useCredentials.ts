@@ -5,6 +5,7 @@ import { credentialApi } from '../api';
 import type { CredentialView, CreateCredentialRequest, UpdateCredentialRequest } from '../api';
 import { AVAILABLE_MODELS_KEY } from './useAvailableModels';
 import { AVAILABLE_REALTIME_MODELS_KEY } from './useAvailableRealtimeModels';
+import { AVAILABLE_TTS_MODELS_KEY } from './useAvailableTTSModels';
 
 /**
  * Manages API key credentials with CRUD operations.
@@ -34,12 +35,13 @@ export function useCredentials() {
 	}, [refetch]);
 
 	// Every model picker derives its options from the credentials, so a
-	// credential change must invalidate both cached model catalogues.
+	// credential change must invalidate all cached model catalogues.
 	const refresh = useCallback(async () => {
 		await refetch();
 		await Promise.all([
 			queryClient.invalidateQueries({ queryKey: AVAILABLE_MODELS_KEY }),
 			queryClient.invalidateQueries({ queryKey: AVAILABLE_REALTIME_MODELS_KEY }),
+			queryClient.invalidateQueries({ queryKey: AVAILABLE_TTS_MODELS_KEY }),
 		]);
 	}, [refetch, queryClient]);
 

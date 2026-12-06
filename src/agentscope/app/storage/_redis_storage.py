@@ -5,6 +5,8 @@
 import warnings
 import asyncio
 import logging
+import json
+import re
 from time import perf_counter
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -1100,6 +1102,57 @@ class RedisStorage(StorageBase):
         raw = await self._read("get_agent", lambda: self._client.get(key))
         return AgentRecord.model_validate_json(raw) if raw else None
 
+    async def local_workspace_bindings(self) -> dict[tuple[str, str], set[str]]:
+        """Read agent and session bindings once, including sessions on shared agents."""
+        bindings: dict[tuple[str, str], set[str]] = {}
+        cfg = self.key_config
+        for template in (cfg.agent_index, cfg.session_index):
+            is_agent_index = template == cfg.agent_index
+            pattern = template.replace("{user_id}", "*").replace("{agent_id}", "*")
+            matcher = re.compile(re.escape(template)
+                .replace(re.escape("{user_id}"), r"(?P<owner>.+?)")
+                .replace(re.escape("{agent_id}"), r".+"))
+            cursor = 0
+            while True:
+                cursor, keys = await self._client.scan(cursor, match=pattern, count=512)
+                indexes = [(key, match["owner"]) for key in keys if (match := matcher.fullmatch(key))]
+                if indexes:
+                    async with self._client.pipeline(transaction=False) as pipe:
+                        for key, _ in indexes:
+                            pipe.smembers(key)
+                        members = await pipe.execute()
+                    records = [(owner, rid) for (_, owner), ids in zip(indexes, members) for rid in ids]
+                    for start in range(0, len(records), 32):
+                        batch = records[start:start + 32]
+                        record_keys = [
+                            self._key(cfg.agent, user_id=owner, agent_id=rid) if is_agent_index
+                            else self._summary_key(owner, rid) for owner, rid in batch
+                        ]
+                        values = await self._client.mget(record_keys)
+                        for (owner, rid), raw in zip(batch, values):
+                            if is_agent_index:
+                                if not raw:
+                                    continue
+                                agent_id = rid
+                                wid = json.loads(raw)["data"].get("workspace_id")
+                            else:
+                                if raw:
+                                    record = json.loads(raw)["session"]
+                                else:
+                                    # An older installation may have full records only.
+                                    raw = await self._client.get(self._key(cfg.session, user_id=owner, session_id=rid))
+                                    if not raw:
+                                        continue
+                                    record = json.loads(raw)
+                                agent_id = record["agent_id"]
+                                wid = record["config"].get("workspace_id")
+                            refs = bindings.setdefault((owner, agent_id), set())
+                            if wid:
+                                refs.add(wid)
+                if not cursor:
+                    break
+        return bindings
+
     async def delete_agent(self, user_id: str, agent_id: str) -> bool:
         """Delete an agent record and cascade-delete its sessions,
         schedules, and any team back-references.
@@ -1175,8 +1228,10 @@ class RedisStorage(StorageBase):
             agent_id=agent_id,
         )
         index_key = self._key(self.key_config.agent_index, user_id=user_id)
-        deleted = await self._client.delete(key)
-        await self._client.srem(index_key, agent_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            pipe.delete(key)
+            pipe.srem(index_key, agent_id)
+            deleted, _ = await pipe.execute()
         return deleted > 0
 
     async def upsert_session(

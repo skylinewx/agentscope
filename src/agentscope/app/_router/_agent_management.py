@@ -1,8 +1,11 @@
 """Independent agent management, with server-enforced owner scope."""
 
 import asyncio
+import json
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from uuid import uuid4
 
@@ -17,6 +20,7 @@ from .._service._agent_files import (
 )
 from ._schema._agent_management import (
     CopyAgentRequest,
+    DeleteAgentsRequest,
     MemoryWrite,
     SaveManagedAgent,
     TemplateUpdateRequest,
@@ -44,12 +48,19 @@ async def listing(owner_id: str | None = None, service=Depends(management)):
     agents = []
     for owner in owners:
         agents.extend(
-            view(r)
-            for r in await service.storage.list_agents(
+            view(record)
+            for record in await service.storage.list_agents(
                 owner, include_team=True
             )
         )
-    agents.sort(key=lambda r: r["updated_at"], reverse=True)
+    agents.sort(
+        key=lambda r: (
+            datetime.fromisoformat(r["created_at"]).timestamp(),
+            r["user_id"],
+            r["id"],
+        ),
+        reverse=True,
+    )
     return {
         "agents": agents,
         "users": users,
@@ -122,10 +133,24 @@ async def delete(
     agent_id: str, owner_id: str | None = None, service=Depends(management)
 ):
     record = await service.agent(owner_id, agent_id)
-    if not await service.state.session_service.delete_agent(
-        record.user_id, agent_id
-    ):
-        raise HTTPException(404, "智能体不存在。")
+    async for result in service.delete_many(record.user_id, [agent_id]):
+        if not result["removed"]:
+            raise HTTPException(409, result["error"])
+
+
+@management_router.post("/batch-delete")
+async def batch_delete(
+    body: DeleteAgentsRequest,
+    owner_id: str | None = None,
+    service=Depends(management),
+):
+    owner = await service.owner(owner_id)
+    async def progress():
+        async for result in service.delete_many(owner, body.agent_ids):
+            yield json.dumps(result, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(progress(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @management_router.get("/{agent_id}/copy-preview")
@@ -488,7 +513,6 @@ async def resource_copy(
     owner_id: str | None = None,
     service=Depends(management),
 ):
-    from datetime import datetime
     from ...credential import CredentialFactory
     from .._service._agent_management import clone_skill_package
 

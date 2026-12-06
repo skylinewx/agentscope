@@ -1,5 +1,6 @@
 """Management authorization, inheritance, copies and memory isolation."""
 
+import json
 import tempfile
 from pathlib import Path
 from unittest import TestCase, IsolatedAsyncioTestCase
@@ -199,6 +200,80 @@ class AgentManagementTest(TestCase):
             {"name": "x"},
             403,
         )
+
+    def test_management_order_uses_creation_time_across_owners(self):
+        oldest = self.create(self.alice)
+        middle = self.create(self.bob)
+        newest = self.copy(oldest)
+        self.update(oldest, name="最近编辑的旧智能体")
+
+        listing = self.request("GET", "/agent-management")
+        self.assertEqual(
+            [agent["id"] for agent in listing["agents"]],
+            [newest["id"], middle["id"], oldest["id"]],
+        )
+        scoped = self.request("GET", f"/agent-management?owner_id={self.alice}")
+        self.assertEqual(
+            [agent["id"] for agent in scoped["agents"]],
+            [newest["id"], oldest["id"]],
+        )
+
+    def bulk_delete(self, owner, ids):
+        response = self.client.post(
+            "/agent-management/batch-delete", params={"owner_id": owner},
+            json={"agent_ids": ids}, headers=self.headers,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return [json.loads(line) for line in response.iter_lines()]
+
+    def test_bulk_delete_cleans_private_files_sessions_and_indexes(self):
+        self.login("alice")
+        aid = self.create()["id"]
+        keep = self.create()["id"]
+        session = self.request("POST", "/sessions/", {"agent_id": aid}, 201)["session_id"]
+        root = self.root / "workspaces"
+        private = root / aid
+        private.mkdir(parents=True, exist_ok=True)
+        (private / "private.txt").write_text("fixture", encoding="utf8")
+        (root / keep).mkdir(exist_ok=True)
+        (root / keep / "keep.txt").write_text("fixture", encoding="utf8")
+        store = self.app.state.storage
+        self.assertEqual(self.bulk_delete(self.alice, [aid, aid]), [{"id": aid, "removed": True}])
+        self.assertFalse(private.exists())
+        self.assertTrue((root / keep / "keep.txt").exists())
+
+        async def remaining():
+            prefix = f"agentscope:user:{self.alice}:"
+            return (
+                await store._client.exists(prefix + "agent:" + aid, prefix + "agent:" + aid + ":sessions",
+                                          prefix + "session:" + session, prefix + "session:" + session + ":summary"),
+                await store._client.sismember(prefix + "agents", aid),
+            )
+        self.assertEqual(self.client.portal.call(remaining), (0, False))
+        self.assertEqual(self.bulk_delete(self.alice, [aid]), [{"id": aid, "removed": True}])
+        self.request("POST", f"/agent-management/batch-delete?owner_id={self.bob}",
+                     {"agent_ids": [keep]}, status=403)
+
+    def test_bulk_delete_preserves_shared_workspaces_and_retries_locked_files(self):
+        first = self.create(self.alice)
+        second = self.create(self.bob)
+        self.login("bob")
+        self.request("POST", "/sessions/", {
+            "agent_id": second["id"], "workspace_id": first["data"]["workspace_id"],
+        }, 201)
+        self.login("alice")
+        folder = self.root / "workspaces" / first["id"]
+        folder.mkdir(parents=True, exist_ok=True)
+        shared_file = folder / "shared.txt"
+        shared_file.write_text("shared", encoding="utf8")
+        self.assertTrue(self.bulk_delete(self.alice, [first["id"]])[0]["removed"])
+        self.assertTrue(shared_file.exists())
+        retry = self.create()["id"]
+        with patch.object(self.app.state.workspace_manager, "remove_private_agent_directory",
+                          new=AsyncMock(side_effect=PermissionError("locked"))):
+            self.assertFalse(self.bulk_delete(self.alice, [retry])[0]["removed"])
+        self.assertIsNotNone(self.client.portal.call(self.app.state.storage.get_agent, self.alice, retry))
+        self.assertTrue(self.bulk_delete(self.alice, [retry])[0]["removed"])
 
     def test_defaults_inherit_override_reset_and_legacy_preserved(self):
         _, _, _, model = self.seed_resources(self.alice)

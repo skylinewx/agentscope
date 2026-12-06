@@ -7,11 +7,13 @@ import type {
 } from './types';
 
 export const modelApi = {
-	list: (provider: string) => client.get<ListModelResponse>('/model/', { provider }),
+	list: (provider: string, options?: { signal?: AbortSignal; silent?: boolean }) =>
+		client.get<ListModelResponse>('/model/', { provider }, options),
 };
 
 export const ttsModelApi = {
-	list: (provider: string) => client.get<ListTTSModelResponse>('/tts-model/', { provider }),
+	list: (provider: string, options?: { signal?: AbortSignal; silent?: boolean }) =>
+		client.get<ListTTSModelResponse>('/tts-model/', { provider }, options),
 };
 
 export const realtimeModelApi = {

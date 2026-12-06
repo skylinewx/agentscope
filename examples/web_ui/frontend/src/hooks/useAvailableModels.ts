@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 
 import { credentialApi, modelApi } from '@/api';
 import type { CredentialView, ModelCard } from '@/api';
+import { loadCredentialModels } from '@/lib/credential-models';
 
 export interface CredentialWithModels {
 	credential: CredentialView;
@@ -17,33 +18,23 @@ export interface CredentialWithModels {
  * fan-out on the page, and every model picker in the app mounts it. Cached
  * under a shared query key that credential mutations invalidate.
  */
-async function fetchGroups(): Promise<Record<string, CredentialWithModels[]>> {
-	const { credentials } = await credentialApi.list();
-	const result: Record<string, CredentialWithModels[]> = {};
-
-	await Promise.all(
-		credentials.map(async (credential) => {
-			const type = credential.data.type as string | undefined;
-			if (!type) return;
-			if (!result[type]) result[type] = [];
-			try {
-				const { models } = await modelApi.list(type);
-				// Reverse-alphabetical, which is how the providers' naming
-				// schemes rank themselves — gpt-5 before gpt-4, qwen3 before
-				// qwen2 — so the strongest models sit at the top of the picker.
-				result[type].push({
-					credential,
-					models: [...models].sort((a, b) =>
-						b.name.localeCompare(a.name, undefined, { numeric: true }),
-					),
-				});
-			} catch {
-				result[type].push({ credential, models: [] });
-			}
-		}),
+async function fetchGroups({
+	signal,
+}: {
+	signal: AbortSignal;
+}): Promise<Record<string, CredentialWithModels[]>> {
+	const { credentials } = await credentialApi.list(signal);
+	return loadCredentialModels(
+		credentials,
+		async (type) => {
+			const { models } = await modelApi.list(type, { signal, silent: true });
+			return [...models].sort((a, b) =>
+				b.name.localeCompare(a.name, undefined, { numeric: true }),
+			);
+		},
+		signal,
+		true,
 	);
-
-	return result;
 }
 
 /**

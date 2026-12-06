@@ -11,7 +11,7 @@ import {
 	Save,
 	Loader2,
 } from 'lucide-react';
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
 	useBeforeUnload,
 	useBlocker,
@@ -22,6 +22,7 @@ import {
 import { toast } from 'sonner';
 
 import { CopyAgentDialog } from './CopyAgentDialog';
+import { DeleteAgentsDialog } from './DeleteAgentsDialog';
 import { Check, Field, JsonField, ModelField } from './fields';
 import { MemoryFiles } from './MemoryFiles';
 import { CredentialEditor, ResourceBindings } from './Resources';
@@ -36,6 +37,7 @@ import {
 	type Owner,
 	type ResourceCatalog,
 } from '@/api/agent-management';
+import { getAuthSignal } from '@/api/auth-state';
 import type { ContextConfig, InviteConfig, PermissionMode, ReActConfig } from '@/api/types';
 import {
 	AgentFormFields,
@@ -44,6 +46,7 @@ import {
 } from '@/components/form/AgentFormFields';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
 	Dialog,
 	DialogContent,
@@ -60,6 +63,7 @@ import {
 	EmptyDescription,
 } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { SelectField, SelectOption } from '@/components/ui/select-field';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
@@ -93,27 +97,90 @@ const ownerName = (users: Owner[], id: string) => {
 	return u ? `${u.display_name || u.username}${u.display_name ? `（${u.username}）` : ''}` : id;
 };
 
+const PAGE_SIZE = 30;
+const createdTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+
 export function AgentsPage() {
 	const auth = useAuth();
 	const navigate = useNavigate();
 	const cache = useQueryClient();
 	const listing = useQuery({
 		queryKey: ['managed-agents', auth?.user.id],
-		queryFn: managementApi.list,
+		queryFn: ({ signal }) => managementApi.list(signal),
 	});
 	const [search, setSearch] = useState('');
 	const [owner, setOwner] = useState('');
 	const [copy, setCopy] = useState<ManagedAgent | null>(null);
-	const [remove, setRemove] = useState<ManagedAgent | null>(null);
-	const [deleting, setDeleting] = useState(false);
+	const [selection, setSelection] = useState<Set<string> | null>(null);
+	const [remove, setRemove] = useState<ManagedAgent[] | null>(null);
+	const [page, setPage] = useState(1);
+	const deleteTrigger = useRef<HTMLButtonElement>(null);
+	const newButton = useRef<HTMLButtonElement>(null);
 	const users = listing.data?.users ?? [];
-	const agents = (listing.data?.agents ?? []).filter(
-		(a) =>
-			(!owner || a.user_id === owner) &&
-			`${a.data.name} ${a.data.description || ''} ${ownerName(users, a.user_id)}`
-				.toLocaleLowerCase()
-				.includes(search.toLocaleLowerCase()),
-	);
+	const agents = useMemo(() => {
+		if (!listing.data) return [];
+		const { agents, users } = listing.data;
+		const term = search.toLocaleLowerCase();
+		// Older services return modification order. Sort the filtered copy before paging.
+		return agents
+			.filter(
+				(a) =>
+					(!owner || a.user_id === owner) &&
+					(!term ||
+						`${a.data.name} ${a.data.description || ''} ${ownerName(users, a.user_id)}`
+							.toLocaleLowerCase()
+							.includes(term)),
+			)
+			.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+	}, [listing.data, owner, search]);
+	const pages = Math.max(1, Math.ceil(agents.length / PAGE_SIZE));
+	const currentPage = Math.min(page, pages);
+	const pageStart = (currentPage - 1) * PAGE_SIZE;
+	const selecting = selection !== null;
+	const selectable = selecting ? agents.filter((agent) => agent.editable) : [];
+	const selected = selectable.filter((agent) => selection?.has(agentPath(agent)));
+	const selectAllState =
+		selected.length === 0
+			? false
+			: selected.length === selectable.length
+				? true
+				: 'indeterminate';
+
+	function resetFilterSelection() {
+		setPage(1);
+		if (selecting) setSelection(new Set());
+	}
+
+	function toggleAgent(agent: ManagedAgent, checked: boolean) {
+		setSelection((current) => {
+			if (!current) return null;
+			const next = new Set(current);
+			if (checked) next.add(agentPath(agent));
+			else next.delete(agentPath(agent));
+			return next;
+		});
+	}
+
+	async function reconcileDeletion(removed: ManagedAgent[], remaining: ManagedAgent[]) {
+		const signal = getAuthSignal();
+		const queryKey = ['managed-agents', auth?.user.id];
+		await cache.cancelQueries({ queryKey, exact: true });
+		signal.throwIfAborted();
+		if (removed.length) {
+			const gone = new Set(removed.map(agentPath));
+			cache.setQueryData<Awaited<ReturnType<typeof managementApi.list>>>(
+				queryKey,
+				(previous) => {
+					if (!previous) return previous;
+					const agents = previous.agents.filter((agent) => !gone.has(agentPath(agent)));
+					return { ...previous, agents, total: agents.length };
+				},
+			);
+		}
+		if (selecting) setSelection(remaining.length ? new Set(remaining.map(agentPath)) : null);
+		if (remaining.length) setRemove(remaining);
+		void cache.invalidateQueries({ queryKey, exact: true });
+	}
 	return (
 		<main className="h-full overflow-auto p-5 md:p-8">
 			<div className="mx-auto max-w-7xl space-y-7">
@@ -131,16 +198,28 @@ export function AgentsPage() {
 								: '配置你的智能体，组合资源，创建独立副本。'}
 						</p>
 					</div>
-					<Button
-						onClick={() =>
-							navigate(
-								`/agents/new${owner ? `?owner=${encodeURIComponent(owner)}` : ''}`,
-							)
-						}
-					>
-						<Plus className="size-4" />
-						新建智能体
-					</Button>
+					<div className="flex flex-wrap gap-2">
+						<Button
+							variant="outline"
+							aria-pressed={selecting}
+							disabled={!selecting && !agents.some((agent) => agent.editable)}
+							onClick={() => setSelection(selecting ? null : new Set())}
+						>
+							<Trash2 className="size-4" />
+							{selecting ? '退出批量删除' : '批量删除'}
+						</Button>
+						<Button
+							ref={newButton}
+							onClick={() =>
+								navigate(
+									`/agents/new${owner ? `?owner=${encodeURIComponent(owner)}` : ''}`,
+								)
+							}
+						>
+							<Plus className="size-4" />
+							新建智能体
+						</Button>
+					</div>
 				</header>
 				<div className="flex flex-wrap items-center gap-3">
 					<div className="relative min-w-0 flex-1 max-w-md">
@@ -150,7 +229,10 @@ export function AgentsPage() {
 							className="h-10 pl-9"
 							placeholder="搜索名称、简介或所属用户"
 							value={search}
-							onChange={(e) => setSearch(e.target.value)}
+							onChange={(e) => {
+								setSearch(e.target.value);
+								resetFilterSelection();
+							}}
 						/>
 					</div>
 					{listing.data?.admin && (
@@ -158,7 +240,10 @@ export function AgentsPage() {
 							aria-label="按所属用户筛选"
 							className="!w-auto max-w-full"
 							value={owner}
-							onValueChange={(nextValue) => setOwner(nextValue)}
+							onValueChange={(nextValue) => {
+								setOwner(nextValue);
+								resetFilterSelection();
+							}}
 						>
 							<SelectOption value="">所有用户</SelectOption>
 							{users.map((u) => (
@@ -168,10 +253,66 @@ export function AgentsPage() {
 							))}
 						</SelectField>
 					)}
-					<span className="text-xs text-muted-foreground">
-						共 {agents.length} 个智能体
-					</span>
+					{listing.data && (
+						<span className="text-xs text-muted-foreground">
+							共 {agents.length} 个智能体
+						</span>
+					)}
+					{pages > 1 && (
+						<nav aria-label="智能体分页" className="flex items-center gap-2 text-sm">
+							<Button
+								size="sm"
+								variant="outline"
+								disabled={currentPage === 1}
+								onClick={() => setPage(currentPage - 1)}
+							>
+								上一页
+							</Button>
+							<span>
+								{currentPage} / {pages}
+							</span>
+							<Button
+								size="sm"
+								variant="outline"
+								disabled={currentPage === pages}
+								onClick={() => setPage(currentPage + 1)}
+							>
+								下一页
+							</Button>
+						</nav>
+					)}
 				</div>
+				{selecting && (
+					<div className="flex flex-wrap items-center gap-3">
+						<Label className="gap-2">
+							<Checkbox
+								aria-label="全选当前筛选结果"
+								checked={selectAllState}
+								disabled={!selectable.length}
+								onCheckedChange={(checked) =>
+									setSelection(
+										new Set(checked === true ? selectable.map(agentPath) : []),
+									)
+								}
+							/>
+							全选当前筛选结果
+						</Label>
+						<span role="status" className="text-sm text-muted-foreground">
+							已选 {selected.length} 个
+						</span>
+						<Button
+							variant="destructive"
+							size="sm"
+							disabled={!selected.length}
+							onClick={(event) => {
+								deleteTrigger.current = event.currentTarget;
+								setRemove(selected);
+							}}
+						>
+							删除所选
+						</Button>
+					</div>
+				)}
 				{listing.isPending && <p role="status">正在加载智能体…</p>}
 				{listing.error && (
 					<p role="alert" className="text-destructive">
@@ -194,12 +335,23 @@ export function AgentsPage() {
 					</Empty>
 				)}
 				<div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
-					{agents.map((agent) => (
+					{agents.slice(pageStart, pageStart + PAGE_SIZE).map((agent) => (
 						<article
-							key={`${agent.user_id}:${agent.id}`}
+							key={agentPath(agent)}
 							className="flex min-w-0 flex-col rounded-2xl border bg-card p-5 shadow-sm transition-shadow hover:shadow-md"
 						>
 							<div className="flex items-start justify-between gap-3">
+								{selecting && (
+									<Checkbox
+										className="mt-1"
+										aria-label={`选择 ${agent.data.name}（${ownerName(users, agent.user_id)}）`}
+										disabled={!agent.editable}
+										checked={selection.has(agentPath(agent))}
+										onCheckedChange={(checked) =>
+											toggleAgent(agent, checked === true)
+										}
+									/>
+								)}
 								<Button
 									variant="ghost"
 									type="button"
@@ -227,6 +379,14 @@ export function AgentsPage() {
 											: '待设默认值'}
 								</Badge>
 							</div>
+							{agent.created_at && (
+								<time
+									dateTime={agent.created_at}
+									className="mt-2 text-xs text-muted-foreground"
+								>
+									创建于 {createdTime.format(new Date(agent.created_at))}
+								</time>
+							)}
 							<p className="mt-4 min-h-10 line-clamp-2 text-sm leading-5 text-muted-foreground">
 								{agent.data.description || '尚未填写简介'}
 							</p>
@@ -279,7 +439,11 @@ export function AgentsPage() {
 									size="icon-sm"
 									className="ml-auto text-muted-foreground hover:text-destructive"
 									aria-label={`删除 ${agent.data.name}`}
-									onClick={() => setRemove(agent)}
+									disabled={selecting || !agent.editable}
+									onClick={(event) => {
+										deleteTrigger.current = event.currentTarget;
+										setRemove([agent]);
+									}}
 								>
 									<Trash2 className="size-4" />
 								</Button>
@@ -301,43 +465,22 @@ export function AgentsPage() {
 						}}
 					/>
 				)}
-				<Dialog
-					open={!!remove}
-					onOpenChange={(open) => {
-						if (!open && !deleting) setRemove(null);
-					}}
-				>
-					<DialogContent>
-						<DialogHeader>
-							<DialogTitle>删除「{remove?.data.name}」？</DialogTitle>
-							<DialogDescription>
-								所属用户：{remove ? ownerName(users, remove.user_id) : ''}
-								。此操作会删除智能体及其会话和相关定时任务。公共 Skill、MCP 和 AI
-								资源保留在所属用户资源库中。
-							</DialogDescription>
-						</DialogHeader>
-						<Button
-							variant="destructive"
-							disabled={deleting}
-							onClick={async () => {
-								if (!remove) return;
-								setDeleting(true);
-								try {
-									await managementApi.delete(remove.user_id, remove.id);
-									setRemove(null);
-									await listing.refetch();
-									toast.success('智能体已删除');
-								} catch {
-									/* API toast. */
-								} finally {
-									setDeleting(false);
-								}
-							}}
-						>
-							{deleting ? '正在删除…' : '确认删除'}
-						</Button>
-					</DialogContent>
-				</Dialog>
+				{remove && (
+					<DeleteAgentsDialog
+						agents={remove}
+						ownerLabel={(id) => ownerName(users, id)}
+						onResult={reconcileDeletion}
+						onClose={() => setRemove(null)}
+						onCloseAutoFocus={(event) => {
+							event.preventDefault();
+							const trigger = deleteTrigger.current;
+							(trigger?.isConnected && !trigger.disabled
+								? trigger
+								: newButton.current
+							)?.focus();
+						}}
+					/>
+				)}
 			</div>
 		</main>
 	);
@@ -353,7 +496,7 @@ export function AgentEditorPage() {
 	const owner = params.get('owner') || auth!.user.id;
 	const listing = useQuery({
 		queryKey: ['managed-agents', auth?.user.id],
-		queryFn: managementApi.list,
+		queryFn: ({ signal }) => managementApi.list(signal),
 		refetchOnWindowFocus: false,
 	});
 	const detail = useQuery({

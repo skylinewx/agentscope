@@ -905,6 +905,10 @@ class ResourceService(ResourceConfigService):
                 state.skills.pop(scope, None)
                 state.scopes.pop(scope, None)
         await self._save_bindings(workspace, user_id, state)
+        await self.retire_session_clients(user_id, agent_id, session_id)
+
+    async def retire_session_clients(self, user_id, agent_id, session_id):
+        """Release live clients even when the entire private workdir is being removed."""
         async with self._pool_lock:
             for key in list(self._pool):
                 if key[0] == user_id and key[2:4] == (agent_id, session_id):

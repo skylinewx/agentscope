@@ -290,6 +290,8 @@
 		},
 		"agent": {
 			"selectPlaceholder": "选择智能体",
+			"searchPlaceholder": "搜索智能体名称",
+			"noSearchResults": "没有匹配的智能体",
 			"emptyTitle": "暂无智能体",
 			"emptyDescription": "创建一个智能体开始使用。",
 			"groupYours": "我的",

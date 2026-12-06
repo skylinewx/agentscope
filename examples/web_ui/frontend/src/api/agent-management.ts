@@ -130,6 +130,46 @@ export interface TemplatePreview {
 		removed: boolean;
 	}[];
 }
+type AgentDeletion = { id: string; removed: boolean; error?: string };
+
+async function deleteBatch(
+	owner: string,
+	ids: string[],
+	signal: AbortSignal,
+	onResult: (result: AgentDeletion) => void,
+) {
+	const response = await client.stream('/agent-management/batch-delete', {
+		method: 'POST',
+		body: { agent_ids: ids },
+		params: scope(owner),
+		signal,
+		silent: true,
+	});
+	if (!response.body) throw new Error('未收到批量删除结果。');
+	const pending = new Set(ids);
+	const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+	let buffer = '';
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			buffer += value;
+			const lines = buffer.split('\n');
+			buffer = lines.pop()!;
+			for (const line of lines) {
+				const result: AgentDeletion = JSON.parse(line);
+				if (typeof result.removed !== 'boolean' || !pending.delete(result.id))
+					throw new Error('收到无效的批量删除结果。');
+				onResult(result);
+			}
+		}
+		if (buffer || pending.size) throw new Error('批量删除连接中断，可以重试剩余项。');
+	} finally {
+		await reader.cancel().catch(() => {});
+		reader.releaseLock();
+	}
+}
+
 export const managementApi = {
 	templatePreview: (owner: string, id: string) =>
 		client.get<TemplatePreview>(`/agent-management/${id}/template-preview`, scope(owner), {
@@ -146,9 +186,11 @@ export const managementApi = {
 			scope(owner),
 			{ silent: true },
 		),
-	list: () =>
+	list: (signal?: AbortSignal) =>
 		client.get<{ agents: ManagedAgent[]; users: Owner[]; admin: boolean; total: number }>(
 			'/agent-management',
+			undefined,
+			{ signal },
 		),
 	detail: (owner: string, id: string) =>
 		client.get<{ agent: ManagedAgent; sessions: AgentSession[] }>(
@@ -163,7 +205,12 @@ export const managementApi = {
 					silent: true,
 				})
 			: client.post<ManagedAgent>('/agent-management', data, scope(owner), { silent: true }),
-	delete: (owner: string, id: string) => client.delete(`/agent-management/${id}`, scope(owner)),
+	delete: (owner: string, id: string, signal?: AbortSignal) =>
+		client.delete(`/agent-management/${encodeURIComponent(id)}`, scope(owner), {
+			silent: true,
+			signal,
+		}),
+	deleteBatch,
 	preview: (owner: string, id: string, extra: Record<string, string> = {}) =>
 		client.get<CopyPreview>(`/agent-management/${id}/copy-preview`, scope(owner, extra)),
 	copy: (owner: string, id: string, options: CopyOptions) =>

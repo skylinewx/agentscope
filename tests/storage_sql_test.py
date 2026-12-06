@@ -361,6 +361,8 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         schedule = _schedule_record("user-1", agent.id)
         await self.storage.upsert_schedule("user-1", schedule)
 
+        bindings = await self.storage.local_workspace_bindings()
+        self.assertIn(session.config.workspace_id, bindings["user-1", agent.id])
         self.assertTrue(await self.storage.delete_agent("user-1", agent.id))
         self.assertEqual(
             await self.storage.list_sessions("user-1", agent.id),

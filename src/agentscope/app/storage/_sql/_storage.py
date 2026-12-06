@@ -1195,6 +1195,24 @@ class AsyncSQLAlchemyStorage(StorageBase):
             await sess.commit()
         return ok
 
+    async def local_workspace_bindings(self) -> dict[tuple[str, str], set[str]]:
+        from sqlalchemy import select
+
+        bindings: dict[tuple[str, str], set[str]] = {}
+        async with self._session() as sess:
+            for model, agent_id, field in (
+                (AgentRow, AgentRow.id, "data"),
+                (SessionRow, SessionRow.agent_id, "config"),
+            ):
+                rows = await sess.execute(select(
+                    model.user_id, agent_id, model.payload[field]["workspace_id"].as_string(),
+                ))
+                for owner, aid, wid in rows:
+                    refs = bindings.setdefault((owner, aid), set())
+                    if wid:
+                        refs.add(wid)
+        return bindings
+
     # ------------------------------------------------------------------
     # SOPs
     # ------------------------------------------------------------------

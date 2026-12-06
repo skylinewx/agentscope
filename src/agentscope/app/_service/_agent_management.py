@@ -2,14 +2,19 @@
 
 import asyncio
 import json
+import logging
+from collections.abc import AsyncIterator
+from functools import partial
 from datetime import datetime
 from uuid import UUID, uuid4, uuid5
 
 from fastapi import HTTPException
+from anyio import CancelScope
 from pydantic import ValidationError
 
 from ...credential import CredentialFactory
 from ..storage import AgentData, AgentRecord, ResourceBinding
+from ..workspace_manager import LocalWorkspaceManager
 from ..storage._model._agent_settings import AgentDefaults, AgentMemoryConfig
 from ..storage._agent_defaults import MODEL_FIELDS
 from ._resource_config_service import ResourceConfigService
@@ -116,6 +121,40 @@ class AgentManagement:
         if record is None:
             raise HTTPException(404, "智能体不存在。")
         return record
+
+    async def delete_many(self, owner: str, agent_ids: list[str]) -> AsyncIterator[dict]:
+        ids = list(dict.fromkeys(agent_ids))
+        manager = self.state.workspace_manager
+
+        async def remove(agent_id):
+            try:
+                if await self.storage.get_agent(owner, agent_id) is not None:
+                    if isinstance(manager, LocalWorkspaceManager):
+                        manager.agent_directory(agent_id)
+                    purge = (partial(manager.remove_private_agent_directory, owner, agent_id)
+                             if agent_id in private else None)
+                    await self.state.session_service.delete_agent(owner, agent_id, purge_private_workspace=purge)
+                return {"id": agent_id, "removed": True}
+            except HTTPException as exc:
+                return {"id": agent_id, "removed": False, "error": str(exc.detail)}
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Failed to delete agent %s for owner %s", agent_id, owner,
+                )
+                return {"id": agent_id, "removed": False, "error": "清理失败，请重试。"}
+
+        async with self.state.message_bus.acquire_lock(f"agent-management:delete:{owner}"):
+            private = (await manager.exclusive_agent_directories(owner, ids)
+                       if isinstance(manager, LocalWorkspaceManager) else set())
+            # Team cascades may edit the same roster. Independent agents can
+            # overlap their storage and workspace I/O.
+            width = 1 if await self.storage.list_teams(owner) else 6
+            for start in range(0, len(ids), width):
+                # On disconnect, finish only the cascades already in flight.
+                with CancelScope(shield=True):
+                    results = await asyncio.gather(*(remove(i) for i in ids[start:start + width]))
+                for result in results:
+                    yield result
 
     async def validate_defaults(self, owner, data):
         configs = (

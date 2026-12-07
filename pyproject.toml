@@ -235,6 +235,7 @@ include-package-data = true
 "*" = [
     "py.typed",
     "_models/*.yaml",
+    "_audio_models/*.yaml",
     "_cosyvoice_models/*.yaml",
 ]
 "agentscope.workspace._docker" = ["Dockerfile*.template"]

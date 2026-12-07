@@ -29,17 +29,22 @@ def source_answer(turn, *, at_reply_end=False, reviewed_answer=None):
                                             'executionTracesRead', 'investigations'))
             or any(o['capability'] != 'VALUES' for o in objectives)):
         return None
-    if not wanted and not state.get('comparisonPlan') and state.get('forecastFollowup'):
+    if not wanted and state.get('forecastFollowup'):
         from .forecast_delivery import brief
         forecast = state['forecastFollowup']
         return {'answer': brief(forecast, monthly=True), 'emptyStatus': None, 'forecast': forecast,
                 'verifiedBrief': True, 'refs': list(dict.fromkeys([*forecast['sourceRefs'], forecast['proofRef']]))}
+    from .forecast_delivery import closing_calendar, monthly_advice_requested
+    if closing_calendar(state) and not state.get('closingForecast') and reviewed_answer is None:
+        return None  # An empty month's receipt discharges that cell only.
     if state.get('comparisonPlan'):
         from .query_comparison import corrected_member_target
         plan = state['comparisonPlan']
         target = corrected_member_target(turn, plan)
         if target is None:
             answer = _comparison_answer(turn, plan, partial=at_reply_end)
+            if answer and answer.get('emptyStatus') and monthly_advice_requested(state):
+                return None
             if answer and not answer.get('emptyStatus') and not answer.get('incomplete') and reviewed_answer is None:
                 from .forecast_delivery import closing_request
                 if plan.get('calculationQuote') or (not answer.get('forecast') and closing_request(state.get('request', ''))):
@@ -168,10 +173,8 @@ def source_answer(turn, *, at_reply_end=False, reviewed_answer=None):
     if any(part is None for part in parts):
         return None
     result = _combine(parts)
-    if result.get('emptyStatus'):
-        from .forecast_delivery import monthly_advice_requested
-        if monthly_advice_requested(state):
-            return None
+    if result.get('emptyStatus') and monthly_advice_requested(state):
+        return None
     return {**result, 'resolvedBlocker': blocked, 'refs': [cap['captureRef'] for cap, _ in matches]}
 
 
@@ -255,6 +258,32 @@ def _point_comparison_note(tables):
         f"{name}为 {cell_text(fact, grouped=True)}{fact['unit']}" for name, fact in ordered) + '。'
 
 
+def _parallel_measure_slices(tables):
+    """Describe columns returned separately for the same form and business coordinates."""
+    from itertools import zip_longest
+
+    if len(tables) < 2 or any(t.duplicates or len(t.columns) != 1 for t in tables):
+        return []
+    form_keys = {(t.context.get('target') or {}).get('formBindingKey') for t in tables}
+    measures = {t.columns[0].get('measureCode') for t in tables}
+    if len(form_keys) != 1 or not all(form_keys) or len(measures) != len(tables) or not all(measures):
+        return []
+    first = tables[0]
+    if len(first.display_dimensions) < 2 or not any(
+        row['dimensions'].get(dim) == BUDGET_TOTAL_MEMBER for dim in first.display_dimensions for row in first.rows
+    ):
+        return []
+
+    def coordinates(table):
+        return {tuple(sorted(fact['dimensions'].items())) for fact in table.facts}
+
+    positions = coordinates(first)
+    if any(coordinates(t) != positions for t in tables[1:]):
+        return []
+    observations = [_column_comparisons(t, t.rows, t.columns) for t in tables]
+    return [f'{source_name(first)}，{note}' for batch in zip_longest(*observations) for note in batch if note][:16]
+
+
 def _comparison_answer(turn, plan, *, partial):
     from .query_comparison import matching_sources
     from .single_value_presentation import single_value_markdown
@@ -287,7 +316,7 @@ def _comparison_answer(turn, plan, *, partial):
             if fragment is None:
                 return None
             fragments.append(fragment)
-            tables.extend(fragment.pop('singleTables', []))
+            tables.extend(selected)
         if not fragments:
             continue
         joined = _combine(fragments)
@@ -303,6 +332,13 @@ def _comparison_answer(turn, plan, *, partial):
                 if note:
                     joined['verifiedComparisonNote'] = note
                     joined['pointComparison'] = True
+        elif (not missing and len(plan['groups']) == 1 and not plan.get('calculationQuote')
+                and len(capture_tables) == 1 and source.full_receipt['status'] == 'SUCCEEDED'
+                and source.full_receipt['data'].get('complete') and not source.full_receipt['data'].get('unresolvedGroups')):
+            notes = _parallel_measure_slices(tables)
+            if notes:
+                from .display_tables import conditions
+                joined.update(sliceComparisons=notes, sliceScope=conditions(tables[0]))
         if len(plan['groups']) > 1:
             heading = f'**第 {number} 组比较**\n\n'
             joined['answer'] = heading + joined['answer']
@@ -378,7 +414,7 @@ def _table_answer(turn, ref, receipt, separate_targets, reviewed_answer=None, *,
         preview = render(5)
         shown = f'{head}\n\n共 {row_count} 行，各来源预览最多 5 行。[查看完整查询结果]({path})\n\n{preview}'
     empty = empty_table_status(receipt['data'], (fact for table in tables for fact in table.facts))
-    extra = {'isSingle': single, 'singleTables': tables if single else []} if include_tables else {}
+    extra = {'isSingle': single} if include_tables else {}
     # Browser previews may be shortened. The writer always gets the complete business table.
     material = full
     slice_notes = []
@@ -411,7 +447,10 @@ def _table_answer(turn, ref, receipt, separate_targets, reviewed_answer=None, *,
             target_units.setdefault(logical_targets.get(bound_id, bound_id), set()).update(
                 fact.get('unit') for fact in result_set.get('rows', ()))
         thresholds = comparison_thresholds(value_filter.get('condition'), target_units)
+    ranking = receipt['data'].get('presentation') or {}
     result = {'answer': shown, 'rows': row_count, 'emptyStatus': empty, 'briefFigures': figures,
+              'verifiedRanking': bool(ranking.get('valueOrder')
+                                      and ranking.get('verified') is True and receipt['data'].get('complete')),
               'briefLabels': {label for t in tables for fact in t.facts for label in (fact.get('dimensionNames') or {}).values()
                               if isinstance(label, str) and re.search(r'\d', label)},
               'briefThresholds': thresholds,
@@ -830,11 +869,26 @@ async def _write_brief(turn, agent, result):
         status = 'PARTIAL'
         suffix = '\n\n数据已返回，文字说明暂未生成。'
         failure = type(exc).__name__
+    complete_source = ((result.get('rows') == 1 or result.get('verifiedRanking')) and not result.get('incomplete')
+                 and not state_requires_calculation(turn.state)
+                 and not result.get('emptyStatus') and not pending_rates and not publication
+                 and not calculation_status and not calculation_error)
+    if status == 'PARTIAL' and complete_source:
+        suffix, status = '', 'DIRECT'
     record_timing(turn, 'queryBrief', (perf_counter() - started) * 1000, materialChars=len(message),
                   rowCount=result['rows'], status=status, inputTokens=getattr(usage, 'input_tokens', 0),
                   outputTokens=getattr(usage, 'output_tokens', 0), errorType=failure if status == 'PARTIAL' else None,
                   calculationStatus=calculation_status, calculationError=calculation_error, summaryCorrection=bool(retry_note))
     return suffix, usage, status
+
+
+def state_requires_calculation(state):
+    if state.get('comparisonPlan') or state.get('mode') not in (None, 'DIRECT'):
+        return True
+    if any(obj.get('capability') != 'VALUES' for obj in state.get('objectives', ())):
+        return True
+    return bool(re.search(r'占比|比例|完成率|增长率|差额|变化率|同比|环比|差异|测算|计算|对比|比较',
+                          state.get('request', '')))
 
 
 async def deliver(turn, agent, result):

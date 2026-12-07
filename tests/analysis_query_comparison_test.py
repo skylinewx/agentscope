@@ -12,12 +12,37 @@ from analysis_extension.query_comparison import confirmed_coordinate_terms, make
 
 
 class ComparisonDeclarationTest(PresentationCase):
+    def test_review_uses_each_operands_selected_receipt_after_an_extra_read_fails(self):
+        from analysis_extension.query_comparison import ComparisonSource, comparison_reads
+        from analysis_extension.review_request import make_review_request
+
+        def receipt(form, values):
+            rows = [{'value': v, 'valueState': 'NO_DATA' if v is None else 'PRESENT'} for v in values]
+            return {'status': 'SUCCEEDED', 'data': {'purpose': 'QUERY', 'complete': True,
+                    'resultSets': [{'context': {'formName': form}, 'rows': rows}]}}
+
+        plan = {'items': [{'id': i, 'terms': [i]} for i in ('甲表预算', '甲表实际', '乙表实际')]}
+        zero, empty = receipt('甲表', ['0']), receipt('甲表', [None, None])
+        selections = {label: ComparisonSource('same-receipt', {}, selected, frozenset({index}))
+                      for index, (label, selected) in enumerate([('甲表预算', zero), ('甲表实际', empty)])}
+        observations = comparison_reads(plan, selections)
+        self.assertEqual([(r['status'], r.get('rowCount')) for r in observations],
+                         [('已取得来源回执', 1), ('已查完，来源为空', 2), ('尚无已核实回执', None)])
+        payload = {'userRequest': '比较两表的预算与实际', 'evidence': {'comparisonReads': observations,
+                   'sources': [{'captureRef': 'retry', 'diagnostic': {'error': '查询失败'}}]}}
+        material = make_review_request(payload, query=True).markdown
+        self.assertIn('甲表实际 | 甲表 | 已查完，来源为空 | 2', material)
+        self.assertIn('乙表实际 |  | 尚无已核实回执', material)
+        self.assertIn('查询失败', material)
+
     def test_forecast_material_uses_the_member_and_form_already_bound_on_the_annual_cell(self):
         from analysis_extension.forecast_delivery import _source_metric
         target = {'formName':'经营费用', 'dimensions':{'FEE':'07','MD_ORG':'A'},
                   'dimensionNames':{'FEE':'服务费', 'MD_ORG':'甲'},
                   'conditionEvidence':[{'dimensionCode':'FEE','objectCode':'07'},{'dimensionCode':'MD_ORG','objectCode':'A'}]}
         self.assertEqual(_source_metric(target, '经营费用-服务费'), '服务费')
+        self.assertEqual(_source_metric(target, '经营费用 服务费'), '服务费')
+        self.assertEqual(_source_metric(target, '经营费用服务费'), '经营费用服务费')
         self.assertEqual(_source_metric(target, '经营费用-甲'), '经营费用-甲')
         self.assertEqual(_source_metric(target, '差旅费'), '差旅费')
         self.assertEqual(_source_metric({**target,'dimensions':{'FEE':'08'}}, '经营费用-服务费'), '经营费用-服务费')
@@ -121,6 +146,20 @@ class ComparisonDeclarationTest(PresentationCase):
 
 
 class ComparisonTests(TestCase):
+    def test_closing_can_bind_an_untyped_quarter_separately_from_its_year(self):
+        question = '假设结账到2030年9月末。查服务费全年预计、1—9月实际累计和剩余四季度的预计合计。'
+        declaration = {'items':[
+            {'terms':['服务费'], 'scenario':'全年预计', 'periodText':'全年',
+             'periodRequest':{'kind':'PERIOD','start':{'type':'YEAR','year':2030}}},
+            {'terms':['服务费'], 'scenario':'四季度预计', 'periodText':'2030年四季度'}]}
+        turn = SimpleNamespace(state={'request':question})
+        item = make_plan(turn, declaration)['items'][-1]
+        self.assertEqual(item['periodRequest'], {'kind':'PERIOD','start':{'type':'QUARTER','year':2030,'period':4}})
+        self.assertEqual((item['periodText'],item['scenario']), ('四季度','预计数'))
+        for other in (question.replace('四季度', '三季度'), question+'另看2029年。'):
+            with self.subTest(other=other), self.assertRaises(AnalysisError):
+                make_plan(SimpleNamespace(state={'request':other}), declaration)
+
     def test_monthly_cutoff_and_quarter_use_the_declared_numbers_and_source_periods(self):
         from analysis_extension.budget_period_selection import reconcile_period_bounds
         text = '结账到2032年6月底。看全年预计、1—6月实际累计和三季度预计。'
@@ -600,6 +639,10 @@ class ComparisonTests(TestCase):
             self.assertIsNone(source_answer(turn, at_reply_end=True))
             self.assertIsNotNone(source_answer(turn, at_reply_end=True, reviewed_answer='相差 5 元'))
             view.return_value = {'answer':'无数据', 'emptyStatus':'NO_DATA'}
+            self.assertEqual(source_answer(turn)['emptyStatus'], 'NO_DATA')
+            turn.state['request'] = '10—12月表内已填多少，再给未填月份建议数。'
+            self.assertIsNone(source_answer(turn, at_reply_end=True))
+            turn.state['request'] = '只看10—12月表内已填多少，不需要建议。'
             self.assertEqual(source_answer(turn)['emptyStatus'], 'NO_DATA')
 
     def test_two_frozen_fees_with_their_confirmed_captions_each_keep_their_annual_comparison(self):

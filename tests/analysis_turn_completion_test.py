@@ -984,6 +984,28 @@ class TurnLoopTests(PresentationCase):
         self.assertEqual(saved.metadata['analysisCompletion'], ends[0].metadata['analysisCompletion'])
         self.assertEqual(saved.metadata['analysisCompletion']['reason'], 'ITERATION_LIMIT')
 
+    async def test_complete_forecast_at_iteration_limit_is_streamed_and_saved_once(self):
+        from analysis_extension.forecast_delivery import verified_closing_summary
+        def resolved(state):
+            state['closingForecast'] = {
+                'annual':'110', 'actual':'88', 'value':'22', 'unit':'元', 'asOf':'2030Y0011',
+                'periods':['2030Y0012'], 'filed':{}, 'sourceRefs':['year','actual','dec'],
+                'proofRef':'rule', 'method':'ANNUAL_FORECAST_LESS_ACTUALS'}
+            return verified_closing_summary(state)
+        prompt = '2030年全年预计、1—11月实际累计和剩余月份的预计合计是多少？'
+        with patch('analysis_extension.forecast_delivery.verified_closing_summary',side_effect=resolved):
+            events, ends = await self.run_agent([call('AnalysisTask', action='declare', mode='ANALYSIS', goal=prompt),
+                                                text('尚未核实的模型草稿')], prompt=prompt, max_iters=1)
+        self.assertEqual(ends[0].finished_reason, ReplyFinishedReason.COMPLETED)
+        saved = [event for event in events if isinstance(event, Msg)][-1]
+        self.assertEqual(saved.finished_reason, ends[0].finished_reason)
+        self.assertEqual(saved.metadata['analysisCompletion'], ends[0].metadata['analysisCompletion'])
+        self.assertEqual(saved.metadata['analysisCompletion']['deliveryStatus'], 'VERIFIED_FORECAST')
+        streamed = ''.join(event.delta for event in events if getattr(event, 'type', '') == 'TEXT_BLOCK_DELTA')
+        self.assertIn('22.00', streamed)
+        self.assertNotIn('草稿', streamed)
+        self.assertEqual([block.text for block in saved.content if block.type == 'text'],[streamed])
+
     @patch('analysis_extension.followup_scope.remember_subject')
     async def test_text_only_repair_persists_final_approval_for_same_artifact(self, remember):
         ref = 'ana_' + '1' * 32 + ':4'

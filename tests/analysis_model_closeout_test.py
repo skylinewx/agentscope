@@ -105,6 +105,13 @@ class ModelCloseoutTests(PresentationCase):
             'purpose': 'QUERY', 'complete': True, 'summary': {'rowCount': 0, 'candidateCount': 1},
             'failureSummary': {'outcome': 'NO_MATCH', 'matchDiagnostics': []}}}}]}
         with patch('analysis_extension.middleware.query_evidence', return_value=evidence):
+            original = turn.state['request']
+            turn.state['request'] = '先列各月已填的预计，再给出未填月份的建议数。'
+            waiting = await middleware._check_end(agent)
+            self.assertEqual(waiting['status'], 'INCOMPLETE')
+            self.assertEqual(waiting['issues'][0]['code'], 'MONTHLY_ADVICE_PENDING')
+            self.assertNotIn('hostCloseout',turn.state)
+            turn.state['request'] = original
             first = await middleware._check_end(agent)
             second = await middleware._check_end(agent)
         self.assertEqual(first, second)
@@ -130,6 +137,9 @@ class ModelCloseoutTests(PresentationCase):
         middleware.service = self.service
         original_request = turn.state['request']
         turn.state['request'] = '10月、11月、12月预计各多少？已填的和建议的分别列出。'
+        self.assertIsNone(middleware._empty_scenario_analysis())
+        self.assertNotIn('hostCloseout', turn.state)
+        turn.state['request'] = '2030年全年预计、1—9月实际累计和剩余四季度的预计合计是多少？'
         self.assertIsNone(middleware._empty_scenario_analysis())
         self.assertNotIn('hostCloseout', turn.state)
         turn.state['request'] = original_request

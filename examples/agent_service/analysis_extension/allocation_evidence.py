@@ -615,9 +615,11 @@ def task_allocation_window(question, declared, existing, inherited, share_quote=
     if share_quote is not None:
         quote = ''.join(share_quote.split())
         parts = [p for p in re.split(r'[，,。；;！？!?\n]', quote) if re.search(share, p)]
-        if not quote or quote not in compact or not (any(p in i for p in parts for i in instructions)
+        guided_reference = fixed_members and not (instructions or member_share or parts)
+        if not quote or quote not in compact or not (guided_reference or any(p in i for p in parts for i in instructions)
                                                       or any(i in quote or quote in i for i in member_share)):
-            raise AnalysisError('ALLOCATION_PERIOD', '历史占比依据须引用本轮明确要求按历史实际占比分月的原文。')
+            raise AnalysisError('ALLOCATION_PERIOD', '仅在用户要求按历史占比分月时填写 historyShareQuote；'
+                                '历史实际仅作业务判断参考时，保留 historyPeriod 并省略 historyShareQuote。')
     dual = (re.search(r'(?:两|二|2)(?:个|套|种|份)?(?:版本|版|方案)|另一版|第二版|方案[二2]|分别(?:给|编|列|出|按)', compact)
             or sum('一版' in part for part in clauses) >= 2)
     if guided and (dual or continues_allocation(question)):
@@ -1043,6 +1045,7 @@ def verify_allocation(basis, window, inputs, outputs):
     if by_share:
         method = 'HISTORY_SHARE' if all(k == 'ACTUAL_SHARES' for k in history_basis.values()) else 'GUIDED'
     return {'columns': columns, 'places': places, 'annualScopes': scopes, 'memberNames': names, 'historyPeriod': window['quote'],
+            'historyPeriods': list(periods),
             **({'verifiedHistoryMembers': sorted(history_members)} if history_members else {}),
             'quotaYears': sorted({f['dimensions']['DATATIME'][:4] for f in annual.values()}),
             **({'verifiedShareMembers': sorted(share_members)} if share_members else {}),

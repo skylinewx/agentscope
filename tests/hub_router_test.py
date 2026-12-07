@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import quote
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, patch
 
 import fakeredis.aioredis
@@ -240,7 +240,7 @@ def _fake_backends() -> tuple:
     return _Storage(), _Bus()
 
 
-class HubRouterTest(IsolatedAsyncioTestCase):
+class HubRouterTest(TestCase):
     """Browse and install through the hub endpoints."""
 
     def setUp(self) -> None:
@@ -261,6 +261,8 @@ class HubRouterTest(IsolatedAsyncioTestCase):
             enable_index_worker=False,
         )
         self._client = self.enterContext(TestClient(app))
+        # Use the app's event loop for its Redis-backed storage.
+        self._call_in_app = self._client.portal.call
 
         agent_id = self._client.post(
             "/agent/",
@@ -455,7 +457,7 @@ class HubRouterTest(IsolatedAsyncioTestCase):
         ).json()
         self.assertEqual(listed, [])
 
-    async def test_rekey_rerenders_the_config(self) -> None:
+    def test_rekey_rerenders_the_config(self) -> None:
         """A new API key is a re-render: the secret can sit anywhere in
         the config, so only the card's template knows where to put it."""
         mcp_id = self._install_mcp(
@@ -476,20 +478,20 @@ class HubRouterTest(IsolatedAsyncioTestCase):
         # Read the record back to see the key actually moved into the
         # header the template puts it in.
         storage = self._client.app.state.storage
-        record = await storage.get_mcp("alice", mcp_id)
+        record = self._call_in_app(storage.get_mcp, "alice", mcp_id)
         auth = record.client.mcp_config.headers["Authorization"]
         self.assertEqual(auth, "Bearer new")
         self.assertEqual(record.values, {"api_key": "new"})
 
-    async def test_missing_card_template_is_not_backfilled(self) -> None:
+    def test_missing_card_template_is_not_backfilled(self) -> None:
         """Editing inputs does not fetch or save a template for old records."""
         mcp_id = self._install_mcp("notion", values={"api_key": "old"}).json()[
             "id"
         ]
         storage = self._client.app.state.storage
-        record = await storage.get_mcp("alice", mcp_id)
+        record = self._call_in_app(storage.get_mcp, "alice", mcp_id)
         record.card_snapshot = None
-        await storage.upsert_mcp("alice", record)
+        self._call_in_app(storage.upsert_mcp, "alice", record)
         original = record.model_dump(mode="json")
         hub = self._client.app.state.mcp_hubs["fake"]
         with patch.object(hub, "get_mcp", new_callable=AsyncMock) as fetch:
@@ -500,10 +502,10 @@ class HubRouterTest(IsolatedAsyncioTestCase):
             )
             self.assertEqual(response.status_code, 400, response.text)
             fetch.assert_not_awaited()
-        saved = await storage.get_mcp("alice", mcp_id)
+        saved = self._call_in_app(storage.get_mcp, "alice", mcp_id)
         self.assertEqual(saved.model_dump(mode="json"), original)
 
-    async def test_rekey_merges_over_the_stored_answers(self) -> None:
+    def test_rekey_merges_over_the_stored_answers(self) -> None:
         """Only the changed key is sent, so a write-only field the form
         never echoed back must survive untouched."""
         mcp_id = self._install_mcp(
@@ -518,11 +520,11 @@ class HubRouterTest(IsolatedAsyncioTestCase):
         )
 
         storage = self._client.app.state.storage
-        record = await storage.get_mcp("alice", mcp_id)
+        record = self._call_in_app(storage.get_mcp, "alice", mcp_id)
         self.assertEqual(record.values, {"api_key": "old"})
         self.assertEqual(record.client.name, "notion-2")
 
-    async def test_rekey_preserves_custom_non_secret_value(self) -> None:
+    def test_rekey_preserves_custom_non_secret_value(self) -> None:
         """Editing one input must not replace another with its schema
         default."""
         mcp_id = self._install_mcp(
@@ -541,7 +543,7 @@ class HubRouterTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 200)
         storage = self._client.app.state.storage
-        record = await storage.get_mcp("alice", mcp_id)
+        record = self._call_in_app(storage.get_mcp, "alice", mcp_id)
         self.assertEqual(
             record.values,
             {
@@ -732,7 +734,7 @@ class HubRouterTest(IsolatedAsyncioTestCase):
                 entries=entries, tools=tools, skills_or_loaders=skills
             ).aclose()
 
-        self._client.portal.call(load)
+        self._call_in_app(load)
         listed = self._client.get(
             "/workspace/mcp",
             params=self._scope,
@@ -825,7 +827,7 @@ class HubRouterTest(IsolatedAsyncioTestCase):
             ]
         )
 
-    async def test_hub_skill_upgrade_preserves_id_switch_and_workcopy(
+    def test_hub_skill_upgrade_preserves_id_switch_and_workcopy(
         self,
     ) -> None:
         """A saved Hub revision changes only after explicit library/apply."""
@@ -842,7 +844,7 @@ class HubRouterTest(IsolatedAsyncioTestCase):
         ).json()[0]
         old_copy = Path(listing["dir"])
         storage = self._client.app.state.storage
-        previous = await storage.get_skill("alice", skill_id)
+        previous = self._call_in_app(storage.get_skill, "alice", skill_id)
         self._client.patch(
             f"/workspace/skill/{skill_id}",
             params=self._scope,
@@ -871,7 +873,7 @@ class HubRouterTest(IsolatedAsyncioTestCase):
             ).json()[0]["enabled"]
         )
         self.assertEqual(response.json()["version"], "2")
-        updated = await storage.get_skill("alice", skill_id)
+        updated = self._call_in_app(storage.get_skill, "alice", skill_id)
         self.assertIsNotNone(previous.version_updated_at)
         self.assertGreater(
             updated.version_updated_at, previous.version_updated_at
@@ -912,19 +914,21 @@ class HubRouterTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual((old_copy / "notes.md").read_text("utf-8"), "x")
 
-    async def test_hub_skill_upgrade_failures_preserve_saved_package(
+    def test_hub_skill_upgrade_failures_preserve_saved_package(
         self,
     ) -> None:
         """Unavailable hubs and invalid archives leave the revision intact."""
         skill_id = self._install_skill("gifgrep").json()["id"]
         storage = self._client.app.state.storage
-        previous = await storage.get_skill("alice", skill_id)
+        previous = self._call_in_app(storage.get_skill, "alice", skill_id)
         self._client.app.state.skill_hubs.clear()
         response = self._client.post(
             f"/skill/{skill_id}/upgrade", headers=HEADERS
         )
         self.assertEqual(response.status_code, 409, response.text)
-        self.assertEqual(await storage.get_skill("alice", skill_id), previous)
+        self.assertEqual(
+            self._call_in_app(storage.get_skill, "alice", skill_id), previous
+        )
         self._client.app.state.skill_hubs["fakeskills"] = self._skill_hub
 
         async def download(*_args: Any) -> SkillArchive:
@@ -938,7 +942,9 @@ class HubRouterTest(IsolatedAsyncioTestCase):
                 f"/skill/{skill_id}/upgrade", headers=HEADERS
             )
         self.assertEqual(response.status_code, 409, response.text)
-        self.assertEqual(await storage.get_skill("alice", skill_id), previous)
+        self.assertEqual(
+            self._call_in_app(storage.get_skill, "alice", skill_id), previous
+        )
 
     def test_equal_skill_packages_keep_independent_bindings_and_copies(self):
         first = self._install_skill("gifgrep").json()["id"]

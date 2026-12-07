@@ -15,6 +15,42 @@ from analysis_extension.python_program import evaluate
 
 
 class AllocationHistoryTest(TestCase):
+    def test_visible_history_values_and_totals_use_source_units_and_periods(self):
+        from analysis_extension.allocation_history_display import missing_history_tables
+        from analysis_extension.report_markdown import parser
+        grid = {'periods':['2031Y0001','2031Y0002'],'planRef':'plan',
+                'columns':[('话费','元',[Decimal('30'),Decimal('150')])]}
+        report = '### 2031年实际\n\n|月份|话费（元）|\n|---|---:|\n|1月|30|\n|2月|150|\n|期间合计|180|'
+        check = lambda s: missing_history_tables([grid], parser().render(s))
+        self.assertEqual(check(report), [])
+        self.assertTrue(check(report.replace('|2月|150|\n','').replace('180','30')))
+        self.assertTrue(check(report.replace('2031年实际','2030年实际')))
+        for bad in (report.replace('|1月|30|','|1月|300|'), report.replace('180','1,800')):
+            with self.assertRaises(AnalysisError) as error:
+                check(report+'\n\n'+bad)
+            self.assertFalse(error.exception.details['requiresSourceQuery'])
+        converted = report.replace('话费（元）','话费（万元）').replace('|30|','|0.003|').replace('|150|','|0.015|').replace('|180|','|0.018|')
+        self.assertEqual(check(converted), [])
+        self.assertIn('话费（万元）', missing_history_tables([grid], '', '请按万元列示，保留三位小数')[0])
+
+    def test_historical_tables_with_the_same_expense_keep_their_organisation(self):
+        from analysis_extension.allocation_history_display import missing_history_tables
+        from analysis_extension.report_markdown import parser
+        common = {'periods': ['2031Y0001'], 'planRef': 'plan'}
+        first = {**common, 'columns': [('话费', '元', [Decimal(30)])],
+                 'scope': {'MD_ORG': ('ORG-1', '示例单位')}}
+        second = {**common, 'columns': [('话费', '元', [Decimal(90)])],
+                  'scope': {'MD_ORG': ('ORG-10', '示例单位二部')}}
+        added = missing_history_tables([first, second], '')
+        render = parser().render
+        self.assertEqual(len(added), 2)
+        self.assertEqual(missing_history_tables([first, second], render('\n\n'.join(added))), [])
+        self.assertEqual(missing_history_tables([first, second], render(added[1])), [added[0]])
+        other = added[1].replace('（示例单位二部）', '（编制单位：另一家单位）')
+        self.assertEqual(len(missing_history_tables([first], render(other))), 1)
+        with self.assertRaises(AnalysisError):
+            missing_history_tables([first, second], render(added[1].replace('90', '900')))
+
     def test_named_history_reads_keep_the_total_separate_from_each_member_filter(self):
         from copy import deepcopy
         from analysis_extension.condition_context import bind_allocation_scenario
@@ -179,6 +215,77 @@ class AllocationHistoryTest(TestCase):
             for request in (annual, actual):
                 self.assertEqual([t['businessPhrases'][0]['text'] for t in request['intentDraft']['targets']], expected)
             self.assertEqual(window['requestedMembers'], ['业务费','服务费'])
+
+    def test_qualified_fee_uses_only_the_confirmed_member_for_the_quota_lookup(self):
+        from analysis_extension.allocation_material import allocation_query_intent, named_plan_requests
+        ask = '为甲单位编2028年月度预算。先查服务费各分项的年度额度，再按2027年实际拆分。'
+        window = {'quote': '2027年', 'quotaYear': '2028', 'componentQuotas': True}
+        intent = {'metric': '费用明细-服务费', 'population': '甲单位'}
+        binding = {'dimCode': 'COST', 'valueDomain': 'COST', 'condition': {'values': ['A']}}
+        scope = {'conditionId': 'id', 'confirmedSource': {'executionId': 'receipt'}, 'bindings': [binding],
+                 'draft': {'dimensionHint': '费用明细', 'selector': {'type': 'VALUES', 'members': ['服务费']}}}
+        state = {'request': ask, 'queryIntent': intent, 'inheritedDimensionScopes': [scope]}
+        [request] = named_plan_requests(ask, window, allocation_query_intent(state))
+        self.assertEqual(request['intentDraft']['targets'][0]['businessPhrases'], [{'text': '服务费'}])
+        self.assertEqual(request['scope']['periodRequest']['start'], {'type':'YEAR', 'year':2028})
+        self.assertEqual(state['queryIntent'], intent)
+        other_code = {**binding, 'condition': {'values':['B']}}
+        for different in ([], [{**scope, 'ambiguousScope': True}], [{**scope, 'confirmedSource': {}}],
+                          [{**scope, 'bindings':[binding, other_code]}],
+                          [{**scope, 'draft':{**scope['draft'], 'targetIds':['other']}}]):
+            self.assertEqual(allocation_query_intent({**state, 'inheritedDimensionScopes': different}), intent)
+        self.assertEqual(allocation_query_intent({**state, 'request':'选择费用明细-服务费'}), intent)
+
+    def test_empty_months_locate_the_annual_read_only_for_one_source_coordinate(self):
+        from analysis_extension.allocation_material import _quota_parent_locator
+        def row(period, state, org='甲', scene='BUDGET'):
+            return {'factId': period, 'valueState': state, 'context':{'sourceId':'s','snapshotId':'v'},
+                    'formName':'费用明细', 'bindingRef':'form', 'measureCode':'amount',
+                    'dimensions':{'MD_ORG':org, 'COST':'A', 'MD_SCENE':scene, 'DATATIME':period},
+                    'dimensionNames':{'COST':'服务费','MD_ORG':org}}
+        months = [row(f'2028Y{m:04}', 'NO_DATA') for m in range(1,13)]
+        annual = row('2028N0001', 'PRESENT')
+        self.assertIs(_quota_parent_locator(months, '服务费','2028'), months[0])
+        self.assertIs(_quota_parent_locator([*months, annual], '服务费','2028'), annual)
+        self.assertIsNone(_quota_parent_locator([*months, row('2028N0001','NO_DATA')], '服务费','2028'))
+        self.assertIsNone(_quota_parent_locator([*months, row('2028Y0002','PRESENT','乙')], '服务费','2028'))
+        self.assertIsNone(_quota_parent_locator([row('2028Y0001','PRESENT',scene='ACTUAL')], '服务费','2028'))
+        self.assertIsNone(_quota_parent_locator(months, '服务费','2027'))
+
+    def test_annual_grid_matches_both_outer_form_dimensions_and_the_cells_own_period(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+        from analysis_extension.allocation_material import current_quota_inputs
+        outer = {'MD_ORG':'A','MD_MGRVER':'REPORT','DATATIME':'2028N0001'}
+        inner = {'COST':'S','MD_SCENE':'BUDGET','DATATIME':'2028N0001'}
+        source = {'sourceId':'source','snapshotId':'snapshot'}
+        month = {'factId':'month','bindingRef':'form','measureCode':'AMOUNT','context':source,'captureRef':'old',
+                 'formName':'管理费','taskName':'预算','valueState':'NO_DATA',
+                 'dimensions':{**outer,**inner,'DATATIME':'2028Y0001'}, 'dimensionNames':{'COST':'服务费','MD_ORG':'甲单位'}}
+        grid = {**month, 'factId':'year','cellKey':'E1','stepId':'step','observationId':'obs','valueState':'PRESENT',
+                'dimensions':inner, 'effectiveDimensions':outer}
+        receipt = {'status':'SUCCEEDED','data':{'complete':True},'context':source}
+        form = {'runtime':{'observation':{'observationId':'obs'}},'formulaGraph':{'complete':True,'targetKeys':['E1','F1']}}
+        window = {'quote':'2027年','periods':['2027Y0001'],'quotaYear':'2028','componentQuotas':True}
+        for org, matches in (('A', True), ('B', False)):
+            with self.subTest(org=org):
+                cells = [{**grid, 'effectiveDimensions':{**outer,'MD_ORG':org}},
+                         {**grid, 'cellKey':'F1','dimensions':{**inner,'DATATIME':'2028Y0001'}}]
+                turn = SimpleNamespace(state={'queryIntent':{'metric':'服务费','population':'甲单位'}})
+                service = SimpleNamespace(turn=turn,owner='test',store=Mock(),sources=Mock(),allocation_reader=AsyncMock())
+                service.sources.catalog.return_value=cells
+                with patch('analysis_extension.adapters.budget_v2.receipt_from_capture', return_value=receipt), \
+                     patch('analysis_extension.adapters.budget_v2.form_rows', return_value=[('step',form)]), \
+                     patch('analysis_extension.formulas.trace_formula') as trace:
+                    trace.return_value={'structureComplete':False}
+                    asyncio.run(current_quota_inputs(service,{'facts':[month]},window))
+                if matches:
+                    trace.assert_called_once()
+                    self.assertEqual(trace.call_args.args[1], 'year')
+                    self.assertEqual(trace.call_args.args[0][0]['dimensions'], {**outer,**inner})
+                else:
+                    trace.assert_not_called()
 
     def test_unnamed_quota_components_start_with_annual_parent_without_guessing_members(self):
         from analysis_extension.allocation_material import named_plan_requests
@@ -508,6 +615,85 @@ class AllocationHistoryTest(TestCase):
                 self.assertEqual(Expression('10+20').evaluate({}.__getitem__), 30)
                 self.assertFalse(caller.flags[Inexact])
 
+    def test_published_history_uses_original_amounts_and_survives_recompilation(self):
+        from types import SimpleNamespace
+        from analysis_extension.allocation_history_display import historical_actuals, missing_history_tables
+        from analysis_extension.report_markdown import parser
+
+        records = self.facts({'电话费': [0, 30] + [15] * 10, '专线费': ['NO_DATA'] * 12})
+        basis, outputs, proof = self.calculate(records, method='HISTORY_SHARE')
+        plan = outputs[0]
+        plan['allocationEvidence'] = proof
+        run = {'runRef': plan['pythonRunRef'], 'allocation': basis, 'inputRecords': records}
+        artifact = {'facts': [], 'scope': {}, 'derivedValues': outputs, 'pythonRuns': [run], 'plan': {'workPlan': []}}
+        artifact['pythonRuns'][0]['inputRecords'] = records + [dict(records[1], ref='other', value='999',
+            dimensions={**records[1]['dimensions'], 'MD_ORG': 'elsewhere'})]
+        service = SimpleNamespace(turn=SimpleNamespace(state={'allocationHistory': self.window}))
+        trend = next(iter(trend_catalog(artifact)))
+        draft = {'title': '预算建议', 'datasets': [{'key': 'plan', 'valueRef': plan['derivedId']}],
+                 'markdown': f'## 2025 年实际支出\n\n对照历史明细。\n\n## 2027 年预算建议\n\n![分月建议](charts/{trend}.svg)'}
+        doc = compile_document(artifact, draft, service=service)
+        history = '### 2025 年逐月实际数'
+        self.assertLess(doc['markdown'].index(history), doc['markdown'].index('## 2027 年预算建议'))
+        self.assertIn('| 2025年1月 | 0 | 无数据 |', doc['markdown'])
+        self.assertIn('| 2025年2月 | 30 | 无数据 |', doc['markdown'])
+        self.assertIn('| 期间合计 | 180 | — |', doc['markdown'])
+        self.assertNotIn('999', doc['markdown'])
+        self.assertEqual(Decimal(plan['rows'][1]['values']['m1']), 200)
+        grids = historical_actuals(artifact)
+        self.assertFalse(missing_history_tables(grids, doc['html']))
+        self.assertTrue(missing_history_tables(grids, '<details><summary>来源</summary>' +
+                                              parser().render(doc['markdown']) + '</details>'))
+        again = compile_document(artifact, {**draft, 'markdown': doc['markdown']}, service=service)
+        self.assertEqual(again['markdown'].count(history), 1)
+        self.assertNotIn(history, compile_document(artifact, draft)['markdown'])
+        html = f'<html><head></head><body><main><div data-analysis-trend="{trend}"></div></main></body></html>'
+        authored = compile_document(artifact, {'title': '预算建议', 'html': html, 'datasets': draft['datasets']},
+                                    service=service)
+        self.assertLess(authored['html'].index('<h3>2025 年逐月实际数'), authored['html'].index(f'<div data-analysis-trend="{trend}"'))
+
+    def test_current_guided_report_displays_only_the_history_of_its_compared_plan(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from analysis_extension.allocation_history_display import report_historical_actuals
+        records = self.facts({'电话费':[0,30]+[15]*10})
+        basis, outputs, proof = self.calculate(records,method='HISTORY_SHARE')
+        old = dict(outputs[0], allocationEvidence=proof)
+        prior = {'analysisRef':'old','publicationState':'PUBLISHED','derivedValues':[old],
+                 'pythonRuns':[{'runRef':old['pythonRunRef'],'allocation':basis,'inputRecords':records}]}
+        current = {'derivedId':'guided','allocationEvidence':{'method':'GUIDED','annualScopes':proof['annualScopes']}}
+        artifact = {'derivedValues':[current]}
+        ref = {'analysisRef':'old','outputRef':old['derivedId']}
+        store = Mock()
+        store.get_analysis.return_value = prior
+        service = SimpleNamespace(store=store,owner='a')
+        self.assertFalse(report_historical_actuals(service,artifact,{}))
+        store.get_analysis.assert_not_called()
+        grid, = report_historical_actuals(service,artifact,{'guided':ref})
+        self.assertEqual(grid['planRef'],'guided')
+        self.assertEqual(sum(grid['columns'][0][2]),180)
+        store.get_analysis.assert_called_once_with('a','old')
+        self.assertFalse(report_historical_actuals(service,artifact,{'guided':{**ref,'outputRef':'another'}}))
+        other_scope = {'derivedValues':[{'derivedId':'guided','allocationEvidence':{'annualScopes':{'电话费':'other unit'}}}]}
+        self.assertFalse(report_historical_actuals(service,other_scope,{'guided':ref}))
+
+    def test_history_table_stops_at_the_last_observed_month(self):
+        from analysis_extension.allocation_history_display import historical_actuals
+        records = self.facts({'话费': [1, 2, 3]})
+        window = {**self.window, 'periods': self.months[:3], 'quote': '2025年前3个月'}
+        basis, outputs, proof = self.calculate(records, window=window, method='HISTORY_SHARE',
+                                               missing_month_weight='OBSERVED_MEAN')
+        outputs[0]['allocationEvidence'] = proof
+        artifact = {'derivedValues': outputs,
+                    'pythonRuns': [{'runRef': outputs[0]['pythonRunRef'], 'allocation': basis, 'inputRecords': records}]}
+        for archived in (False, True):
+            if archived:
+                proof.pop('historyPeriods')
+            grid, = historical_actuals(artifact)
+            self.assertEqual(grid['periods'], window['periods'])
+            self.assertEqual(grid['columns'][0][2], [1, 2, 3])
+            self.assertEqual(len(outputs[0]['rows']), 12)
+
     def test_user_method_survives_guided_rule_and_old_publication(self):
         rows = self.facts({'电话费': [1]*11 + [11]})
         basis, outputs, proof = self.calculate(rows)
@@ -526,10 +712,11 @@ class AllocationHistoryTest(TestCase):
         self.assertNotIn('rules', retry)
 
     def test_mixed_members_have_independent_weights_and_visible_conclusions(self):
+        from analysis_extension.allocation_history_display import historical_actuals
         rows = self.facts({'电话费': [1]*11 + [11], '宽带费': [0]*12, '专线费': ['NO_DATA']*12,
                            '车载费': [0]*6 + ['NO_VALUE']*6})
         rules = [{'member': '宽带费', 'weights': [0]*11 + [1]}]
-        _, outputs, proof = self.calculate(rows, rules)
+        basis, outputs, proof = self.calculate(rows, rules)
         self.assertEqual(proof['historyBasis'], {'电话费': 'ACTUAL_SHARES', '宽带费': 'ALL_ZERO',
                                                 '专线费': 'NO_DATA', '车载费': 'ZERO_OR_EMPTY'})
         self.assertEqual(proof['historyPositions'], 48)
@@ -538,7 +725,12 @@ class AllocationHistoryTest(TestCase):
             self.assertEqual(Decimal(outputs[0]['rows'][-1]['values'][column]), expected)
             self.assertEqual(sum(Decimal(row['values'][column]) for row in outputs[0]['rows']), 1200)
         outputs[0]['allocationEvidence'] = proof
-        artifact = {'facts': [], 'scope': {}, 'derivedValues': outputs, 'plan': {'workPlan': []}}
+        run = {'runRef': outputs[0]['pythonRunRef'], 'allocation': basis, 'inputRecords': rows}
+        artifact = {'facts': [], 'scope': {}, 'derivedValues': outputs, 'pythonRuns': [run], 'plan': {'workPlan': []}}
+        grid, = historical_actuals(artifact)
+        history = {name: values for name, _, values in grid['columns']}
+        self.assertEqual(history['宽带费'], [0] * 12)
+        self.assertEqual(history['专线费'], [None] * 12)
         self.assertTrue(verified_plan(artifact, self.window, ()))
         ref = outputs[0]['derivedId']
         trend = next(iter(trend_catalog(artifact)))
@@ -617,6 +809,16 @@ class AllocationHistoryTest(TestCase):
         self.assertNotIn('requiredMethod', task_allocation_window(guided, None, None, None))
         with self.assertRaises(AnalysisError):
             task_allocation_window(guided, None, None, None, '实际支出节奏')
+
+    def test_business_schedule_can_quote_historical_reference_without_requesting_historical_weights(self):
+        reference = '其余项目根据实际支出来判断'
+        question = f'请编制2027年月度预算，参考2026年前11个月的实际支出。专线费在6月和12月各确认一半，{reference}。'
+        period = '2026年前11个月'
+        expected = task_allocation_window(question, period, None, None)
+        self.assertNotIn('requiredMethod', expected)
+        self.assertEqual(task_allocation_window(question, period, None, None, reference), expected)
+        with self.assertRaises(AnalysisError):
+            task_allocation_window(question, period, None, None, '该部分按历史占比分月')
 
     def test_guided_plan_with_confirmed_zero_history_can_still_offer_a_reconciled_amount(self):
         rows = self.facts({'租线费': [0]*12})

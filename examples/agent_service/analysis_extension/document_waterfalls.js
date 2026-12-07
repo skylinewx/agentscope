@@ -24,14 +24,20 @@ addEventListener('DOMContentLoaded', () => {
         return el;
     }
     const name = item => item?.shortLabel || (item?.headers || []).filter(Boolean).join(' / ') || '名称待确认';
+    const planQuotas = new Set(data.allocationQuotaRefs || []);
     for (const container of containers) {
         const setKey = container.dataset.analysisWaterfalls;
         const set = data.sets[setKey];
         if (set?.kind !== 'FORMULA') { error('构成图需要绑定真实的公式数据集'); continue; }
         for (const node of set.nodes) {
-            const box = append(container, 'div');
+            const emptyMonths = planQuotas.has(node.factRef) && node.additive && !node.unresolvedOperands?.length
+                && node.operands.length === 12 && new Set(node.operands.map(item => item.period)).size === 12
+                && node.operands.every(item => item.nullAsZero && item.value == null
+                    && /^\d{4}Y00(?:0[1-9]|1[0-2])$/.test(item.period) && item.period.slice(0, 4) === node.period?.slice(0, 4));
+            const box = append(container, emptyMonths ? 'details' : 'div', '', emptyMonths ? 'source-data' : '');
             const unit = node.unit ? '（' + node.unit + '）' : '';
-            append(box, 'h4', name(node) + unit);
+            if (emptyMonths) append(box, 'summary', name(node) + ' · 12 个月的预算均无数据，查看复算明细');
+            else append(box, 'h4', name(node) + unit);
             const inputs = new Map(node.operands.map(item => [item.factRef, item]));
             const graph = node.waterfall;
             const brief = node.expressionTree?.kind === 'ref' && node.localStatus === 'MATCH'

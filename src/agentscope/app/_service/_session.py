@@ -49,6 +49,7 @@ imports the bus; bus code never imports storage.
 import asyncio
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
+from fastapi import HTTPException
 
 from ..message_bus import MessageBus, MessageBusKeys
 from ..storage import SessionRecord, StorageBase
@@ -144,6 +145,7 @@ class SessionService:
         self._resource_service = resource_service
         self._recoverable_tools = frozenset(recoverable_tools)
         self._projection = SessionProjection(message_bus)
+        self._pending_private_deletes = {}
 
     # ------------------------------------------------------------------
     # Status
@@ -319,7 +321,7 @@ class SessionService:
             if asyncio.get_event_loop().time() >= deadline:
                 logger.warning(
                     "Session %s did not release its run-lock within "
-                    "%.1fs after cancel; proceeding anyway.",
+                    "%.1fs after cancel.",
                     session_id,
                     timeout,
                 )
@@ -391,11 +393,30 @@ class SessionService:
 
         # Clean leader-side subagent HITL projections before storage
         # cascades remove the records we need to resolve roles from.
-        await self._purge_subagent_hitl(user_id, session_id, record)
-
-        await asyncio.gather(
+        stopped = await asyncio.gather(
             *(self.cancel_session_run(sid) for sid in all_sids),
         )
+        from ..workspace_manager import LocalWorkspaceManager
+        from ..workspace_manager._base import private_session_workspace
+        private = (isinstance(self._workspace_manager, LocalWorkspaceManager)
+                   and workspace_id == private_session_workspace(user_id, agent_id, session_id))
+        if (private or removing_private_directory) and not all(stopped):
+            if private and session_id not in self._pending_private_deletes:
+                self._pending_private_deletes[session_id] = asyncio.create_task(
+                    self._finish_private_delete(user_id, agent_id, session_id, all_sids),
+                )
+            raise HTTPException(409, "会话仍在停止。私有工作区已保留，待运行结束后可完成删除。")
+        await self._purge_subagent_hitl(user_id, session_id, record)
+        if private:
+            async with self._bus.acquire_lock(MessageBusKeys.session_lock(session_id)):
+                if self._resource_service is not None:
+                    await self._resource_service.retire_session_clients(user_id, agent_id, session_id)
+                await self._workspace_manager.remove_private_session_directory(
+                    user_id, agent_id, session_id, workspace_id,
+                )
+                deleted = await self._storage.delete_session(user_id, agent_id, session_id)
+            await asyncio.gather(*(self._purge_session_bus(sid) for sid in all_sids))
+            return deleted
         deleted = await self._storage.delete_session(
             user_id,
             agent_id,
@@ -437,6 +458,17 @@ class SessionService:
                     e,
                 )
         return deleted
+
+    async def _finish_private_delete(self, user_id, agent_id, session_id, session_ids):
+        try:
+            for sid in session_ids:
+                async with self._bus.acquire_lock(MessageBusKeys.session_lock(sid)):
+                    pass
+            await self.delete_session(user_id, agent_id, session_id)
+        except Exception as error:
+            logger.warning("Private session %s still pending deletion: %s", session_id, error)
+        finally:
+            self._pending_private_deletes.pop(session_id, None)
 
     async def delete_team(self, user_id: str, team_id: str) -> bool:
         """Cancel, delete and bus-purge a team.

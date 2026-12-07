@@ -79,6 +79,30 @@ def _unbound_monthly_sum(base, task):
     return matches[0] if len(candidates) > 1 and len(matches) == 1 else None
 
 
+def _allocation_inputs(base, previous, incoming, known):
+    """Recover quota targets and supporting history from a single verified monthly allocation."""
+    if (previous.get('operator') != 'LINEAR' or incoming.get('operator') != 'PYTHON'
+            or previous.get('requiredEvidence') or len(incoming.get('refs', ())) != 1
+            or any(op.get('operator') == 'LINEAR' and (op.get('ruleRef') or op.get('comparabilityRef'))
+                   for op in base.get('plan', {}).get('operations', ()))
+            or len([t for t in effective_tasks(base) if t.get('kind') == 'COMPUTATION']) != 1):
+        return None
+    ref = incoming['refs'][0]
+    value = known.get(ref, {}) if isinstance(ref, str) else {}
+    proof = value.get('allocationEvidence') or {}
+    if (value.get('calculationValidation') != 'PASS' or not proof.get('annualScopes')
+            or not proof.get('columns') or value.get('operator') != 'PYTHON'):
+        return None
+    run = next((r for r in base.get('pythonRuns', ()) if r.get('runRef') == value.get('pythonRunRef')), {})
+    quotas = set((run.get('allocation') or {}).get('annualRefs', ()))
+    inputs = set(value.get('inputRefs', ()))
+    available = {f['factId'] for f in base.get('facts', ())}
+    if (len(quotas) != proof.get('annualMembers') or not quotas <= inputs or not quotas
+            or not inputs <= available or (not previous.get('targetRefs') and inputs != available)):
+        return None
+    return quotas, inputs - quotas
+
+
 def revision_basis(base, previous, incoming):
     """Use only the frozen execution, never a model-declared failure or success flag."""
     old, new = previous.get('operator'), incoming.get('operator', previous.get('operator'))
@@ -115,9 +139,28 @@ def revision_basis(base, previous, incoming):
     # input chains establish the original population; a prose label never does.
     pending = [ref for value in attempts for ref in value.get('inputRefs', [])]
     recovered_groups = []
+    plan_tables = {}
+    recovered_attempts = set()
     if old == 'SUM':
         from .engine import frozen_group_operands
         for value in attempts:
+            # A selected result table is distinct from a group of source facts.
+            # Its frozen selector still identifies the table when the selector
+            # was sent to a source-only operator and produced no rows.
+            selector = operations.get(value['derivedId'], {}).get('select', {})
+            table_ref = selector.get('inputRef')
+            if (new == 'PYTHON' and not value.get('inputRefs')
+                    and any(d.get('code') == 'EMPTY_INPUT' for d in value.get('diagnostics', ()))
+                    and isinstance(table_ref, str) and table_ref in known):
+                table = known[table_ref]
+                columns = (table.get('allocationEvidence') or {}).get('columns') or {}
+                members = set(columns.get('memberColumns', {}).values())
+                if (set(selector) != {'inputRef', 'columnName'} or table.get('outputKind') != 'TABLE'
+                        or table.get('calculationValidation') != 'PASS' or not table.get('pythonRunRef')
+                        or selector.get('columnName') not in members):
+                    reject('分月合计须能定位到已验证方案表的金额列。')
+                plan_tables.setdefault(table_ref, set()).add(selector['columnName'])
+                recovered_attempts.add(value['derivedId'])
             if not value.get('inputRefs') and any(d.get('code') == 'UNKNOWN_VALUE' for d in value.get('diagnostics', ())):
                 groups = frozen_group_operands(operations.get(value['derivedId'], {}), base.get('scope', {}))
                 if not groups:
@@ -125,6 +168,14 @@ def revision_basis(base, previous, incoming):
                 group_facts = {ref for group in groups for ref in group['factRefs']}
                 recovered_groups.append(group_facts)
                 pending.extend(group_facts)
+    if plan_tables and any(not value.get('inputRefs') and value['derivedId'] not in recovered_attempts
+                           for value in attempts):
+        reject('部分原计算输入尚未定位，不能只核对已识别的一版方案。')
+    for table_ref, selected in plan_tables.items():
+        columns = known[table_ref]['allocationEvidence']['columns']['memberColumns']
+        if selected != set(columns.values()):
+            reject('替代计算必须能核对原方案表中所选费用的范围。')
+        pending.append(table_ref)
     if not attempts:
         pending.extend(ref for ref in refs if ref in facts)
         pending.extend(ref for key in refs for ref in operations.get(key, {}).get('inputRefs', []))
@@ -140,6 +191,13 @@ def revision_basis(base, previous, incoming):
             pending.extend(known[ref]['inputRefs'])
         else:
             reject('原计算输入尚不明确，不能证明替代方法覆盖同一业务范围。')
+    supporting = set()
+    allocation = _allocation_inputs(base, previous, incoming, known) if not attempts else None
+    if allocation:
+        quotas, history = allocation
+        if not targets or targets == quotas:
+            targets = quotas
+            supporting = history
     if not targets:
         reject('原工作项没有绑定可核对的输入。先保留原算子，用 AnalysisBuild 将该工作项的 refs 关联到原运算 id，'
                '再用同范围的成功结果修订方法。')
@@ -151,6 +209,8 @@ def revision_basis(base, previous, incoming):
     return {'taskId': previous['taskId'], 'title': previous['title'],
             'previousOperator': old, 'operator': new, 'previousRefs': deepcopy(previous.get('refs') or refs),
             'targetRefs': sorted(targets), 'reason': reason.strip(),
+            **({'allocationTableRefs': sorted(plan_tables)} if plan_tables else {}),
+            **({'supportingRefs': sorted(supporting)} if supporting else {}),
             'failureCodes': sorted({item['code'] for value in attempts for item in value['diagnostics'] if item.get('code')}),
             'baseAnalysisRef': base.get('analysisRef')}
 
@@ -177,7 +237,26 @@ def record_revisions(base, artifact):
             ready, matches, targets, _ = computation_coverage(value, known, task.get('operator'), ref)
             if ready and matches:
                 covered.update(targets)
-        expected = set(basis['targetRefs'])
+        expected = set(basis['targetRefs']) | set(basis.get('supportingRefs', ()))
+        if basis.get('allocationTableRefs'):
+            # Two plans can depend on identical annual amounts yet allocate
+            # them differently. The replacement must have read both tables.
+            pending = [reference_id(ref) for ref in task.get('refs', ())]
+            visited, table_refs = set(), set()
+            while pending:
+                ref = pending.pop()
+                if ref in visited:
+                    continue
+                visited.add(ref)
+                value = known.get(ref, {})
+                if value.get('allocationEvidence'):
+                    table_refs.add(ref)
+                else:
+                    pending.extend(reference_id(r) for r in value.get('inputRefs', ()))
+            if table_refs != set(basis['allocationTableRefs']):
+                raise AnalysisError('INVALID_WORK_PLAN', '替代计算须使用原工作项选中的全部分月方案表。', {
+                    'taskId': task['taskId'], 'expectedTables': basis['allocationTableRefs'],
+                    'usedTables': sorted(table_refs), 'requiresSourceQuery': False})
         if covered != expected:
             raise AnalysisError('INVALID_WORK_PLAN', '替代方法须已成功执行，并精确覆盖原计算目标；不能缩小范围或混入对照。', {
                 'taskId': task['taskId'], 'missingTargetRefs': sorted(expected - covered),

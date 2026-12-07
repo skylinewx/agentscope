@@ -58,7 +58,8 @@ from ...message import ToolCallState
 from ...state import ToolContext
 from ..storage._utils import _ensure_team_members, _resolve_team_leader
 from ...event import CustomEvent
-from ..workspace_manager import WorkspaceManagerBase
+from ..workspace_manager import LocalWorkspaceManager, WorkspaceManagerBase
+from ..workspace_manager._base import is_private_session_workspace, private_session_workspace
 
 
 async def _build_team_detail(
@@ -347,21 +348,22 @@ async def create_session(
         else:
             await _ensure_credential_exists(access, user_id, value)
 
-    # Resolve the workspace binding for this session. Explicit
-    # ``body.workspace_id`` always wins (used by team invite / borrow
-    # flows to force sharing); otherwise defer to the manager's
-    # isolation policy — see ``WorkspaceManagerBase.assign_workspace_id``.
-    resolved_workspace_id = body.workspace_id or (
-        await workspace_manager.assign_workspace_id(
-            user_id=user_id,
-            agent_id=body.agent_id,
-            session_id=_generate_id(),
+    if body.workspace_id and (body.private_workspace or is_private_session_workspace(body.workspace_id)):
+        raise HTTPException(422, "A private session workspace cannot be supplied as a shared binding.")
+    session_id = _generate_id() if body.private_workspace else None
+    if body.private_workspace:
+        if not isinstance(workspace_manager, LocalWorkspaceManager):
+            raise HTTPException(422, "Private session directories require a local workspace manager.")
+        resolved_workspace_id = private_session_workspace(user_id, body.agent_id, session_id)
+    else:
+        resolved_workspace_id = body.workspace_id or await workspace_manager.assign_workspace_id(
+            user_id=user_id, agent_id=body.agent_id, session_id=_generate_id(),
         )
-    )
 
     session_record = await storage.upsert_session(
         user_id=user_id,
         agent_id=body.agent_id,
+        session_id=session_id,
         config=SessionConfig(
             workspace_id=resolved_workspace_id,
             **({"inherited_fields": [*inherited, "permission_mode"]}

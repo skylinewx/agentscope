@@ -16,7 +16,8 @@ def qualified_member_caption(caption, form, member):
     text = caption.strip()
     if not text.startswith(form) or not text.endswith(member) or len(text) <= len(form) + len(member):
         return False
-    return text[len(form):-len(member)].strip() in MEMBER_CAPTION_SEPARATORS
+    separator = text[len(form):-len(member)]
+    return separator.isspace() or separator.strip() in MEMBER_CAPTION_SEPARATORS
 
 
 def _same_intent_value(field, current, previous):

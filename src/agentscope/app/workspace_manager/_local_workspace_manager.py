@@ -13,7 +13,9 @@ from typing_extensions import deprecated
 
 from ..._logging import logger
 from ...workspace import LocalWorkspace
-from ._base import WorkspaceManagerBase, IsolationPolicy
+from ._base import (
+    WorkspaceManagerBase, IsolationPolicy, is_private_session_workspace, private_session_workspace,
+)
 
 
 class LocalWorkspaceManager(WorkspaceManagerBase):
@@ -21,8 +23,8 @@ class LocalWorkspaceManager(WorkspaceManagerBase):
 
     Workspaces are keyed by ``workspace_id`` in the cache. On cache miss
     the manager reconstructs the workspace from ``basedir/agent_id`` — the
-    workdir is deterministic for local workspaces so no storage lookup is
-    needed.
+    default workdir is deterministic. Private sessions use a separate directory
+    identified by their server-issued workspace binding.
     """
 
     def __init__(
@@ -104,6 +106,10 @@ class LocalWorkspaceManager(WorkspaceManagerBase):
                 session_id="",
             )
 
+        private = is_private_session_workspace(workspace_id)
+        if private and workspace_id != private_session_workspace(user_id, agent_id, session_id):
+            raise ValueError("A private workspace belongs to its originating session.")
+
         # Phase 1: cache hit + collect expired.
         async with self._lock:
             now = time.monotonic()
@@ -137,8 +143,8 @@ class LocalWorkspaceManager(WorkspaceManagerBase):
                 self._cache[workspace_id] = (ws, time.monotonic())
                 return ws
 
-            # Workdir is deterministic for local workspaces — no storage needed
-            workdir = os.path.join(self._basedir, agent_id)
+            workdir = (str(self.agent_directory(workspace_id)) if private
+                       else os.path.join(self._basedir, agent_id))
             ws = LocalWorkspace(
                 workspace_id=workspace_id,
                 workdir=workdir,
@@ -223,9 +229,20 @@ class LocalWorkspaceManager(WorkspaceManagerBase):
             aid for aid in targets if (user_id, aid) in bindings
             and paths[os.path.normcase(aid)] == 1
             and all(workspaces[wid] == 1 and
-                    (wid not in cached_paths or cached_paths[wid] == Path(self._basedir) / aid)
+                    (wid not in cached_paths or cached_paths[wid] == Path(self._basedir) /
+                     (wid if is_private_session_workspace(wid) else aid))
                     for wid in bindings[user_id, aid])
         }
+
+    async def remove_private_session_directory(
+        self, user_id: str, agent_id: str, session_id: str, workspace_id: str,
+    ) -> None:
+        if private_session_workspace(user_id, agent_id, session_id) != workspace_id:
+            raise ValueError("The directory is not owned by this session.")
+        await self.close(workspace_id)
+        directory = self.agent_directory(workspace_id)
+        if directory.exists():
+            await asyncio.to_thread(shutil.rmtree, directory)
 
     async def remove_private_agent_directory(self, user_id: str, agent_id: str) -> None:
         """Release cached handles and remove the verified exclusive agent directory."""

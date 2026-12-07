@@ -31,6 +31,8 @@ def conclusion_excerpt(artifact):
     from .models import NUMBER
     from .report_markdown import parser
     document = artifact.get('freeDocument') or {}
+    if document.get('forecastExcerpt') and not artifact.get('partialReason'):
+        return document['forecastExcerpt']
     if not document.get('markdown'):
         return ''
     tokens = parser().parse(bound_markdown(document, artifact.get('partialReason')))

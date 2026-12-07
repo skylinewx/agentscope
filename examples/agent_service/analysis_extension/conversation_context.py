@@ -65,8 +65,8 @@ def _snapshot(state, status):
         # Frozen calculation proofs stay server-side; the visible context catalog
         # continues to expose only the answer summary and source references.
         'referencedCalculations': deepcopy(state.get('referencedCalculations', {})),
-        **({'closingForecast': deepcopy(state['deliveredClosingForecast'])}
-           if completed and state.get('deliveredClosingForecast') else {}),
+        **({'closingForecast': deepcopy(forecast)} if completed and
+           (forecast := state.get('deliveredClosingForecast') or state.get('closingForecast')) else {}),
         'remainingIssues': deepcopy(state.get('lastCheck', {}).get('issues', [])),
         'adoptedInputs': deepcopy(state.get('adoptedInputs', [])),
         'inputSetVersion': state.get('inputSetVersion'),

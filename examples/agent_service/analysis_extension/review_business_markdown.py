@@ -610,6 +610,12 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
         if context: section('本轮继承的查询条件与结果范围',context,3)
 
     heading('二、查询结果与实际输入', 2)
+    if evidence.get('comparisonReads'):
+        lines.append('各比较项已核实的来源如下。已查完且为空的项可以据此答复；同口径的额外查询失败不改变该回执。仍缺回执的项需单列。')
+        table(['取值项', '表样', '取数结果', '来源行数', '回执'], [
+            [escape(row['label']), escape('、'.join(row.get('forms', []))), escape(row['status']),
+             str(row.get('rowCount', '')), escape(row.get('captureRef', ''))]
+            for row in evidence['comparisonReads']])
     if value.get('comparedSourceForms'):
         lines.append('同一次取数回执中，参与比较的金额分别来自以下业务表。')
         table(['预算任务', '业务表'], [[escape(row['taskName']), escape(row['formName'])]

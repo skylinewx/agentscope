@@ -63,6 +63,10 @@ class CreateSessionRequest(BaseModel):
         default_factory=SessionResourceConfig
     )
     agent_id: str = Field(description="Agent this session belongs to.")
+    private_workspace: bool = Field(
+        default=False,
+        description="Give this session its own workspace and memory directory.",
+    )
     workspace_id: str | None = Field(
         default=None,
         description=(

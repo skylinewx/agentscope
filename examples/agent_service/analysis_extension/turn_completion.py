@@ -881,6 +881,8 @@ def review_payload(turn, artifact, answer):
     from .review_business_projection import report_source_tables
     from .review_materials import failure_summary
     from .aggregation_explanation import annotate
+    from .forecast_delivery import verify_closing_sources
+    verify_closing_sources(turn.state, artifact)
     parser = _VisibleText()
     parser.feed(artifact.get("freeDocument", {}).get("html", ""))
     from .render_evidence import review_text
@@ -909,6 +911,8 @@ def review_payload(turn, artifact, answer):
     payload = {"userRequest": turn.state["request"], "taskMode": turn.state["mode"],
                **({'objectiveCoverage': objectives} if objectives else {}),
                **({'attainmentBasis': basis} if (basis := attainment_basis(artifact, turn.state.get('request', ''))) else {}),
+               **({'closingForecastEvidence': projection} if
+                  (projection := turn.state.get('forecastFollowup') or turn.state.get('closingForecast')) else {}),
                'agentPlan': {'goal': turn.state['goal'], 'declaredGoals': turn.state.get('declaredGoals', [])},
                'methodRevisions': artifact.get('methodRevisions', []),
                'computationIntent': deepcopy(artifact.get('computationIntent')),
@@ -1090,6 +1094,10 @@ def query_evidence(turn):
                    or source.get('source', {}).get('gridFileErrors') or source.get('source', {}).get('businessQuery')]
     evidence = {'sources': sources, 'relations': relations,
                 'scope': 'all captured data facts and full enumerated identities; unrelated definition fields explicitly omitted'}
+    plan = turn.state.get('comparisonPlan')
+    if plan and plan.get('runs'):
+        from .query_comparison import comparison_reads, matching_sources
+        evidence['comparisonReads'] = comparison_reads(plan, matching_sources(turn, plan))
     if components:
         evidence['referencedComponents'] = components
     if turn.state.get('referencedCalculations'):
@@ -1592,6 +1600,7 @@ REVIEW_PROMPT += '\n不重复计算已有公式，不等于免查报告中的数
 REVIEW_PROMPT += '\n预算服务成功返回的来源值仍是本次业务判断的依据。来源为负的利润预算仍按预算亏损分析；公式复算差异是独立审核发现，不能仅因差异改判为盈利、将来源金额标为无效，或把是否亏损写成尚不能确认。可提出核对差异的建议，但不能把完成该建议作为确认来源值或交付报告的前提。'
 
 REVIEW_PROMPT += '\n预算完成率按同一指标、机构、时期和版本的表列实际与表列预算核对。attainmentBasis 给出可唯一配对的来源及完成率。构成项复算可用于解释差额；把复算值并列为正式预算分母、进而给出相反或悬而未决的完成结论，须标记 ANSWER_MISMATCH/BLOCKING 并引用相应原句。用户指定的多种基准、单独标明的假设测算及其他指标的完成率可以分别分析。'
+REVIEW_PROMPT += '\nclosingForecastEvidence 记录同口径全年预计、已结账实际累计、剩余预计、已填月份和方法。按这些金额核对结论及分月表。情景为预计数，差额计算是来源方式，未填月份的分配属于建议。允许提出有依据的其他分析。'
 REVIEW_PROMPT += '\n分月建议按原问核对所需分项、月份、各项年度额度与合计。未指定合计行列或版式时，年度额度和逐月金额能够逐项勾稽即可；只有原问要求单列合计时才检查该项交付。'
 
 async def review_answer(agent, turn, artifact, answer):

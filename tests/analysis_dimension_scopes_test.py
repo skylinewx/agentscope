@@ -14,6 +14,84 @@ def scope(identifier='departments', hint='部门', text='所有部门'):
 
 
 class DimensionScopeTests(TestCase):
+    def test_equivalent_global_conditions_from_two_receipts_remain_one_scope(self):
+        def confirmed(code, ref):
+            return {'conditionId': ref, 'confirmedTurn': 1, 'appliesToAllTargets': True,
+                    'draft': {'dimensionHint': '机构', 'selector': {'type': 'VALUES', 'members': ['分公司']}},
+                    'bindings': [{'dimCode': 'org', 'valueDomain': 'company',
+                                  'condition': {'dimCode': 'org', 'values': [code]}}],
+                    'confirmedSource': {'contextId': 'ctx', 'querySessionId': 'session', 'scopeId': ref}}
+        first, second = confirmed('branch-a', 'first'), confirmed('branch-a', 'second')
+        state = {'dimensionScopeCaptures': {'one': [first], 'two': [second]}}
+        second['confirmedTurn'] = 2
+        result, = snapshot(state, ['one', 'two'])
+        self.assertEqual(result['conditionId'], 'second')
+        self.assertFalse(result.get('ambiguousScope'))
+        for attribute in ('different_member', 'different_session', 'target_only'):
+            trial = deepcopy(state)
+            other = trial['dimensionScopeCaptures']['two'][0]
+            if attribute == 'different_member':
+                other['bindings'][0]['condition']['values'] = ['branch-b']
+            elif attribute == 'different_session':
+                other['confirmedSource']['querySessionId'] = 'another'
+            else:
+                other['appliesToAllTargets'] = False
+            with self.subTest(attribute=attribute):
+                records = snapshot(trial, ['one', 'two'])
+                self.assertEqual(len(records), 2)
+                self.assertTrue(all(v['ambiguousScope'] for v in records))
+
+    def test_same_expense_from_a_resolved_term_and_a_condition_remains_usable_on_followup(self):
+        draft = {'id': 'expense', 'dimensionHint': '费用', 'sourceText': '线路费',
+                 'selector': {'type': 'VALUES', 'members': ['线路费']}, 'targetIds': []}
+        query = {'contextId': 'context', 'querySessionId': 'session'}
+        term = {'appliesToAllTargets': True, 'basis': 'EXPLICIT_SHARED_CONDITION', 'draft': draft,
+                'confirmedSource': {**query, 'executionId': 'form-read', 'sharedTerm': '线路费'},
+                'bindings': [{'dimensionCode': 'fee', 'baseDataCode': 'expenses',
+                              'term': '线路费', 'objectCode': 'line', 'titleFallback': False}]}
+        condition = {'appliesToAllTargets': True, 'conditionId': 'bound', 'confirmedTurn': 1, 'draft': draft,
+                     'confirmedSource': {**query, 'executionId': 'monthly-read', 'scopeId': 'bound'},
+                     'bindings': [{'dimCode': 'fee', 'valueDomain': 'expenses',
+                                   'condition': {'dimCode': 'fee', 'values': ['line']}}]}
+        state = {'dimensionScopeCaptures': {'form': [term], 'monthly': [condition]}}
+        for order in (['form', 'monthly'], ['monthly', 'form']):
+            with self.subTest(order=order):
+                selected, = snapshot(state, order)
+                self.assertEqual(selected['confirmedSource'], condition['confirmedSource'])
+                self.assertFalse(selected.get('ambiguousScope'))
+
+        def followup(alternative):
+            archived = [dict(entry, ambiguousScope=True) for entry in (alternative, condition)]
+            turn = SimpleNamespace(state={'inheritedDimensionScopes': archived})
+            return inherit(turn, {'question': '单查同一费用本月实际', 'intentDraft': {
+                'targets': [{'id': 't', 'businessPhrases': [{'text': '线路费'}]}]}})['intentDraft']['dimensionScopes']
+
+        selected, = followup(term)
+        self.assertEqual(selected['confirmedSource'], condition['confirmedSource'])
+        for field, value in [('objectCode', 'different'), ('objectCode', ''), ('titleFallback', True)]:
+            with self.subTest(field=field, value=value):
+                different = deepcopy(term)
+                different['bindings'][0][field] = value
+                with self.assertRaises(AnalysisError) as caught:
+                    followup(different)
+                self.assertEqual(caught.exception.code, 'FOLLOWUP_DIMENSION_SCOPE_AMBIGUOUS')
+
+    def test_prepared_cell_proves_its_own_expense_within_the_same_observation(self):
+        from analysis_extension.dimension_scopes import _exact_form_scope
+        condition = {'dimCode': 'cost', 'values': ['phone']}
+        context = {'target': {'formBindingKey': 'form'}, 'requestedDimensions': {'org': 'unit'},
+                   'effectiveDimensions': {'org': 'unit'}}
+        form = {'disposition': 'SUCCEEDED', 'preparation': {'targetKeys': ['10:5']},
+                'runtime': {'observation': {'observationId': 'obs'}, 'context': context}}
+        origin = {'runtime': {'cell': '10:5', 'observationId': 'obs', 'cellDimensions': {'cost': 'phone'}}}
+        row = {'dimensions': {'cost': 'phone'}}
+        self.assertTrue(_exact_form_scope(condition, 'form', form, row, origin))
+        for mismatch in ({'cell': '11:5'}, {'observationId': 'different'}, {'cellDimensions': {'cost': 'other'}}):
+            different = {'runtime': {**origin['runtime'], **mismatch}}
+            self.assertFalse(_exact_form_scope(condition, 'form', form, row, different))
+        context['requestedDimensions']['cost'] = 'other'
+        self.assertFalse(_exact_form_scope(condition, 'form', form, row, origin))
+
     def test_distinct_month_windows_cannot_share_one_wider_native_query(self):
         from analysis_extension.followup_scope import prepare_request
         from analysis_extension.query_comparison import requests

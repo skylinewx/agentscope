@@ -12,6 +12,42 @@ from analysis_extension.protocol import validate_artifact
 
 
 class PlanRevisionTests(PresentationCase):
+    def test_subtotal_repair_uses_each_selected_allocation_table(self):
+        from analysis_extension.plan_revisions import record_revisions
+
+        fact = {'factId': 'quota'}
+        tables, failed, operations = [], [], []
+        for name in ('first', 'second'):
+            table = {'derivedId': name, 'operator': 'PYTHON', 'outputKind': 'TABLE',
+                     'pythonRunRef': 'run_' + name, 'calculationValidation': 'PASS', 'inputRefs': ['quota'],
+                     'allocationEvidence': {'columns': {'memberColumns': {'fee': 'amount'}}}}
+            op = {'id': 'sum_' + name, 'operator': 'SUM', 'select': {'inputRef': name, 'columnName': 'amount'}}
+            tables.append(table)
+            operations.append(op)
+            failed.append({'derivedId': 'derived_' + op['id'], 'operator': 'SUM', 'inputRefs': [],
+                           'calculationValidation': 'BLOCKED', 'diagnostics': [{'code': 'EMPTY_INPUT'}]})
+        task = {'taskId': 'totals', 'title': '两个方案的期间合计', 'kind': 'COMPUTATION',
+                'operator': 'SUM', 'refs': [v['derivedId'] for v in failed]}
+        base = {'facts': [fact], 'derivedValues': tables + failed,
+                'plan': {'workPlan': [task], 'operations': operations}}
+        def replacement(refs):
+            result = deepcopy(base)
+            result['derivedValues'].append({'derivedId': 'checked', 'operator': 'PYTHON',
+                                            'calculationValidation': 'PASS', 'inputRefs': refs})
+            result['workRefs'] = [{'taskId': 'totals', 'operator': 'PYTHON',
+                                   'revisionReason': '按两个原表的月度金额核对', 'refs': ['checked']}]
+            return result
+
+        accepted, = record_revisions(base, replacement(['first', 'second']))
+        self.assertEqual(accepted['allocationTableRefs'], ['first', 'second'])
+        self.assertEqual(accepted['targetRefs'], ['quota'])
+        for used in (['first'], ['quota']):
+            with self.subTest(used=used), self.assertRaisesRegex(AnalysisError, '全部分月方案表'):
+                record_revisions(base, replacement(used))
+        operations[0]['select']['columnName'] = 'rate'
+        with self.assertRaisesRegex(AnalysisError, '金额列'):
+            record_revisions(base, replacement(['first', 'second']))
+
     def test_unbound_monthly_subtotals_use_the_original_named_source_scene(self):
         from analysis_extension.plan_revisions import _unbound_monthly_sum
         from copy import deepcopy

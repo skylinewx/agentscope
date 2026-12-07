@@ -16,6 +16,28 @@ class ComparisonSource:
     result_indices: frozenset[int]
 
 
+def comparison_reads(plan, matched):
+    """Describe each operand using only the verified slice selected for that operand."""
+    from .query_empty_result import empty_table_status
+    result = []
+    for item in plan['items']:
+        label = '、'.join(filter(None, [*item.get('terms', []), item.get('mention'),
+                                        item.get('periodText'), item.get('scenario')]))
+        source = matched.get(item['id'])
+        if source is None:
+            result.append({'label': label, 'status': '尚无已核实回执'})
+            continue
+        data = source.selected_receipt['data']
+        sets = data['resultSets']
+        rows = [row for rs in sets for row in rs['rows']]
+        empty = empty_table_status(data, rows)
+        status = '已查完，来源为空' if empty else '已取得来源回执'
+        forms = list(dict.fromkeys(rs['context']['formName'] for rs in sets if (rs.get('context') or {}).get('formName')))
+        result.append({'label': label, 'status': status, 'rowCount': len(rows),
+                       'forms': forms, 'captureRef': source.capture_ref})
+    return result
+
+
 def keeps_comparison_subject(previous, intent):
     """A form/task classification correction preserves the declared operands of this user turn."""
     if not isinstance(intent, dict):
@@ -55,7 +77,18 @@ def _period_quote(caption, question):
             if annual_caption_year(match.group()) == year:
                 return match.group()
         return None
-    return source_period_text(caption, question)
+    literal = source_period_text(caption, question)
+    if literal:
+        return literal
+    # A task can attach the sole explicitly stated year to a later month range.
+    qualified = re.fullmatch(r'((?:\d{4}|\d{2})\s*年)\s*(\d{1,2}\s*月?\s*[-—–至到~～]\s*\d{1,2}\s*月)(累计|合计)?', caption or '')
+    if qualified:
+        years = {annual_caption_year(m.group()) for m in re.finditer(r'(?<!\d)(?:\d{4}|\d{2})\s*年', question)}
+        if years == {annual_caption_year(qualified[1])}:
+            span = source_period_text(qualified[2], question)
+            if span and (not qualified[3] or re.search(re.escape(span) + r'\s*(?:实际|预计|预算)(?:数|值)?' + qualified[3], question)):
+                return span
+    return None
 
 
 def _calendar_caption(caption, scene, question):
@@ -68,22 +101,35 @@ def _calendar_caption(caption, scene, question):
     return calendar or caption
 
 
+def explicit_scene(question, scene):
+    name = re.escape(scene)
+    return bool(re.search(r'[“‘「『"\']' + name + r'[”’」』"\']|' + name + r'(?:数|值)?(?:情景|场景|方案|单元格)|'
+                          r'(?:情景|场景|方案)\s*(?:为|用|选|是|=|：)?\s*' + name, question))
+
+
 def _bind_operand_scene(operand, question, closing_forecast):
     """Keep an explicitly named scene, separating a calendar or an accumulation from a standard scene."""
     from .budget_period_selection import annual_caption_year, literal_period
     from .dimension_scopes import scenario_name
     scene = operand.get('scenario')
     quote = operand.get('scenarioQuote') or scene
-    if not scene or not quote or quote not in question:
+    if not scene or not quote:
         return
+    if quote not in question:
+        caption = operand.get('periodText') or ''
+        if quote != scene or not caption or not operand.get('periodRequest') or not scene.startswith(caption):
+            return
+        suffix = scene[len(caption):].removeprefix('的')
+        if (scenario_name(suffix) not in _STANDARD_SCENES
+                or not re.search(re.escape(caption) + r'\s*的\s*' + re.escape(suffix), question)
+                or explicit_scene(question, caption + '的' + suffix)):
+            return
     quoted, declared = scenario_name(quote), scenario_name(scene)
     if quoted in _STANDARD_SCENES and declared in _STANDARD_SCENES and quoted != declared:
         operand['scenario'] = quoted + '数'
         return
     period, caption = operand.get('periodRequest'), operand.get('periodText')
-    if quote != scene or not period or not caption or re.search(
-            r'[“‘「『"\']' + re.escape(scene) + r'[”’」』"\']|' + re.escape(scene) + r'(?:数|值)?(?:情景|场景|方案|单元格)|'
-            r'(?:情景|场景|方案)\s*(?:为|用|选|是|=|：)?\s*' + re.escape(scene), question):
+    if quote != scene or not period or not caption or explicit_scene(question, scene):
         return
     if scene.startswith(caption) and scene != caption:
         suffix = scenario_name(scene[len(caption):].strip().removeprefix('的'))
@@ -165,7 +211,8 @@ def _confirmed_form_captions(turn, specs, context=None):
         if len(terms) != 1 or any(k in spec for k in ('sourceRef','contextRef','sameAs')):
             continue
         caption = terms[0]
-        if caption not in question and any(separator in caption for separator in MEMBER_CAPTION_SEPARATORS):
+        if caption not in question and (any(separator in caption for separator in MEMBER_CAPTION_SEPARATORS)
+                                        or any(ch.isspace() for ch in caption)):
             wanted.add(caption)
     if not wanted:
         return {}
@@ -269,7 +316,7 @@ def make_plan(turn, declaration, *, target_scene=None, target_metric=None, conte
     qualified = _confirmed_form_captions(turn, declaration['items'], context)
     question = turn.state.get('request', '') if turn else ''
     relation_quote = declaration.get('relationQuote') or declaration.get('calculationQuote')
-    from .forecast_delivery import closing_request
+    from .forecast_delivery import closing_calendar, closing_request
     operands = deepcopy(declaration['items'])
     closing = closing_request(question, calculation_quote=declaration.get('calculationQuote'))
     if not closing and relation_quote and relation_quote in question:
@@ -279,6 +326,15 @@ def make_plan(turn, declaration, *, target_scene=None, target_metric=None, conte
             closing = related
     for operand in operands:
         period, caption = operand.get('periodRequest'), operand.get('periodText')
+        if caption and not period and (cutoff := closing_calendar({'request': question})):
+            candidate = literal_period(caption, caption)
+            quoted = (detached_calendar_quote(caption, candidate, question) if candidate and
+                      candidate['kind'] == 'PERIOD' and candidate['start']['type'] == 'QUARTER'
+                      and candidate['start']['year'] == cutoff[0]
+                      and 3 * (candidate['start']['period'] - 1) >= cutoff[1] else None)
+            if quoted:
+                operand['periodText'] = caption = quoted
+                operand['periodRequest'] = period = candidate
         if period and caption and question:
             calendar = _calendar_caption(caption, operand.get('scenario'), question)
             operand['periodRequest'] = reconcile_period_bounds(period, calendar, question)
@@ -1193,11 +1249,9 @@ async def execute(turn, plan, reader):
         return '\n\n'.join(messages)
     if turn.state.get('mode') in ('ANALYSIS', 'REPORT') or plan.get('calculationQuote'):
         matched = matching_sources(turn, plan)
-        lines = ['已取得以下分析材料。最终交付仍按本轮分析目标执行。', '', '| 取值项 | 回执 |', '|---|---|']
-        for item in plan['items']:
-            label = '、'.join(filter(None, [*item.get('terms', []), item.get('mention'), item.get('periodText'), item.get('scenario')]))
-            source = matched.get(item['id'])
-            lines.append(f"| {label.replace('|', '｜')} | {source.capture_ref if source else '待核实'} |")
+        lines = ['已取得以下分析材料。最终交付仍按本轮分析目标执行。', '', '| 取值项 | 取数结果 | 回执 |', '|---|---|---|']
+        for operand in comparison_reads(plan, matched):
+            lines.append(f"| {operand['label'].replace('|', '｜')} | {operand['status']} | {operand.get('captureRef', '待核实')} |")
         if plan.get('calculationQuote') and turn.state.get('mode') == 'DIRECT':
             instruction = ('用 Calculate 核对所需数值' if turn.state.get('executionPolicy', {}).get('computations', True)
                            else '请使用已核对的计算结果，缺少可引用的结果时说明限制')

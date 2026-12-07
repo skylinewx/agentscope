@@ -771,6 +771,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "markdown": {"type": "string", "maxLength": 524288},
+        "forecastExcerpt": {"type": "string", "minLength": 1, "maxLength": 32768},
         "figureSources": {"type": "array", "items": {"type": "string"}},
         "allocationOutputRefs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
         "allocationBaselines": {

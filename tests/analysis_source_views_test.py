@@ -84,6 +84,49 @@ class SourceViewTests(PresentationCase):
         turn.state['businessContexts'][0]['subjectScope']['selections'] = selections[:1]
         self.assertIsNone(whole_table_requery(turn, refs, {'metric':'预算'}))
 
+    async def test_repeating_one_composite_table_target_keeps_all_measures_when_model_proposes_one_column(self):
+        from analysis_extension.history_references import whole_table_requery
+
+        capture, receipt = business_fixture()
+        draft = {'targets': [{'id': 'sales', 'businessPhrases': [{'text': '配件'}, {'text': '销售预算'}]}]}
+        capture['request']['intentDraft'] = deepcopy(draft)
+        receipt['data']['resolution']['intentDraft'] = deepcopy(draft)
+        for rs, code, label in zip(receipt['data']['resultSets'], ('AMOUNT', 'VOLUME'), ('收入', '销量'), strict=True):
+            for row in rs['rows']:
+                row.update(measureCode=code, title=label)
+        update(capture, receipt)
+        ref = self.store.capture(OWNER, capture)
+        selections = [{'captureRef': ref, 'stepId': 'batch', 'batchId': 'batch-A', 'columnNames': [col]}
+                      for col in ('metric1', 'metric2')]
+        previous = {'contextRef': 'source', 'turnKey': 'first', 'request': '查看本年配件销售预算',
+                    'kind': 'DELIVERED', 'status': 'DIRECT', 'intent': {'metric': '销售预算', 'period': '本年'},
+                    'subjectScope': {'scopeRef': 'all', 'selections': selections}, 'captureRefs': [ref]}
+        question = '再查询配件的销售预算'
+        turn = self.service.turn = TurnCompletion(self.service, {'turnKey': 'repeat', 'request': question,
+            'businessContexts': [previous], 'queryCaptureRefs': [], 'failures': {}, 'buildRefs': []})
+        references = [{'use': 'REQUERY', 'mention': question, 'contextRef': 'source'}]
+        objective = {'role': 'PRIMARY', 'capability': 'VALUES', 'subjectText': '销量', 'question': '本年销量是多少？'}
+        reads = []
+
+        async def reader(current, original, request):
+            reads.append(request['intentDraft'])
+            current.state['queryCaptureRefs'].append('new-capture')
+            return ['new-capture'], None
+
+        self.service.requery_reader = reader
+        result = await self.service.task(action='declare', mode='DIRECT', goal='查配件销量',
+                                         references=references, intent=previous['intent'], objectives=[objective])
+        self.assertEqual(reads, [draft])
+        self.assertEqual(result['requeriedTable']['captureRefs'], ['new-capture'])
+        self.assertEqual(turn.state['goal'], question)
+        self.assertIsNone(whole_table_requery(turn, references, previous['intent'],
+                          [{**objective, 'subjectText': '表外费用'}]))
+        self.assertIsNone(whole_table_requery(turn, references, previous['intent'],
+                          [{**objective, 'capability': 'DERIVATION'}]))
+        turn.state['request'] = '再查询配件的销售预算，只看销量'
+        self.assertIsNone(whole_table_requery(turn, [{**references[0], 'mention': turn.state['request']}],
+                                              previous['intent'], [objective]))
+
     def test_labels_follow_selected_column_and_row_in_a_shared_result_set(self):
         capture, receipt = business_fixture()
         data = receipt['data']

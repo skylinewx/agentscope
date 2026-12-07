@@ -281,6 +281,59 @@ def _legacy_scopes(receipt, capture, draft, scopes, data, targets):
     return records
 
 
+def _global_member_key(record):
+    """Identify the same confirmed scope in condition snapshots and resolved business terms."""
+    source = record.get('confirmedSource') or {}
+    selector = record['draft']['selector']
+    bindings = record.get('bindings') or []
+    if (not record.get('appliesToAllTargets') or set(selector) != {'type', 'members'}
+            or selector['type'] != 'VALUES' or not source.get('contextId') or not source.get('querySessionId')
+            or not bindings):
+        return None
+    members = set()
+    for binding in bindings:
+        dimension = binding.get('dimCode') or binding.get('dimensionCode')
+        domain = binding.get('valueDomain') or binding.get('baseDataCode')
+        if not dimension or not domain:
+            return None
+        condition = binding.get('condition')
+        if condition is None:
+            # Shared terms in form/material receipts carry the native member directly.
+            if (record.get('basis') != 'EXPLICIT_SHARED_CONDITION' or not source.get('executionId')
+                    or not source.get('sharedTerm') or source['sharedTerm'] != binding.get('term')
+                    or binding.get('titleFallback')):
+                return None
+            condition = {'dimCode': dimension, 'values': [binding.get('objectCode')]}
+        values = condition.get('values')
+        if (condition.get('dimCode') != dimension or not isinstance(values, list) or not values
+                or not all(isinstance(v, str) and v for v in values)):
+            return None
+        members.add((dimension, domain, digest({**condition, 'values': sorted(values)})))
+    return source['contextId'], source['querySessionId'], tuple(sorted(members))
+
+
+def _confirmation_rank(record):
+    return record.get('confirmedTurn') or 0, bool(record.get('conditionId'))
+
+
+def _restore_member_proofs(records):
+    """Resolve persisted ambiguity only when every alternative proves the same global member."""
+    if not any(r.get('ambiguousScope') for r in records):
+        return records
+    groups = {}
+    for record in records:
+        groups.setdefault(scope_identity(record), []).append(record)
+    result = []
+    for choices in groups.values():
+        if len(choices) > 1 and all(r.get('ambiguousScope') for r in choices):
+            keys = {_global_member_key(r) for r in choices}
+            if len(keys) == 1 and None not in keys:
+                result.append({**max(choices, key=_confirmation_rank), 'ambiguousScope': False})
+                continue
+        result.extend(choices)
+    return result
+
+
 def snapshot(state, captures):
     """Only scopes shared by the selected source captures become an unambiguous follow-up anchor."""
     by_concept = {}
@@ -288,9 +341,10 @@ def snapshot(state, captures):
         for record in state.get('dimensionScopeCaptures', {}).get(ref, []):
             key = scope_identity(record)
             choices = by_concept.setdefault(key, {})
-            selector = (record.get('conditionId') or (record.get('confirmedSource') or {}).get('scopeId')
+            selector = (_global_member_key(record) or record.get('conditionId')
+                        or (record.get('confirmedSource') or {}).get('scopeId')
                         or digest(record['draft']['selector']))
-            if selector not in choices or (record.get('confirmedTurn') or 0) > (choices[selector].get('confirmedTurn') or 0):
+            if selector not in choices or _confirmation_rank(record) > _confirmation_rank(choices[selector]):
                 choices[selector] = record
     result = []
     for records in by_concept.values():
@@ -538,7 +592,7 @@ def inherit(turn, request, *, current_scenarios=None):
     context = turn.state.get('followupContext', {})
     if context.get('mode', 'CONTINUE') not in ('CONTINUE', 'NEW'):
         return request
-    previous = deepcopy(turn.state.get('inheritedDimensionScopes', []))
+    previous = _restore_member_proofs(deepcopy(turn.state.get('inheritedDimensionScopes', [])))
     intent_basis = (request.get('basis') or {}).get('kind', 'INTENT') == 'INTENT'
     new_context = context.get('mode') == 'NEW' and intent_basis
     if new_context:
@@ -768,11 +822,17 @@ def _exact_form_scope(condition, binding, form, row, origin):
     source = origin.get('runtime') or {}
     context = runtime.get('context') or {}
     dim, member = condition['dimCode'], members[0]
-    return (member is not None and bool(source.get('cell')) and bool(source.get('observationId'))
-            and source['observationId'] == (runtime.get('observation') or {}).get('observationId')
-            and binding == (context.get('target') or {}).get('formBindingKey')
-            and all(mapping.get(dim) == member for mapping in
-                    (context.get('requestedDimensions') or {}, context.get('effectiveDimensions') or {}, row.get('dimensions') or {})))
+    if (member is None or not source.get('cell') or not source.get('observationId')
+            or source['observationId'] != (runtime.get('observation') or {}).get('observationId')
+            or binding != (context.get('target') or {}).get('formBindingKey')
+            or (row.get('dimensions') or {}).get(dim) != member):
+        return False
+    opening = (context.get('requestedDimensions') or {}, context.get('effectiveDimensions') or {})
+    if all(values.get(dim) == member for values in opening):
+        return True
+    return (all(dim not in values or values[dim] == member for values in opening)
+            and (source.get('cellDimensions') or {}).get(dim) == member
+            and source['cell'] in ((form.get('preparation') or {}).get('targetKeys') or []))
 
 
 def _exact_scope_admitted(expected, batch, row, origin):

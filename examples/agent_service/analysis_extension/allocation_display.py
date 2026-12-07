@@ -9,13 +9,19 @@ from .period_trends import period_code
 
 
 class _ReportTables(HTMLParser):
-    def __init__(self):
+    def __init__(self, *, visible_only=False):
         super().__init__()
+        self.visible_only = visible_only
+        self.hidden_details = 0
         self.heading = self.caption = self.paragraph = self.text_tag = ''
         self.tables = []
         self.rows = self.cell = None
 
     def handle_starttag(self, tag, attrs):
+        if self.visible_only and tag == 'details' and (self.hidden_details or 'open' not in dict(attrs)):
+            self.hidden_details += 1
+        if self.hidden_details:
+            return
         if tag in ('h1', 'h2', 'h3', 'h4', 'figcaption', 'caption', 'p') and (tag == 'caption' or self.rows is None):
             self.text_tag = tag
             if tag.startswith('h'):
@@ -32,6 +38,8 @@ class _ReportTables(HTMLParser):
             self.cell = []
 
     def handle_data(self, text):
+        if self.hidden_details:
+            return
         if self.cell is not None:
             self.cell.append(text)
         elif self.text_tag.startswith('h'):
@@ -42,6 +50,10 @@ class _ReportTables(HTMLParser):
             self.caption += text
 
     def handle_endtag(self, tag):
+        if self.hidden_details:
+            if tag == 'details':
+                self.hidden_details -= 1
+            return
         if tag == self.text_tag:
             if (tag == 'p' and self.paragraph.rstrip().endswith(('：', ':'))
                     and re.search(r'差额|差异|变动|方案|预算|历史版|权重', self.paragraph)):
@@ -296,7 +308,7 @@ def _check_source_versions(facts, tables):
                  'code':code, 'sourceLabel':name, 'declared':declared})
 
 
-def _check_forecast_proposals(forecast, tables):
+def _check_forecast_proposals(forecast, tables, *, proposals=None):
     """Reconcile each displayed proposal with the open balance of the verified closing forecast."""
     from .budget_allocation import base_unit
 
@@ -304,10 +316,9 @@ def _check_forecast_proposals(forecast, tables):
     periods = {int(period[-2:]) for period in forecast['periods']}
     filed = {int(period[-2:]): Decimal(str(value)) for period, value in forecast['filed'].items()}
     missing = periods - filed.keys()
-    if not missing:
-        return
     balance = Decimal(str(forecast['value'])) - sum(filed.values())
     source_unit, source_factor = base_unit({'unit': forecast['unit']})
+    verified = not missing
 
     for title, table in tables:
         if len(table) < 2 or not table[0] or any(len(row) != len(table[0]) for row in table):
@@ -318,6 +329,28 @@ def _check_forecast_proposals(forecast, tables):
             if len(months) != len(dated) or set(months) not in (periods, missing):
                 continue
             for column, label in enumerate(rows[0][1:], 1):
+                if re.fullmatch(r'(?:本期|数据|业务)?情景', label) and any(
+                        row[column].strip() in ('推算值','计算值','倒算值','测算值','推算数','测算数') for row in months.values()):
+                    raise AnalysisError('FORECAST_SCENARIO_MISMATCH','本期情景为预计数；差额计算可列在金额出处或计算方法中。',
+                                        {'path':'/document','column':label,'requiresSourceQuery':False})
+                if re.search(r'(?:表内|已填|已报).*预计|预计.*(?:表内|已填)', label):
+                    unit_match = _HEADER_UNIT.search(label) or _HEADER_UNIT.search(title)
+                    display_unit = unit_match[1] if unit_match else forecast['unit']
+                    unit, factor = base_unit({'unit':display_unit})
+                    if unit == source_unit:
+                        for m, row in months.items():
+                            cell = row[column].removesuffix(display_unit).strip()
+                            value = _number(cell)
+                            if m in filed:
+                                if value is not None and value == (filed[m]*source_factor/factor).quantize(
+                                        Decimal(1).scaleb(value.as_tuple().exponent), rounding=ROUND_HALF_UP):
+                                    continue
+                            elif value is None:
+                                continue
+                            raise AnalysisError('FORECAST_FILED_VALUE_MISMATCH', f'{m}月的表内预计与来源回执不同，请保留已填金额和空值。',
+                                                {'month':m,'column':label,'path':'/document','requiresSourceQuery':False})
+                if not missing:
+                    continue
                 if (not re.search(r'建议|分配|分摊|拆分', label)
                         or re.search(r'%|％|占比|权重|系数|比率|原因|依据|说明|差额|增减', label)):
                     continue
@@ -339,6 +372,38 @@ def _check_forecast_proposals(forecast, tables):
                         {'path': '/document', 'months': sorted(missing), 'column': label, 'unit': display_unit,
                          'expected': str(expected), 'shown': str(shown), 'difference': str(delta),
                          'requiresSourceQuery': False})
+                verified = True
+                if proposals is not None:
+                    proposals.append({'label':label, 'unit':display_unit, 'months':sorted(missing),
+                                      'amounts':amounts, 'total':shown})
+    return verified
+
+
+def forecast_excerpt(forecast, tables, markdown):
+    """Keep the chat summary and any explicit equal-month claim tied to the displayed proposal."""
+    proposals = []
+    _check_forecast_proposals(forecast, tables, proposals=proposals)
+    if not proposals:
+        return ''
+    parts = []
+    for proposal in proposals:
+        unit = proposal['unit']
+        values = proposal['amounts']
+        lines = [f'{month} 月 {amount:,.2f} {unit}' if amount.as_tuple().exponent >= -2 else f'{month} 月 {amount:,f} {unit}'
+                 for month, amount in zip(proposal['months'], values)]
+        parts.append(proposal['label'] + '，' + '、'.join(lines) + f'，合计 {proposal["total"]:,f} {unit}。')
+    if len(proposals) == 1:
+        content = markdown.replace('*', '')
+        for claim in re.finditer(r'(?:均摊为每月|等额分摊为每月|每月(?:均为|均是|各为|都是))\s*([\d,]+(?:\.\d+)?)\s*([万千亿]?元)', content):
+            amount = _number(claim[1])
+            if claim[2] == unit and amount is not None and any(v != amount for v in values):
+                raise AnalysisError('FORECAST_ALLOCATION_TEXT_MISMATCH',
+                    '分月表已核对，概述中各月金额需与该表一致。' + parts[0],
+                    {'path':'/document','shown':claim[0],'requiresSourceQuery':False})
+    filed = forecast['filed']
+    filed_line = ('表内已填预计为' + '、'.join(f'{int(period[-2:])} 月 {value} {forecast["unit"]}' for period, value in sorted(filed.items())) + '。'
+                  if filed else '上述月份的表内预计均为空。')
+    return '\n'.join([filed_line, *dict.fromkeys(parts)])
 
 
 def verify_report_tables(artifact, html, *, find_matches=False, forecast=None):

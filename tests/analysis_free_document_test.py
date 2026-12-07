@@ -12,6 +12,23 @@ from analysis_extension.tools import AnalysisPublish
 
 
 class FreeDocumentTests(PresentationCase):
+    async def test_signed_difference_binding_in_prose_keeps_its_direction(self):
+        await self.request()
+        artifact = self.store.get_analysis(OWNER, self.ref)
+        fact = next(f for f in artifact['facts'] if f['factId'] == self.fact)
+        fact['value'] = '-74.20'
+        doc = {'title': '支出比较', 'bindings': [{'key':'difference', 'valueRef':self.fact}]}
+        for source in ({'markdown':'实际比预算少支出 **{{difference}}** 元。'},
+                       {'html':'<html><head></head><body><p>本月较上月多支付 <em>{{difference}}</em> 元。</p></body></html>'}):
+            with self.subTest(source=source), self.assertRaises(AnalysisError) as caught:
+                compile_document(artifact, {**doc, **source})
+            self.assertEqual('REPORT_DIFFERENCE_DIRECTION', caught.exception.code)
+            self.assertEqual('difference', caught.exception.details['bindingKey'])
+        for wording in ('实际减预算为 **{{difference}}** 元。', '阈值低于 {{difference}} 元。'):
+            self.assertIn('-74.20', compile_document(artifact, {**doc, 'markdown':wording})['html'])
+        fact['value'] = '74.20'
+        self.assertIn('74.20', compile_document(artifact, {**doc, 'markdown':'实际比预算少支出 {{difference}} 元。'})['html'])
+
     async def test_source_qualifier_uses_the_actual_display_name_for_the_selected_stage(self):
         await self.request()
         artifact = self.store.get_analysis(OWNER, self.ref)

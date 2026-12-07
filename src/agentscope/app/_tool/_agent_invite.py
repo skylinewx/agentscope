@@ -27,6 +27,7 @@ from ._team_tool_base import _TeamToolBase
 from .._bus_ops import deliver_to_inbox
 from ..storage import SessionConfig, TeamMember, TeamOrigin
 from ..storage._utils import _ensure_team_members, _resolve_team_leader
+from ..workspace_manager._base import is_private_session_workspace, private_session_workspace
 from ...message import HintBlock, TextBlock, ToolResultState
 from ...state import AgentState
 from ...tool import ToolChunk, ParamsBase
@@ -352,9 +353,12 @@ class AgentInvite(_TeamToolBase):
                 self._user_id,
                 invited.id,
             )
+            borrowed_session_id = _generate_id()
             if invited_sessions:
                 primary = invited_sessions[0]
                 borrowed_workspace_id = primary.config.workspace_id
+                if borrowed_workspace_id and is_private_session_workspace(borrowed_workspace_id):
+                    borrowed_workspace_id = private_session_workspace(self._user_id, invited.id, borrowed_session_id)
                 borrowed_chat_model = (
                     primary.config.chat_model_config
                     or leader_session.config.chat_model_config
@@ -368,7 +372,7 @@ class AgentInvite(_TeamToolBase):
                     await self._workspace_manager.assign_workspace_id(
                         user_id=self._user_id,
                         agent_id=invited.id,
-                        session_id=_generate_id(),
+                        session_id=borrowed_session_id,
                     )
                 )
                 borrowed_chat_model = leader_session.config.chat_model_config
@@ -404,6 +408,7 @@ class AgentInvite(_TeamToolBase):
             borrowed = await self._storage.upsert_session(
                 user_id=self._user_id,
                 agent_id=invited.id,
+                session_id=borrowed_session_id,
                 config=SessionConfig(
                     workspace_id=borrowed_workspace_id,
                     name=f"team:{team.id}/invited:{invited_handle}",

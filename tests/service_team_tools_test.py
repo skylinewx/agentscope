@@ -1427,6 +1427,28 @@ class TestAgentInviteSuccess(_AgentInviteTestBase):
     on top of Monday's existing AgentRecord and joins the team as an
     invited member."""
 
+    async def test_invited_private_primary_gets_a_distinct_usable_workspace(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from agentscope.app.workspace_manager import LocalWorkspaceManager
+        from agentscope.app.workspace_manager._base import private_session_workspace
+        aid, sid = self.monday_agent.id, self.monday_session.id
+        original = private_session_workspace(self.user_id, aid, sid)
+        await self.storage.upsert_session(user_id=self.user_id,agent_id=aid,session_id=sid, config=SessionConfig(workspace_id=original))
+        with TemporaryDirectory() as root:
+            manager = LocalWorkspaceManager(basedir=root)
+            try:
+                primary = await manager.get_workspace(self.user_id,aid,sid,original)
+                await AgentInvite(storage=self.storage,message_bus=self.bus,workspace_manager=manager,
+                    user_id=self.user_id,session_id=self.leader_session.id,agent_id=self.leader_agent.id,
+                    invitable_pool=[self.monday_agent])(target=f'Monday@{aid[:8]}',prompt='check')
+                borrowed, = [s for s in await self.storage.list_sessions(self.user_id,aid) if s.id != sid]
+                workspace = await manager.get_workspace(self.user_id,aid,borrowed.id,borrowed.config.workspace_id)
+                self.assertNotEqual(Path(primary.workdir),Path(workspace.workdir))
+                self.assertTrue(Path(workspace.workdir).is_dir())
+            finally:
+                await manager.close_all()
+
     async def test_invites_existing_agent(self) -> None:
         """A successful ``AgentInvite`` mints a fresh session on the
         invited agent, tags it invited in the team roster, and delivers

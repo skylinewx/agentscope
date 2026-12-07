@@ -130,6 +130,50 @@ class CapabilityTests(TestCase):
         self.assertNotIn('sliceComparisons', _table_answer(SimpleNamespace(service=SimpleNamespace(delivery=None)),
                                                            'cap', partial, False))
 
+    def test_multi_measure_receipt_keeps_verified_slices_only_at_the_same_grain(self):
+        from analysis_extension.direct_query_delivery import _comparison_answer
+        from analysis_extension.business_tables import BUDGET_TOTAL_MEMBER
+
+        sets = []
+        for measure, factor in [('数量', 1), ('成本', 2)]:
+            rows = [fact(f'{measure}-{q}-{region}',
+                         {'DATATIME': f'2029J000{q}', 'REGION': region}, str(value * q * factor),
+                         measure=measure, title=measure, dimensionNames={'REGION': label})
+                    for q in (1, 2)
+                    for region, label, value in [('e', '东区', 2), ('w', '西区', 3), (BUDGET_TOTAL_MEMBER, '合计', 5)]]
+            part = receipt(rows)['data']['resultSets'][0]
+            part.update(resultSetId=measure, targetId=measure)
+            part['context']['target'] = {'formBindingKey':'task/form'}
+            sets.append(part)
+        raw = receipt([], resultSets=sets)
+        plan = {'items':[{'id':k} for k in ('数量','成本')], 'groups':[['数量','成本']]}
+        turn = SimpleNamespace(state={}, service=SimpleNamespace(delivery=None))
+
+        def run(data, extra=None):
+            sources = {part['targetId']:SimpleNamespace(capture_ref='cap', result_indices=[i], full_receipt=data,
+                       selected_receipt={**data, 'data':{**data['data'], 'resultSets':[part]}})
+                       for i, part in enumerate(data['data']['resultSets'])}
+            with patch('analysis_extension.query_comparison.matching_sources', return_value=sources):
+                return _comparison_answer(turn, {**plan, **(extra or {})}, partial=False)
+
+        notes = run(raw)['sliceComparisons']
+        self.assertTrue(all(any(measure in n for n in notes) for measure in ('数量', '成本')))
+        self.assertFalse(any('最高 合计' in n for n in notes))
+        self.assertNotIn('sliceComparisons', run(raw, {'calculationQuote':'计算两项的差额'}))
+        for kind in ('other-form', 'other-month', 'missing-row', 'partial'):
+            different = deepcopy(raw)
+            part = different['data']['resultSets'][1]
+            if kind == 'other-form':
+                part['context']['target']['formBindingKey'] = 'task/another'
+            elif kind == 'other-month':
+                part['rows'][0]['dimensions']['DATATIME'] = '2029J0003'
+            elif kind == 'missing-row':
+                part['rows'].pop()
+            else:
+                different['data']['complete'] = False
+            with self.subTest(kind=kind):
+                self.assertNotIn('sliceComparisons', run(different))
+
     def test_local_binding_does_not_assign_one_output_to_two_tasks(self):
         work = [{'kind': 'COMPUTATION', 'operator': 'SUM', 'taskId': t, 'refs': []} for t in ('a', 'b')]
         op = {'id': 'added', 'operator': 'SUM'}
@@ -404,6 +448,17 @@ class SavedCalculationTests(PresentationCase):
             selectors = schema['properties']['calculation']['properties']['inputs']['items']['properties']
             self.assertEqual(selectors['table']['enum'], ['B1'])
             self.assertEqual(list(selectors['filters']['properties']), ['DEPT'])
+
+    async def test_complete_ranking_survives_optional_commentary_but_requested_rates_still_need_results(self):
+        from analysis_extension.direct_query_delivery import _write_brief
+        turn = SimpleNamespace(state={'mode':'DIRECT','request':'各单位金额降序列出'},service=SimpleNamespace(
+            review_budget=SimpleNamespace(call_timeout_seconds=10)))
+        rows = {'material':'| 甲 | 30 |' + '\n| 乙 | 15 |','rows':2, 'briefFigures':[], 'verifiedRanking':True}
+        agent = SimpleNamespace(model=SimpleNamespace(generate_structured_output=AsyncMock(side_effect=RuntimeError('unavailable'))))
+        with patch('analysis_extension.direct_query_delivery.record_timing'):
+            self.assertEqual((await _write_brief(turn,agent,rows))[::2], ('','DIRECT'))
+            turn.state['request'] += '并算出各单位占比'
+            self.assertEqual((await _write_brief(turn,agent,rows))[2], 'PARTIAL')
 
     async def test_brief_calculates_only_from_the_delivered_table_and_reports_ties(self):
         from analysis_business_references_test import ValueReferenceTest

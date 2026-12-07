@@ -3,6 +3,8 @@
 
 import asyncio
 import hashlib
+import json
+import re
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from enum import StrEnum
@@ -13,6 +15,16 @@ from ...workspace import WorkspaceBase
 
 if TYPE_CHECKING:
     from ..storage import StorageBase
+
+
+def private_session_workspace(user_id: str, agent_id: str, session_id: str) -> str:
+    """A stable, owner-scoped directory name for an explicitly private session."""
+    scope = json.dumps([user_id, agent_id, session_id], separators=(",", ":")).encode()
+    return "private-session-" + hashlib.blake2b(scope, digest_size=16).hexdigest()
+
+
+def is_private_session_workspace(workspace_id: str) -> bool:
+    return re.fullmatch(r"private-session-[0-9a-f]{32}", workspace_id) is not None
 
 
 class IsolationPolicy(StrEnum):
@@ -147,7 +159,7 @@ class WorkspaceManagerBase(ABC):
                 agent_id,
             ):
                 workspace_id = summary.session.config.workspace_id
-                if workspace_id:
+                if workspace_id and not is_private_session_workspace(workspace_id):
                     self._reserved.pop((user_id, agent_id), None)
                     return workspace_id
             reserved = self._reserved.get((user_id, agent_id))

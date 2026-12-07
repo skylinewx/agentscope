@@ -464,7 +464,10 @@ def _form_objective_facts(service, capture, selection, objectives):
     scoped = [o for o in objectives if o.get('factRefs')]
     if not scoped:
         return {}
-    catalog = [f for f in service.sources.catalog(capture)
+    # File-backed form catalogs resolve only the requested observation and cells.
+    grid = ({**selection, 'includeFormulaDependencies': False}
+            if selection.get('cellKeys') and capture.get('gridFiles') else None)
+    catalog = [f for f in service.sources.catalog(capture, grid_selection=grid)
                if f.get('stepId') == selection.get('stepId') and f.get('observationId') == selection.get('observationId')
                and (not selection.get('cellKeys') or f.get('cellKey') in selection['cellKeys'])]
     aliases = {}

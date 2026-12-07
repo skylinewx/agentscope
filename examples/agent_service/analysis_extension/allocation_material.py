@@ -294,6 +294,34 @@ def allocation_parent(window, intent):
     return parent
 
 
+def allocation_query_intent(state):
+    """Use a receipt-backed member as the lookup term when the conversation retained its qualified label."""
+    from .budget_dimensions import SYSTEM_DIMENSIONS
+    from .scope_changes import qualified_member_caption
+    intent = state.get('queryIntent') or {}
+    caption = intent.get('metric')
+    question = state.get('request', '')
+    if not caption or caption in question:
+        return intent
+    matches = set()
+    for record in state.get('inheritedDimensionScopes', ()):
+        draft = record.get('draft') or {}
+        selector = draft.get('selector') or {}
+        if (record.get('ambiguousScope') or draft.get('targetIds') or not record.get('conditionId') or not record.get('confirmedSource')
+                or set(selector) != {'type', 'members'} or selector['type'] != 'VALUES' or len(selector['members']) != 1):
+            continue
+        member = selector['members'][0]
+        if not member or member not in question or not any(
+                qualified_member_caption(caption, qualifier, member) for qualifier in (draft.get('dimensionHint'), intent.get('form'))):
+            continue
+        for binding in record.get('bindings', ()):
+            axis = binding.get('dimCode') or binding.get('dimensionCode')
+            values = (binding.get('condition') or {}).get('values') or []
+            if axis and axis not in SYSTEM_DIMENSIONS and binding.get('valueDomain') and len(values) == 1:
+                matches.add((member, axis, binding.get('valueDomain'), values[0]))
+    return {**intent, 'metric': next(iter(matches))[0]} if len(matches) == 1 else intent
+
+
 def named_plan_requests(question, window, intent):
     """Offer named operands, or the annual parent cell that defines unnamed components."""
     names, year = window.get('requestedMembers'), window.get('quotaYear')
@@ -481,23 +509,39 @@ def annual_component_request(artifact, window, intent=None):
             return result[1]
 
 
+def _quota_parent_locator(facts, metric, year):
+    """Monthly receipts can locate the annual cell, but only the annual receipt supplies its value."""
+    from .budget_dimensions import SYSTEM_DIMENSIONS
+    annual_period = year + 'N0001'
+    periods = {annual_period, *(f'{year}Y{month:04}' for month in range(1, 13))}
+    rows = [r for r in facts if (r.get('dimensions') or {}).get('MD_SCENE') == 'BUDGET'
+            and r['dimensions'].get('DATATIME') in periods
+            and r.get('valueState') in ('PRESENT', 'NO_DATA', 'NO_VALUE', 'NULL')
+            and any(name == metric and axis not in SYSTEM_DIMENSIONS for axis, name in (r.get('dimensionNames') or {}).items())]
+    annual = [r for r in rows if r['dimensions']['DATATIME'] == annual_period]
+    if annual:
+        return annual[0] if len(annual) == 1 and annual[0]['valueState'] == 'PRESENT' else None
+    coordinates = {digest([history_coordinate(r), r.get('formName'), r.get('taskName'),
+                           (r.get('context') or {}).get('sourceId'), (r.get('context') or {}).get('snapshotId')]) for r in rows}
+    if len(coordinates) == 1:
+        return rows[0]
+
+
 async def current_quota_inputs(service, artifact, window):
     """Open the selected annual parent once and take only its direct, same-year form components."""
     from .adapters.budget_v2 import form_rows, receipt_from_capture
     from .allocation_evidence import allocation_places, annual_member_names
     from .formulas import trace_formula
     state = service.turn.state
-    intent = state.get('queryIntent') or {}
+    intent = allocation_query_intent(state)
     metric, year = intent.get('metric'), window.get('quotaYear')
     if not metric or not year or not window.get('componentQuotas'):
         return
-    parents = [row for row in artifact.get('facts', ()) if row.get('dimensions', {}).get('DATATIME') == year+'N0001'
-               and row['dimensions'].get('MD_SCENE') == 'BUDGET' and row.get('valueState') == 'PRESENT'
-               and metric in (row.get('dimensionNames') or {}).values()]
-    if len(parents) != 1:
+    parent = _quota_parent_locator(artifact.get('facts', ()), metric, year)
+    if not parent:
         return
-    parent = parents[0]
-    draft = _member_request(parents, [metric], year+'年', {'kind':'PERIOD','start':{'type':'YEAR','year':int(year)}},
+    annual_dimensions = {**parent['dimensions'], 'DATATIME': year+'N0001'}
+    draft = _member_request([parent], [metric], year+'年', {'kind':'PERIOD','start':{'type':'YEAR','year':int(year)}},
                             '预算数', intent)
     refs = parent.get('captureRefs') or [parent.get('captureRef')]
     if not draft or not refs[0]:
@@ -523,10 +567,11 @@ async def current_quota_inputs(service, artifact, window):
         observation = (form.get('runtime', {}).get('observation') or {}).get('observationId')
         selection = {'stepId':step, 'observationId':observation, 'cellKeys':graph['targetKeys'], 'includeFormulaDependencies':True}
         rows = service.sources.catalog(capture, grid_selection=selection)
-        cells = [r for r in rows if r.get('observationId') == observation and r.get('stepId') == step]
+        cells = [{**r, 'dimensions': {**(r.get('effectiveDimensions') or {}), **r['dimensions']}}
+                 for r in rows if r.get('observationId') == observation and r.get('stepId') == step]
         roots = [r for r in cells if r.get('cellKey') in graph['targetKeys']
-                 and history_coordinate(r) == history_coordinate(parent) and r['dimensions'] == parent['dimensions']]
-        if len(roots) != 1:
+                 and history_coordinate(r) == history_coordinate(parent) and r['dimensions'] == annual_dimensions]
+        if len(roots) != 1 or roots[0].get('valueState') != 'PRESENT':
             continue
         trace = trace_formula(cells, roots[0]['factId'])
         shaped = {'facts':cells, 'derivedValues':[{'formulaTrace':trace}]}
@@ -559,7 +604,7 @@ async def offer_annual_inputs(service, artifact, window):
             or any(turn.state.get('executionPolicy', {}).get(k) is False for k in ('sourceQueries','computations'))
             or any(v.get('allocationEvidence') for v in artifact.get('derivedValues', ()))):
         return
-    basis = historical_component_basis(artifact, window, turn.state.get('queryIntent'))
+    basis = historical_component_basis(artifact, window, allocation_query_intent(turn.state))
     if not basis:
         return await current_quota_inputs(service, artifact, window)
     axis, children, names = basis['axis'], basis['children'], basis['names']

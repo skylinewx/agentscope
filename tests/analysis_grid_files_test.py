@@ -13,6 +13,22 @@ from analysis_extension.models import AnalysisError
 
 
 class GridFileTest(PresentationCase):
+    async def test_composition_can_bind_a_selected_file_cell_and_rejects_an_unselected_one(self):
+        from analysis_extension.budget_preparation import _form_objective_facts
+
+        ref, _, selections, _, _ = await self.make_grid(3)
+        capture = self.store.get_capture(OWNER, ref)
+        selected = {**selections[0], 'observationId': capture['gridFiles'][0]['observationId']}
+        chosen, = self.service.sources.catalog(capture, grid_selection=selected)
+        other, = self.service.sources.catalog(capture, grid_selection={**selected, 'cellKeys': ['2:1']})
+        objective = {'objectiveRef': 'requested', 'factRefs': [chosen['factId']]}
+        self.assertEqual(_form_objective_facts(self.service, capture, selected, [objective]),
+                         {'requested': [chosen['factId']]})
+        with self.assertRaises(AnalysisError) as invalid:
+            _form_objective_facts(self.service, capture, selected, [{**objective, 'factRefs': [other['factId']]}])
+        self.assertEqual(invalid.exception.code, 'PREPARATION_SUBJECT_NOT_UNIQUE')
+        self.assertEqual(invalid.exception.details['candidateCount'], 1)
+
     async def test_only_a_fully_scanned_single_grid_supplies_missing_output_lineage(self):
         ref, file_ref, _, _, _ = await self.make_grid(3)
         grid = {'captureRef': ref, 'fileRef': file_ref}

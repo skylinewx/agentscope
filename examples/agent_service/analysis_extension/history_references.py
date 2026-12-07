@@ -5,7 +5,7 @@ from .models import AnalysisError
 from .query_lineage import original_request
 
 
-def whole_table_requery(turn, references, intent):
+def whole_table_requery(turn, references, intent, objectives=None):
     """Recover a complete, single native table query only when the replay keeps its scope."""
     if len(references) != 1 or references[0]['use'] != 'REQUERY':
         return None
@@ -44,11 +44,17 @@ def whole_table_requery(turn, references, intent):
         return None
     def business_text(value):
         return re.sub(r'[\s《》“”]', '', value or '')
-    original_names = [previous.get('metric'), *(p.get('text') for p in targets[0].get('businessPhrases', []))]
+    phrases = [business_text(p.get('text')) for p in targets[0].get('businessPhrases', []) if p.get('text')]
+    original_names = [previous.get('metric'), *phrases]
     subject = business_text(repeat[1])
     names = {business_text(v) for v in original_names if v}
     same_spelling = subject in business_text(context.get('request')) and subject.replace('的', '') in names
-    if subject and subject not in names and not same_spelling:
+    # The native target may store the product and the business metric as separate phrases.
+    phrase_pattern = '的?'.join(re.escape(p) for p in phrases)
+    original_question = business_text(context.get('request'))
+    same_target = (len(phrases) > 1 and re.fullmatch(phrase_pattern, subject)
+                   and re.search(phrase_pattern, original_question))
+    if subject and subject not in names and not same_spelling and not same_target:
         return None
     receipt = turn.service.sources.for_capture(capture).raw_receipt(capture['response'])
     if receipt.get('status') != 'SUCCEEDED':
@@ -57,6 +63,16 @@ def whole_table_requery(turn, references, intent):
     rows = [row for result in receipt.get('data', {}).get('resultSets', []) for row in result.get('rows', [])]
     if len({r['measureCode'] for r in rows if r.get('measureCode')}) < 2:
         return None
+    if objectives:
+        from .business_tables import measure_label
+        columns = {measure_label(row) for row in rows if row.get('measureCode')}
+        if not isinstance(objectives, list) or not all(
+            isinstance(item, dict) and item.get('capability') == 'VALUES' and item.get('role', 'PRIMARY') == 'PRIMARY'
+            and set(item) <= {'capability', 'role', 'subjectText', 'question'}
+            and isinstance(item.get('subjectText'), str) and item['subjectText'] in columns
+            and item['subjectText'] not in ref['mention'] for item in objectives
+        ):
+            return None
     selected = {row['factId'] for s in selections for _, matched in selected_business_rows(receipt, s) for row in matched}
     if selected != {row['factId'] for row in rows}:
         return None

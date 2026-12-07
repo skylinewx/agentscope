@@ -153,6 +153,27 @@ class DocumentCheck(HTMLParser):
                     fail('DOCUMENT_EXTERNAL_CONTENT', '页面仅使用内部锚点、内联图形及内嵌图片。', '/document/html', attribute=attr)
 
 
+def _check_magnitude_bindings(source, payload, path):
+    """A signed difference cannot fill the magnitude in a 'spent less/more by' statement."""
+    from .closeout_content import ReviewedParagraphs
+    negative = {key: value['display'] for key, value in payload.items() if value.get('field') != 'unit'
+                and re.fullmatch(r'[-−][\d,.]*[1-9][\d,.]*', str(value['display']))}
+    if not negative:
+        return
+    reader = ReviewedParagraphs()
+    reader.feed(source)
+    reader.close()
+    magnitude = re.compile(r'(?:比|较)[^。！？；，,\n{}]{1,32}?[多少](?:支出|支付|投入|花费|花|收|付|用)(?:了)?\s*' + SLOT.pattern)
+    for paragraph in reader.paragraphs:
+        for match in magnitude.finditer(paragraph):
+            key = match[1]
+            if key in negative:
+                fail('REPORT_DIFFERENCE_DIRECTION',
+                     f'“{match[0]}”中的金额表示多出或少掉的幅度，但该绑定显示 {negative[key]}。'
+                     '请说明差额的相减方向并保留原符号，或用已核对的正数表示相差多少。',
+                     path, bindingKey=key, displayValue=negative[key], requiresSourceQuery=False)
+
+
 def compile_document(artifact, document, *, service=None):
     if not isinstance(document, dict) or set(document) - {'title', 'markdown', 'html', 'bindings', 'datasets'} or ('markdown' in document) == ('html' in document):
         fail('INVALID_DOCUMENT', 'document 需要 title 和一份冻结的 Markdown 或 HTML 正文。')
@@ -172,6 +193,16 @@ def compile_document(artifact, document, *, service=None):
         selected = report_plan_refs(artifact, figures, source if '|' in document['markdown'] else None)
     review_view, baselines = (report_comparison_view(service, artifact, selected=selected) if service is not None
                               else ({**artifact, 'derivedValues':report_values(artifact, selected)}, {}))
+    turn = getattr(service, 'turn', None)
+    if turn:
+        from .forecast_delivery import verify_closing_sources
+        verify_closing_sources(turn.state, artifact)
+    history_grids, history_blocks = [], []
+    if turn and (turn.state.get('allocationHistory') or baselines):
+        from .allocation_history_display import report_historical_actuals, missing_history_tables
+        history_grids = report_historical_actuals(service, review_view, baselines)
+        if history_grids and isinstance(source, str):
+            history_blocks = missing_history_tables(history_grids, source, turn.state.get('request', ''))
     notes = list(dict.fromkeys(note for value in review_view.get('derivedValues', [])
                                for note in estimate_notes(value.get('allocationEvidence') or {})))
     for value in review_view.get('derivedValues', ()):
@@ -182,17 +213,28 @@ def compile_document(artifact, document, *, service=None):
                 notes.append(note)
     if 'markdown' in document:
         additions = []
+        forecast = turn.state.get('forecastFollowup') if turn else None
+        if forecast:
+            from .allocation_display import _ReportTables, _check_forecast_proposals
+            from .forecast_delivery import brief
+            reader = _ReportTables(visible_only=True)
+            reader.feed(source)
+            reader.close()
+            if not _check_forecast_proposals(forecast, reader.tables):
+                additions.append(brief(forecast, monthly=True))
         if notes and isinstance(document['markdown'], str) and document['markdown'].strip():
             # Keep the downloadable text and the rendered conclusion in agreement.
             lines = [re.sub(r'([\\`*_\[\]{}<>#|])', r'\\\1', note) for note in notes]
             extra = [line for line in lines if line not in document['markdown']]
             additions.extend(extra)
-        if (getattr(service, 'turn', None) and service.turn.state.get('allocationHistory')
+        if (turn and turn.state.get('allocationHistory')
                 and any(v.get('allocationEvidence') for v in artifact.get('derivedValues', ()))):
             from .allocation_display import missing_plan_figures
             additions.extend(missing_plan_figures(review_view, source, figures))
-        if additions:
-            document = {**document, 'markdown': document['markdown'].rstrip() + '\n\n' + '\n\n'.join(additions)}
+        if additions or history_blocks:
+            from .allocation_history_display import insert_history
+            draft = insert_history(document['markdown'], history_grids, history_blocks)
+            document = {**document, 'markdown': '\n\n'.join([draft.rstrip(), *additions])}
             source, specifications, figures = compile_source(artifact, document, appendix_counts)
         document = {**document, 'datasets': specifications}
     if not isinstance(source, str) or not source.strip():
@@ -288,9 +330,15 @@ def compile_document(artifact, document, *, service=None):
     checked = DocumentCheck(source)
     checked.feed(source)
     checked.close()
+    _check_magnitude_bindings(source, payload, '/document/markdown' if 'markdown' in document else '/document/html')
     if checked.counts != {'html': 1, 'head': 1, 'body': 1} or checked.head_end is None:
         fail('INVALID_DOCUMENT_HTML', '提交完整 HTML 文档，包含唯一的 html、head、body。', '/document/html')
     inserts = []
+    if 'html' in document and history_blocks:
+        from .report_markdown import parser
+        position = next((p for p in (checked.first_trend_start, checked.main_end, checked.body_end) if p is not None), None)
+        if position is not None:
+            inserts.append((position, parser().render('\n\n'.join(history_blocks))))
     if 'html' in document and notes:
         position = checked.summary_end or checked.main_end or checked.body_end
         if position is None:
@@ -331,10 +379,13 @@ def compile_document(artifact, document, *, service=None):
                 fail('ORDER_DATASET_REQUIRED', '已声明的排序须绑定 document.datasets 并遍历 rows，不能仅绑定金额后手排。',
                      '/document/datasets', valueRef=ref, taskId=task['taskId'])
     frame_data = {'values': payload, 'sets': datasets, 'staticKeys': sorted(checked.text_slots & set(payload))}
+    if history_grids:
+        frame_data['allocationQuotaRefs'] = sorted({ref for grid in history_grids for ref in grid['quotaRefs']})
     frame_data['trends'] = trends or {}
     data_json = json.dumps(frame_data, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c').replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
     frame_key = digest({'rendererVersion': 'static-bindings-3', 'source': source,
-                        'data': payload, 'sets': datasets, 'trends': trends, 'partialReason': partial})
+                        'data': payload, 'sets': datasets, 'trends': trends, 'partialReason': partial,
+                        **({'allocationQuotaRefs': frame_data['allocationQuotaRefs']} if history_grids else {})})
     runtime = Path(__file__).with_name('document_runtime.js').read_text('utf-8').replace('FRAME_KEY', json.dumps(frame_key))
     formula_trends = [node['periodTrend']['trendRef'] for dataset in datasets.values() if dataset.get('kind') == 'FORMULA'
                       for node in dataset.get('nodes', []) if node.get('periodTrend')]
@@ -366,7 +417,6 @@ def compile_document(artifact, document, *, service=None):
     if len(compiled.encode('utf-8')) > MAX_DOCUMENT_BYTES:
         fail('DOCUMENT_TOO_LARGE', '绑定后的页面超过展示容量，请缩小展示范围。')
     from .allocation_display import require_proposal_source, shows_monthly_proposal, verify_report_tables
-    turn = getattr(service, 'turn', None)
     if turn:
         from .budget_variance import attainment_basis, check_attainment_conclusion
         from .turn_completion import _VisibleText
@@ -378,9 +428,20 @@ def compile_document(artifact, document, *, service=None):
             check_attainment_conclusion(basis, question, document.get('markdown') or ''.join(visible.parts))
     if turn and (window := turn.state.get('allocationHistory')) and shows_monthly_proposal(artifact, compiled):
         require_proposal_source(service, review_view, window, '/document')
-    forecast = turn.state.get('forecastFollowup') if turn and not turn.state.get('comparisonPlan') else None
+    forecast = turn.state.get('forecastFollowup') if turn else None
     verify_report_tables(review_view, compiled, forecast=forecast)
+    excerpt = ''
+    if forecast:
+        from .allocation_display import _ReportTables, forecast_excerpt
+        visible = _ReportTables(visible_only=True)
+        visible.feed(compiled)
+        visible.close()
+        excerpt = forecast_excerpt(forecast, visible.tables, document.get('markdown', ''))
+    elif turn and turn.state.get('closingForecast') and not artifact.get('partialReason'):
+        from .forecast_delivery import brief
+        excerpt = brief(turn.state['closingForecast'])
     return {'version': DOCUMENT_VERSION, 'title': title.strip(), 'html': compiled,
+            **({'forecastExcerpt':excerpt} if excerpt else {}),
             **({'allocationBaselines': baselines} if baselines else {}),
             **({'allocationOutputRefs': selected} if selected and 'markdown' in document else {}),
             **({'markdown': document['markdown'], 'figureSources': figures, 'sourceTableCounts': appendix_counts} if 'markdown' in document else {}),

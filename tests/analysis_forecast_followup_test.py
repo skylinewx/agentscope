@@ -13,6 +13,27 @@ from analysis_extension.query_comparison import corrected_member_target, make_pl
 
 
 class ForecastFollowupTests(TestCase):
+    def test_monthly_comparison_accepts_the_business_names_in_the_verified_forecast(self):
+        from analysis_extension.forecast_delivery import _followup_context
+        previous = {'metric': '服务费用表-线路费', 'scenario': '预计及实际'}
+        record = {'contextRef': 'prior', 'kind': 'DELIVERED', 'intent': previous}
+        item = {'terms': ['线路费'], 'scenario': '预计数', 'periodRequest': {'kind': 'PERIOD',
+                'start': {'type': 'MONTH', 'year': 2030, 'period': 12}}}
+        state = {'request': '12月已填多少？没填的给建议数', 'mode': 'DIRECT',
+                 'selectedContextRefs': ['prior'], 'businessContexts': [record],
+                 'queryIntent': {'metric': '线路费', 'scenario': '预计数'},
+                 'comparisonPlan': {'shared': ['单位甲', '服务费用表', '线路费'], 'items': [item]}}
+        projection = {'scope': previous, 'sourceMetric': '线路费', 'formName': '服务费用表',
+                      'organization': '单位甲', 'periods': ['2030Y0012']}
+        self.assertIsNotNone(_followup_context(state, locating=True))
+        self.assertIsNotNone(_followup_context(state, projection))
+        for field, value in [('shared', ['单位乙']), ('items', [{**item, 'terms': ['租赁费']}]),
+                             ('items', [{**item, 'scenario': '实际数'}])]:
+            with self.subTest(field=field, value=value):
+                trial = deepcopy(state)
+                trial['comparisonPlan'][field] = value
+                self.assertIsNone(_followup_context(trial, projection))
+
     def test_closing_value_goals_keep_the_forecast_and_actual_periods_independent(self):
         from analysis_extension.forecast_delivery import closing_value_plan, closing_source_facts
 
@@ -666,6 +687,17 @@ class ForecastProposalReconciliationTest(TestCase):
         rows[-1][-1] = '33.34'
         self.verify(rows)
         self.verify(list(zip(*rows)))
+
+    def test_chat_excerpt_uses_actual_rounding_month_and_preserves_alternative_weights(self):
+        from analysis_extension.allocation_display import forecast_excerpt
+        rows = [['月份','建议（元）'],['10月','33.34'],['11月','33.33'],['12月','33.33']]
+        with self.assertRaises(AnalysisError) as conflict:
+            forecast_excerpt(self.projection,[('',rows)],'等额分摊为每月 33.33 元。')
+        self.assertEqual(conflict.exception.code,'FORECAST_ALLOCATION_TEXT_MISMATCH')
+        excerpt = forecast_excerpt(self.projection,[('',rows)],'各月约 33.33 元。')
+        self.assertIn('10 月 33.34 元',excerpt)
+        self.assertIn('12 月 33.33 元',excerpt)
+        self.assertIn('合计 100.00 元',excerpt)
 
     def test_filed_forecast_is_removed_before_checking_unfilled_months(self):
         from analysis_extension.models import AnalysisError

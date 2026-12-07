@@ -14,6 +14,23 @@ from analysis_extension.turn_completion import TurnCompletion, current_turn
 
 
 class CloseoutRecoveryTests(PresentationCase):
+    def test_progress_read_uses_committed_state_during_concurrent_write(self):
+        from contextlib import closing
+        from concurrent.futures import ThreadPoolExecutor
+        self.store.turn_progress(OWNER,'concurrent', lambda value: value.update(done=1))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            with closing(self.store._connect()) as writer:
+                writer.execute('BEGIN IMMEDIATE')
+                readers = [pool.submit(self.store.turn_progress,OWNER,'concurrent') for _ in range(3)]
+                try:
+                    self.assertEqual([reader.result(timeout=3) for reader in readers],[{'done':1}]*3)
+                finally:
+                    writer.rollback()
+            def advance(_):
+                return self.store.turn_progress(OWNER,'concurrent',lambda value: value.update(done=value['done']+1))
+            list(pool.map(advance,range(12)))
+        self.assertEqual(self.store.turn_progress(OWNER,'concurrent'),{'done':13})
+
     def turn(self):
         turn = TurnCompletion(self.service, current_turn(AgentState(), UserMsg('user', '解释当前数据')))
         turn.task(mode='ANALYSIS', goal='解释数据', delivery='DOCUMENT')

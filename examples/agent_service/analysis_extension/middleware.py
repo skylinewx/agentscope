@@ -177,6 +177,10 @@ class AnalysisMiddleware(MiddlewareBase):
                             yield event
                         continue
                 if isinstance(event, ReplyEndEvent) and self.service.turn is not None:
+                    if (event.finished_reason == ReplyFinishedReason.EXCEED_MAX_ITERS
+                            and not agent.state.middle_context.get('background_tools_v1')
+                            and self._checked_closing_closeout('ITERATION_LIMIT')):
+                        event.finished_reason = ReplyFinishedReason.COMPLETED
                     if event.finished_reason == ReplyFinishedReason.COMPLETED:
                         status = await self._check_end(agent, candidate_events)
                         if self.service.turn.state.get('hostCloseout') and status['status'] in ('DIRECT', 'READY', 'PARTIAL', 'BLOCKED'):
@@ -299,6 +303,9 @@ class AnalysisMiddleware(MiddlewareBase):
                         'terminal_summary': terminal_summary}
                     if terminal_error is not None:
                         event.finished_reason, event.error = ReplyFinishedReason.ERROR, terminal_error
+                    elif (event.finished_reason == ReplyFinishedReason.EXCEED_MAX_ITERS
+                          and (self.service.turn.state.get('hostCloseout') or {}).get('deliveryStatus') == 'VERIFIED_FORECAST'):
+                        event.finished_reason = ReplyFinishedReason.COMPLETED
                     checked = self.service.turn.state.get('lastCheck')
                     if checked:
                         event.metadata['analysisCompletion'] = {k: v for k, v in checked.items() if k in ('status', 'analysisRef', 'semanticReview', 'reportDelivery', 'deliveryStatus', 'reason', 'pendingToolCallIds')}
@@ -431,9 +438,18 @@ class AnalysisMiddleware(MiddlewareBase):
             if artifact.get('missingFollowupAmount'):
                 return {**status, 'status':'INCOMPLETE', 'issues':[issue('FOLLOWUP_SOURCE_MISMATCH',
                     '已有回执属于上一口径。沿用已确认的机构、表样和科目，按本轮时期及情景重新取数。')]}
+            from .forecast_delivery import closing_calendar, monthly_advice_requested, verify_closing_sources
+            if closing_calendar(turn.state):
+                try:
+                    verify_closing_sources(turn.state, {'facts':[f for s in artifact.get('sources', ()) for f in s.get('facts', ())]})
+                except AnalysisError as error:
+                    return {**status, 'status':'INCOMPLETE', 'issues':[issue(error.code, str(error), **error.details)]}
             from .query_empty_result import empty_query_answer
             empty = empty_query_answer(artifact)
             if empty:
+                if monthly_advice_requested(turn.state):
+                    return {**status, 'status':'INCOMPLETE', 'issues':[issue('MONTHLY_ADVICE_PENDING',
+                        '来源表已查完。请沿用已确认的额度、结账金额或用户指定的依据给出分月建议，并区分表内值和建议数。')]}
                 from .review_control import progress
                 progress(turn, lambda saved: saved.update(closeout=empty))
                 turn.state['hostCloseout'] = empty
@@ -517,6 +533,13 @@ class AnalysisMiddleware(MiddlewareBase):
                     displayed = commentary if displayed.strip() in commentary else displayed + '\n\n' + commentary
                 delivery = {'deliveredCaptureRefs': tables['refs'],
                             'deliveryStatus': tables['emptyStatus'] or 'SOURCE_WITH_REVIEWED_ANSWER'}
+        from .forecast_delivery import reviewed_forecast_wording
+        clarified = reviewed_forecast_wording(displayed, turn.state.get('closingForecast'))
+        if clarified != displayed:
+            displayed = clarified
+            if not delivery:
+                delivery = {'deliveryStatus': 'SOURCE_WITH_REVIEWED_ANSWER',
+                            'deliveredCaptureRefs': list(turn.state['closingForecast']['sourceRefs'])}
         if not delivery:
             if candidate_events:
                 await asyncio.to_thread(_format_query_events, candidate_events, artifact)
@@ -764,6 +787,8 @@ class AnalysisMiddleware(MiddlewareBase):
                                    usage=agent._get_reply_usage(), finished_reason=ReplyFinishedReason.COMPLETED)
                 return
             if not agent.state.middle_context.get('background_tools_v1'):
+                from .forecast_delivery import prepare_current_closing
+                await prepare_current_closing(turn)
                 from .direct_query_delivery import source_answer, deliver
                 if turn.state.get('queryTargets') or (turn.state.get('mode') == 'DIRECT' and
                         (turn.state.get('materialQueryObjectives') or turn.state.get('forecastFollowup'))):
@@ -775,6 +800,7 @@ class AnalysisMiddleware(MiddlewareBase):
                         return
                 await self._register_reviewed_export()
                 answer = ((turn.state.get('hostCloseout') or {}).get('answer')
+                          or self._checked_closing_closeout('VERIFIED_SOURCES')
                           or self._empty_scenario_analysis() or self._approved_delivery(seal=True))
                 if answer is not None:
                     block = TextBlock(text=answer)
@@ -854,9 +880,9 @@ class AnalysisMiddleware(MiddlewareBase):
         turn = self.service.turn
         # An empty historical series is a valid input to monthly planning. The
         # annual quota and the requested recommendation still need to be delivered.
-        from .forecast_delivery import monthly_advice_requested
+        from .forecast_delivery import closing_calendar, monthly_advice_requested
         if (turn.state.get('mode') not in ('ANALYSIS', 'REPORT') or turn.state.get('allocationHistory')
-                or monthly_advice_requested(turn.state)
+                or monthly_advice_requested(turn.state) or closing_calendar(turn.state)
                 or turn.state.get('analysisRef')
                 or turn.state.get('backgroundEvidenceErrors')):
             return None
@@ -906,6 +932,23 @@ class AnalysisMiddleware(MiddlewareBase):
         turn.state['hostCloseout'] = result
         return result['answer']
 
+    def _checked_closing_closeout(self, reason):
+        from .forecast_delivery import verified_closing_summary
+        from .review_control import progress
+        turn = self.service.turn
+        if reason == 'VERIFIED_SOURCES' and (turn.state.get('analysisRef') or turn.state.get('mode') != 'DIRECT'):
+            return
+        if (reason not in ('VERIFIED_SOURCES', 'ITERATION_LIMIT', 'REPAIR_LIMIT', 'REPAIR_TIME_LIMIT', 'REVIEW_LIMIT', 'ANALYSIS_RETRY_LIMIT')
+                or turn.state.get('hostCloseout') or turn.state.get('delivery', {}).get('registered')):
+            return
+        result = verified_closing_summary(turn.state)
+        if result:
+            result['reason'] = reason
+            progress(turn, lambda state: state.update(closeout=result))
+            turn.state['hostCloseout'] = result
+            turn.state['deliveredClosingForecast'] = turn.state.get('forecastFollowup') or turn.state['closingForecast']
+            return result['answer']
+
     async def _closeout(self, reason, agent=None):
         """宿主完成有限补做后的交付，不再请求模型决定是否继续循环。"""
         from .review_control import progress, request_closeout
@@ -917,6 +960,9 @@ class AnalysisMiddleware(MiddlewareBase):
         if previous:
             turn.state['hostCloseout'] = previous
             return previous['answer']
+        recovered = self._checked_closing_closeout(reason)
+        if recovered:
+            return recovered
         try:
             if not turn.state.get('analysisRef'):
                 await self._direct_closeout(agent, query_evidence(turn), reason)

@@ -199,7 +199,7 @@ class AnalysisService:
         policy = kwargs.get('executionPolicy') or {}
         if (comparison is None and not previous_comparison and kwargs.get('action', 'declare') == 'declare'
                 and kwargs.get('mode') in ('ANALYSIS', 'REPORT') and isinstance(requested_context, dict)
-                and requested_context.get('mode', 'NEW') == 'NEW'
+                and (requested_context.get('mode', 'NEW') == 'NEW' or pending_delivery)
                 and not any(kwargs.get(k) for k in ('scopeEdits', 'queryTargets', 'analysisRef', 'references', 'subjectSources'))
                 and isinstance(policy, dict) and not any(policy.get(k) is False for k in ('sourceQueries', 'computations'))
                 and not any(g.get('sourceRef') for g in kwargs.get('objectives') or [] if isinstance(g, dict))):
@@ -207,6 +207,10 @@ class AnalysisService:
             operands = closing_value_plan(self.turn.state.get('request', ''), kwargs.get('intent'), kwargs.get('objectives'))
             if operands:
                 comparison, operand_questions = operands
+                # A retry within the same question retains the original literal shared conditions.
+                for term in self.turn.state.get('pendingClosingScope', ()):
+                    if term not in comparison['shared']:
+                        comparison['shared'].append(term)
         if comparison is not None:
             from .query_comparison import make_plan
             # An item may cite a value and lend its members to another coordinate.
@@ -264,6 +268,10 @@ class AnalysisService:
                 except AnalysisError:
                     if analysis:
                         # Keep only a validated delivery request. Failed lookups supply no evidence or scopes.
+                        from .forecast_delivery import closing_request
+                        if closing_request(self.turn.state['request']):
+                            self.turn.state['pendingClosingScope'] = [term for term in comparison.get('shared', ())
+                                if isinstance(term, str) and term and term in self.turn.state['request']]
                         from .turn_completion import TurnCompletion
                         parent = {k: deepcopy(kwargs[k]) for k in ('mode', 'goal', 'delivery', 'objectives', 'materials') if k in kwargs}
                         parent.setdefault('goal', self.turn.state['request'])
@@ -358,9 +366,14 @@ class AnalysisService:
         staged = TurnCompletion(self, deepcopy(turn.state))
         original_requery = None
         if (bound and kwargs.get('mode') == 'DIRECT' and comparison is None and not scope_edits
-                and not any(kwargs.get(key) for key in ('queryTargets', 'objectives', 'executionPolicy'))):
+                and (not kwargs.get('objectives') or self.requery_reader and not turn.state.get('queryCaptureRefs'))
+                and not any(kwargs.get(key) for key in ('queryTargets', 'executionPolicy'))):
             from .history_references import whole_table_requery
-            original_requery = whole_table_requery(turn, bound, kwargs.get('intent') or {})
+            original_requery = whole_table_requery(turn, bound, kwargs.get('intent') or {}, kwargs.get('objectives'))
+            if original_requery and kwargs.get('objectives'):
+                # These projected columns came from the model. The user requested the whole original target.
+                kwargs.pop('objectives')
+                kwargs['goal'] = turn.state['request']
             if original_requery and original_requery[2] and (kwargs.get('intent') or {}).get('metric'):
                 # The complete business target is bound even when the model
                 # calls it by its shorter name in the direct-query declaration.
@@ -506,9 +519,13 @@ class AnalysisService:
                 comparison['objectiveBindings'] = dict(previous_comparison['objectiveBindings'])
             turn.state['comparisonPlan'] = comparison
             result['comparisonStatus'] = await execute(turn, comparison, self.comparison_reader)
-            from .forecast_delivery import prepare, brief
+            from .forecast_delivery import prepare, brief, followup_material
+            turn.state.pop('forecastFollowup', None)
             if forecast := await prepare(turn, comparison):
                 result['comparisonStatus'] += '\n\n' + brief(forecast)
+            elif forecast := await followup_material(turn):
+                turn.state['forecastFollowup'] = forecast
+                result['forecastBrief'] = brief(forecast, monthly=True)
         elif kwargs.get('action', 'declare') == 'declare':
             from .forecast_delivery import followup_material, brief
             turn.state.pop('forecastFollowup', None)
@@ -588,8 +605,8 @@ class AnalysisService:
             await freeze_selected_operands(self, result)
         if (result.get('allocationBasis') and not result.get('allocationInputs') and not report_artifact
                 and not turn.state.get('adoptedInputs') and turn.state.get('executionPolicy', {}).get('sourceQueries', True)):
-            from .allocation_material import named_plan_requests
-            requests = named_plan_requests(turn.state['request'], turn.state['allocationHistory'], result.get('intent', {}))
+            from .allocation_material import allocation_query_intent, named_plan_requests
+            requests = named_plan_requests(turn.state['request'], turn.state['allocationHistory'], allocation_query_intent(turn.state))
             if len(requests) == 1:
                 result['allocationBasis']['annualParentQuery'] = requests[0]
             elif requests:
@@ -1037,6 +1054,14 @@ class AnalysisService:
 
     async def _built_with_allocation_inputs(self, artifact):
         result = self._built(artifact)
+        if self.turn:
+            from .forecast_delivery import recover_closing_inputs, brief, closing_calendar
+            if closing_calendar(self.turn.state):
+                forecast = await recover_closing_inputs(self.turn, artifact)
+                if forecast:
+                    result['forecastBrief'] = brief(forecast)
+                elif recovered := self.turn.state.get('closingAnnualRead'):
+                    result['annualForecastSource'] = recovered
         window = self.turn.state.get('allocationHistory') if self.turn else None
         options = result.get('monthlyPlanOptions', [])
         if not window or len(options) > 1 or (options and options[0]['historyStatus'] == 'READY'):

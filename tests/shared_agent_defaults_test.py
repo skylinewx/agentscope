@@ -1,5 +1,6 @@
 """Shared defaults through both real storage backends, HTTP and ChatService."""
 from functools import partial
+from pathlib import Path
 import tempfile
 from unittest import TestCase
 from unittest.mock import patch
@@ -98,6 +99,65 @@ class SharedDefaultsCases:
     def update(self, sid, **fields):
         return self.client.patch(f"/sessions/{sid}", params={"agent_id": "shared"},
                                  headers=self.headers, json=fields)
+
+    def test_private_sessions_keep_the_same_defaults_in_independent_directories(self):
+        first = self.create(private_workspace=True)
+        second = self.create(private_workspace=True)
+        ordinary = self.create()
+        manager = self.app.state.workspace_manager
+
+        def directory(sid):
+            binding = self.read(sid).config.workspace_id
+            workspace = self.portal.call(manager.get_workspace, 'viewer', 'shared', sid, binding)
+            return Path(workspace.workdir)
+
+        private = directory(first)
+        sibling = directory(second)
+        shared = directory(ordinary)
+        self.assertEqual(len({private, sibling, shared}), 3)
+        self.assertEqual(directory(self.create()), shared)
+        (private/'independent.txt').write_text('first')
+        self.assertFalse((sibling/'independent.txt').exists())
+        self.assertFalse((shared/'independent.txt').exists())
+        first_config = self.read(first).config
+        self.assertEqual(first_config.chat_model_config.credential_id, 'credential')
+        self.assertEqual(self.read(first).state.permission_context.mode, PermissionMode.BYPASS)
+        response = self.client.post('/sessions/', headers=self.headers,
+                                    json={'agent_id':'shared','workspace_id':first_config.workspace_id})
+        self.assertEqual(response.status_code, 422)
+        with self.assertRaises(ValueError):
+            self.portal.call(manager.get_workspace, 'viewer', 'shared', second, first_config.workspace_id)
+        response = self.client.delete(f'/sessions/{first}', headers=self.headers, params={'agent_id':'shared'})
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(private.exists())
+        self.assertTrue(sibling.is_dir())
+        self.assertTrue(shared.is_dir())
+
+    def test_busy_private_delete_waits_for_release_and_retries(self):
+        import asyncio
+        from agentscope.app.message_bus import MessageBusKeys
+        sid = self.create(private_workspace=True)
+        service = self.app.state.session_service
+        manager = self.app.state.workspace_manager
+        workspace = self.portal.call(manager.get_workspace, 'viewer', 'shared', sid, self.read(sid).config.workspace_id)
+        directory = Path(workspace.workdir)
+
+        async def exercise():
+            async with service._bus.acquire_lock(MessageBusKeys.session_lock(sid)):
+                cancel = service.cancel_session_run
+                async def stop(key):
+                    return await cancel(key, timeout=0)
+                with patch.object(service, 'cancel_session_run', new=stop):
+                    with self.assertRaises(HTTPException) as error:
+                        await service.delete_session('viewer','shared',sid)
+                    self.assertEqual(error.exception.status_code,409)
+                self.assertTrue(directory.is_dir())
+                self.assertIsNotNone(await self.storage.get_session('viewer','shared',sid))
+                pending = service._pending_private_deletes[sid]
+            await asyncio.wait_for(pending,10)
+            self.assertIsNone(await self.storage.get_session('viewer','shared',sid))
+        self.portal.call(exercise)
+        self.assertFalse(directory.exists())
 
     def test_create_list_read_and_runtime_use_shared_defaults(self):
         response = self.client.post(

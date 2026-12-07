@@ -289,7 +289,8 @@ class AnalysisStore:
 
     def turn_progress(self, owner, turn_key, update=None):
         """同一用户问题共用执行进度；后台续跑、实例重建不重置统计与补做次数。"""
-        with self._transaction() as db:
+        connection = closing(self._connect()) if update is None else self._transaction()
+        with connection as db:
             row = db.execute('SELECT data FROM turn_progress WHERE owner=? AND turn_key=?',
                              (owner.key, turn_key)).fetchone()
             progress = json.loads(row['data']) if row else {}

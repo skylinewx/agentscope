@@ -126,6 +126,7 @@ class AnalysisService:
         self.comparison_reader = None
         self.requery_reader = None
         self.allocation_reader = None
+        self.calendar_reader = None
         from .budget_preparation import BudgetPreparation
         self.budget_preparation = BudgetPreparation(self)
         self._evidence_cache = {}
@@ -170,6 +171,14 @@ class AnalysisService:
                 {'path': '/contextRefs', 'expectedPath': '/context/contextRefs'})
         if 'subjectFilter' in kwargs or any(key in (kwargs.get('context') or {}) for key in ('changedFields', 'changedDimensions')):
             raise AnalysisError('TASK_CONTRACT_CHANGED', '数值筛选放在查询 valueFilter；条件变更使用 intent 或 scopeEdits，不再申报旧变化标记。')
+        declared_plans = (kwargs.get('allocationIntent') or {}).get('plans')
+        if kwargs.get('action', 'declare') == 'declare' and kwargs.get('mode') == 'DIRECT' and declared_plans:
+            current_policy = self.turn.state.get('executionPolicy') or {}
+            computations = (kwargs.get('executionPolicy') or {}).get('computations', current_policy.get('computations'))
+            if kwargs.get('queryTargets') or computations is False:
+                raise AnalysisError('ALLOCATION_INTENT', '已登记需要编制的新月表，同时选择了直接交付取数或禁止计算。查已有金额时只登记查询目标；编制月表时保留方案和计算权限。',
+                                    {'field': 'allocationIntent.plans', 'requiresSourceQuery': False})
+            kwargs.update(mode='ANALYSIS', delivery='DOCUMENT')
         comparison = kwargs.pop('comparison', None)
         pending_delivery = self.turn.state.get('pendingAnalysisDeclaration')
         if pending_delivery and kwargs.get('action', 'declare') == 'declare':
@@ -191,9 +200,9 @@ class AnalysisService:
                       and kwargs.get('mode') in ('DIRECT', 'ANALYSIS', 'REPORT')
                       and same_context
                       and not any(kwargs.get(k) for k in ('scopeEdits', 'queryTargets', 'objectives', 'materials',
-                                                          'analysisRef', 'references', 'subjectSources', 'investigations')))
+                                                          'analysisRef', 'references', 'subjectSources', 'investigations', 'historyPeriod', 'allocationIntent')))
         if continuing:
-            comparison = {k: deepcopy(previous_comparison[k]) for k in ('items', 'groups', 'shared', 'groupBy', 'calculationQuote', 'presentation')
+            comparison = {k: deepcopy(previous_comparison[k]) for k in ('items', 'groups', 'shared', 'groupBy', 'calculationQuote', 'calculation', 'presentation')
                           if k in previous_comparison}
         operand_questions = []
         policy = kwargs.get('executionPolicy') or {}
@@ -356,20 +365,47 @@ class AnalysisService:
         if any(isinstance(item, dict) and 'dataPeriod' in item for item in kwargs.get('objectives') or []):
             from .budget_preparation import bind_objective_periods
             kwargs['objectives'] = bind_objective_periods(self, kwargs['objectives'])
+        calendar = None
+        allow_calendar_reads = (kwargs.get('executionPolicy') or {}).get('sourceQueries') is not False
+        cached_calendar = turn.state.get('allocationCalendar')
+        if (kwargs.get('context') or {}).get('mode') == 'NEW' or choices is not None or report_ref:
+            cached_calendar = None
+        allocation_intent = kwargs.get('allocationIntent') or {}
+        if 'referencePeriods' in allocation_intent:
+            from .allocation_calendar import annual_request, calendar_request, read_calendar
+            requests = [calendar_request(segment) for segment in allocation_intent['referencePeriods']]
+            if allocation_intent.get('quotaYear'):
+                requests.append(annual_request(allocation_intent['quotaYear']))
+            calendar = await read_calendar(self, turn, requests, cached_calendar, allow_reads=allow_calendar_reads)
+            balances = {code[:4] for s in allocation_intent['referencePeriods'] if s.get('emptyForecastBasis')
+                        for code in calendar[digest(calendar_request(s))]['periodCodes']}
+            if balances:
+                calendar = await read_calendar(self, turn, [annual_request(y) for y in sorted(balances)], calendar,
+                                               allow_reads=allow_calendar_reads)
+        from .turn_completion import TurnCompletion
+        staged = TurnCompletion(self, deepcopy(turn.state))
+        if calendar is not None:
+            staged.state['allocationCalendar'] = calendar
         assessment = None
         if kwargs.get('action', 'declare') == 'declare' and (kwargs.get('mode') in ('ANALYSIS', 'REPORT') or 'investigations' in kwargs):
             from .analysis_requirements import prepare
-            kwargs, assessment = await prepare(self, turn, kwargs)
+            kwargs, assessment = await prepare(self, staged, kwargs)
         if self.turn is not turn:
             raise AnalysisError('TASK_TURN_CHANGED', '真实用户轮已经切换，未将旧声明写入新问题。')
-        from .turn_completion import TurnCompletion
-        staged = TurnCompletion(self, deepcopy(turn.state))
         original_requery = None
         if (bound and kwargs.get('mode') == 'DIRECT' and comparison is None and not scope_edits
                 and (not kwargs.get('objectives') or self.requery_reader and not turn.state.get('queryCaptureRefs'))
                 and not any(kwargs.get(key) for key in ('queryTargets', 'executionPolicy'))):
             from .history_references import whole_table_requery
             original_requery = whole_table_requery(turn, bound, kwargs.get('intent') or {}, kwargs.get('objectives'))
+            if original_requery and choices is not None:
+                # The replay already identifies this entire saved query. A context
+                # repeated in the source slot adds no selection of rows or columns.
+                repeated = {'sourceRef': bound[0]['contextRef']}
+                if choices in ([repeated], [{**repeated, 'role': bound[0]['role']}]):
+                    choices = None
+                else:
+                    original_requery = None
             if original_requery and kwargs.get('objectives'):
                 # These projected columns came from the model. The user requested the whole original target.
                 kwargs.pop('objectives')
@@ -387,6 +423,16 @@ class AnalysisService:
         elif choices is not None or report_artifact is not None or (kwargs.get('context') or {}).get('mode') == 'NEW':
             staged.state.pop('historyReferences', None)
         result = staged.task(**kwargs)
+        window = staged.state.get('allocationHistory') or {}
+        if (kwargs.get('action', 'declare') == 'declare' and result.get('allocationBasis') and 'calendarReceipts' not in window
+                and not window.get('deliveredOutputRef')):
+            from .allocation_calendar import confirm_legacy_window
+            window = await confirm_legacy_window(self, turn, window, cached_calendar, allow_reads=allow_calendar_reads)
+            if self.turn is not turn:
+                raise AnalysisError('TASK_TURN_CHANGED', '业务日历属于发起查询的用户轮。')
+            staged.state['allocationHistory'] = window
+            staged.state['allocationCalendar'] = window['calendarReceipts']
+            result['allocationBasis']['historyMonthCount'] = len(window['periods'])
         if kwargs.get('action', 'declare') == 'declare':
             if result.get('allocationBasis') and (kwargs.get('intent') or {}).get('metric'):
                 from .allocation_material import allocation_parent
@@ -1083,7 +1129,7 @@ class AnalysisService:
             result['allocationSourceIssue'] = error.as_dict()
             return result
         if ready:
-            result['allocationInputs'] = {**ready, 'next':'年度分项与历史逐月实际均已取回。使用 AnalysisTask.declare '
+            result['allocationInputs'] = {**ready, 'next':'已取得本轮编制所需的取数回执。使用 AnalysisTask.declare '
                 '采用此处的 subjectSources，再用返回的 inputSetRef 与 monthlyPlan 编制月表。'}
         return result
 
@@ -1624,6 +1670,10 @@ class AnalysisService:
         if section == "delivery":
             if self.delivery is None:
                 raise AnalysisError("DELIVERY_UNAVAILABLE", "当前宿主没有装配展示能力。")
+            if artifact.get('publicationState') != 'PUBLISHED':
+                raise AnalysisError('NOT_PUBLISHED', '当前分析尚未发布。正文写好后，用 AnalysisPublish 提交本版本的草稿。已有来源与计算可直接使用。',
+                    {'analysisRef': analysisRef, 'nextTool': 'AnalysisPublish',
+                     'documentDraft': self.delivery.document_draft(analysisRef), 'requiresSourceQuery': False})
             return self.delivery.ensure(analysisRef)
         if section == "periodTrends":
             from .period_trends import choices, trend_catalog
@@ -1983,37 +2033,57 @@ class AnalysisService:
                         {'requiredInput': 'COMPARISON_BASELINE', 'currentPlanVerified': True,
                          'historyPeriod': window['comparisonHistoryPeriod'], 'currentAnalysisRef': analysisRef,
                          'baselineChoices': baselines, **({'sourceIssue': issue} if issue else {}),
-                         'next': '沿用已交付的历史月表，或用原期间实际和本版年度额度重建。仍无法取得时在 unresolvedItems 列明对照受限，交付已核验的本版。'})
+                         'next': '沿用已交付的历史月表，或用原参考期间、原情景的金额和本版年度额度重建。仍无法取得时在 unresolvedItems 列明对照受限，交付已核验的本版。'})
                 artifact = view
         if window and not unresolvedItems and not verified_plan(artifact, window, baselines):
+            places = window.get('requestedPlaces')
+            if places is not None and verified_plan(artifact, {**window, 'requestedPlaces':None}, baselines):
+                raise AnalysisError('ALLOCATION_NOT_VERIFIED', f'月表的编制精度与已确认的 {places} 位小数不一致。沿用本版额度、历史和分摊规则，按该精度重新编制月表。',
+                                    {'requiredInput':'MONTHLY_PRECISION', 'requestedPlaces':places,
+                                     'requiresSourceQuery':False})
             if window.get('requiredMethods'):
-                raise AnalysisError('ALLOCATION_NOT_VERIFIED', '本轮需要两版月表。请在同一 analysisRef 上用相同的年度额度和费用成员分别运行 HISTORY_SHARE 与 GUIDED，第二次使用第一次返回的 analysisRef。保留两份逐月结果，再提交报告。',
-                                    {'requiredMethods': window['requiredMethods'], 'historyPeriod': window['quote'],
-                                     'requiresSourceQuery': False})
+                raise AnalysisError('ALLOCATION_NOT_VERIFIED', '已登记的方案尚未全部核验。逐版交付时请保留各版的计算回执和月表。'
+                                    '若用户只要一份月表，且在历史为空时允许给建议，请用 AnalysisTask.declare 将 plans 修正为一版。'
+                                    'HISTORY_SHARE 会按分项采用所选来源的金额占比，历史回执全零或为空时允许给出建议并说明依据。',
+                                    {'requiredMethods': window['requiredMethods'], 'plans': window.get('plans', []),
+                                     'historyPeriod': window['quote'], 'requiresSourceQuery': False})
             if baselines:
-                from .allocation_evidence import history_plan_reference
+                from .allocation_evidence import history_plan_reference, plan_for_reference
                 choices = []
                 for baseline in baselines:
                     prior = self.store.get_analysis(self.owner, baseline['analysisRef'])
                     table = next(v for v in prior['derivedValues'] if v['derivedId'] == baseline['outputRef'])
                     plan = history_plan_reference(baseline['analysisRef'], table, prior)
-                    choices.append({**plan['guidedPlan'], 'historyPeriod': window['quote']} if plan.get('guidedPlan') else baseline)
+                    choices.append(plan_for_reference(plan['guidedPlan'], window['quote'], structured='referencePeriods' in window)
+                                   if plan.get('guidedPlan') else baseline)
+                if window.get('compareQuotaChanges'):
+                    raise AnalysisError('ALLOCATION_NOT_VERIFIED', '请用本版年度额度和当前分项方法编制月表，baseline 引用所选原版的逐月原值。',
+                                        {'historyPeriod': window['quote'], 'baselineChoices': baselines})
                 raise AnalysisError('ALLOCATION_NOT_VERIFIED', '本次比较须沿用已交付的逐月原值。用 monthlyPlan 的 GUIDED 方式编制新方案，按年度额度的成员绑定 baseline，固定分摊安排放入 rules；比较表的原方案列直接引用该版各月金额。',
                                     {'historyPeriod': window['quote'], 'monthlyPlanChoices': choices,
                                      'next': '沿用原版年度额度和对照月表。用本轮窗口的实际回执准备规则版输入，规则仅列有专门业务安排的分项。'})
             from .period_trends import observed_period
-            annual_input = any((observed_period(row) or '')[4:5] == 'N' for row in artifact.get('facts', ()))
+            from .allocation_evidence import matches_scenario
+            quota_year = window.get('quotaYear')
+            quota_scene = window.get('annualScenario') or 'BUDGET'
+            annual_input = any(
+                (period := observed_period(row)) and period[4:5] == 'N'
+                and (not quota_year or period[:4] == str(quota_year))
+                and matches_scenario(row, quota_scene)
+                for row in artifact.get('facts', ())
+            )
             guidance = ({'requiresSourceQuery': False} if annual_input else {
                 'requiredInput': 'ANNUAL_QUOTAS',
-                'next': '当前编制输入缺少年度额度行。先从已取得的回执选择年度分项额度；如果只有按月返回的行，'
-                        '用目标年度和单独的预算情景查询分项额度，groupBy 传空列表，再与已取的历史月数一起编制。'})
+                'next': '先从已有回执选择编制科目在目标年度、目标情景的年度额度行。如果只有月度行，按同一科目、'
+                        '目标年度和额度情景单独取年度值，groupBy 传空列表。月度为空只能说明尚无月度金额。'
+                        '年度查询失败时说明年度额度尚未取得，有年度空值回执时才可说明年度额度为空。'})
             from .allocation_material import publication_plan_guidance
             guidance = publication_plan_guidance(self, artifact, window) or guidance
             if options := guidance.get('monthlyPlanOptions'):
                 from .allocation_material import correct_history_report
                 fixed = await correct_history_report(self, artifact, window, options)
                 if fixed:
-                    raise AnalysisError('ALLOCATION_REPORT_REVISION', '已按每个分项自己的历史实际重新核验月表，请采用本次返回的分析版本发布。',
+                    raise AnalysisError('ALLOCATION_REPORT_REVISION', '已按每个分项所选期间和情景的历史金额重新核验月表，请采用本次返回的分析版本发布。',
                                         {**fixed, 'requiredInput': 'VERIFIED_MONTHLY_TABLE', 'requiresSourceQuery': False,
                                          'next': '用返回的 analysisRef 和逐月金额更新正文与图表，再提交报告。'})
             raise AnalysisError('ALLOCATION_NOT_VERIFIED', '请用 AnalysisPython 的 monthlyPlan 对已取得的年度额度和历史月数编制并核验月表。自定义算法可用 code 和 allocation 绑定逐月产物、年度额度及历史月份。缺少来源时可以明确交付受限部分。',
@@ -2315,6 +2385,11 @@ class AnalysisService:
                 from .free_document import compile_document
                 proposed.update(validate_content(artifact, claims or [], [], None))
                 proposed['freeDocument'] = compile_document(proposed, document, service=self)
+                if self.turn is not None:
+                    from .query_result_evidence import report_answer_outputs
+                    selected = report_answer_outputs(proposed, self.turn.state.get('queryResultRefs'))
+                    if selected:
+                        proposed['freeDocument']['answerOutputRefs'] = selected
                 from .plan_revisions import delivery_calculation_status
                 proposed['calculationValidation'] = delivery_calculation_status(proposed)
             else:

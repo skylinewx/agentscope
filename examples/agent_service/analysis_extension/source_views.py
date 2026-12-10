@@ -513,6 +513,32 @@ def _followup_period(caption):
     return f'{year:04}N0001' if year else period_code(caption)
 
 
+def _single_followup_metric(state):
+    intent = state.get('queryIntent') or {}
+    context = state.get('followupContext') or {}
+    decision = (state.get('intentDecisions') or {}).get('metric') or {}
+    if (state.get('mode') == 'DIRECT' and context.get('mode') == 'CONTINUE'
+            and not state.get('comparisonPlan') and len(state.get('queryTargets') or ()) == 1
+            and ('metric' in context.get('changedFields', ()) or decision.get('operation') == 'SET')):
+        return intent.get('metric')
+
+
+def _covers_metric(result, caption):
+    from .business_tables import result_metric
+    from .formula_labels import short_caption
+    from .scope_changes import qualified_member_caption
+
+    label = result_metric(result, {})
+    names = {label} if label else set()
+    for term in result.get('resolvedTerms') or ():
+        # A dictionary synonym belongs to the business measure only if its canonical name
+        # is the measure actually returned in this result set.
+        if term.get('label') and short_caption(term['label']) == label:
+            names.update(name for name in (term.get('term'), term['label']) if name)
+    form = (result.get('context') or {}).get('formName')
+    return caption in names or any(qualified_member_caption(caption, form, name) for name in names)
+
+
 def _covers_followup(capture, selection, conditions):
     """Only native facts in this view can prove its value scenario and its data period."""
     from .adapters.budget_v2 import receipt_from_capture
@@ -532,6 +558,8 @@ def _covers_followup(capture, selection, conditions):
     observed = (selected_business_rows(receipt, selection) if selection is not None else
                 ((rs, rs.get('rows') or []) for rs in receipt.get('data', {}).get('resultSets', [])))
     for result, rows in observed:
+        if conditions.get('metric') and not _covers_metric(result, conditions['metric']):
+            return False
         if not rows or any(row.get('valueState') not in ('PRESENT', 'NULL', 'NO_DATA') for row in rows):
             return False
         if any(not _scene_matches(conditions.get('scenario'), row) for row in rows):
@@ -556,14 +584,17 @@ def stale_followup_fact_view(state, capture, receipt):
     if (state.get('mode') != 'DIRECT' or state.get('comparisonPlan') or receipt.get('status') != 'SUCCEEDED'
             or ((capture.get('request') or {}).get('basis') or {}).get('kind') != 'FACTS'):
         return False
-    conditions = (state.get('releasedHistorySources') or {}).get('conditions')
+    conditions = dict((state.get('releasedHistorySources') or {}).get('conditions') or {})
+    if metric := _single_followup_metric(state):
+        conditions['metric'] = metric
+    context = state.get('followupContext') or {}
+    if context.get('mode') == 'CONTINUE' and len(state.get('queryTargets') or ()) == 1:
+        intent = state.get('queryIntent') or {}
+        for field in ('period', 'scenario'):
+            if field in context.get('changedFields', ()) and intent.get(field):
+                conditions[field] = intent[field]
     if not conditions:
-        context = state.get('followupContext') or {}
-        scene = (state.get('queryIntent') or {}).get('scenario')
-        if (context.get('mode') != 'CONTINUE' or 'scenario' not in context.get('changedFields', [])
-                or not scene or len(state.get('queryTargets') or []) != 1):
-            return False
-        conditions = {'scenario':scene}
+        return False
     try:
         return not _covers_followup(capture, None, conditions)
     except AnalysisError:
@@ -579,9 +610,12 @@ def reconcile_history_inputs(turn, *, explicit=False):
     current = state.get('queryIntent', {})
     changed = set(context.get('changedFields', []))
     changed.update(k for k, decision in state.get('intentDecisions', {}).items() if decision['operation'] == 'SET')
-    if not changed.intersection(('period', 'scenario')):
+    metric = _single_followup_metric(state)
+    if not metric and not changed.intersection(('period', 'scenario')):
         return
     conditions = {key: current[key] for key in ('period', 'scenario') if current.get(key)}
+    if metric:
+        conditions['metric'] = metric
     if not conditions:
         return
     selected = set(state.get('selectedContextRefs') or [state.get('activeBusinessContextRef')])
@@ -611,9 +645,9 @@ def reconcile_history_inputs(turn, *, explicit=False):
     info = {'conditions': conditions, 'sourceRefs': [i['sourceRef'] for i in dropped],
             'inputRefs': [i['inputRef'] for i in dropped],
             'captureRefs': list(dict.fromkeys(i['selection']['captureRef'] for i in dropped)), 'nextTool': 'execute_budget_query',
-            'next': '沿用机构、表样和科目，按本轮数据时期和情景重新取数，再用新回执查询数据构成或交付。'}
+            'next': '按本轮确认的指标、机构、时期和情景重新取数，再用新回执查询数据构成或交付。'}
     if explicit or any(i.get('sourceRef') in info['sourceRefs'] for i in state.get('objectives', [])):
-        raise AnalysisError('FOLLOWUP_SOURCE_MISMATCH', '所选历史金额不覆盖本轮的时期或情景。', info)
+        raise AnalysisError('FOLLOWUP_SOURCE_MISMATCH', '所选历史金额与本轮确认的指标、时期或情景不符。', info)
     kept = [i for i in groups if i not in dropped]
     if not any(i['role'] == 'PRIMARY' for i in kept):
         kept = []

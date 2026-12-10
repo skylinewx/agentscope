@@ -17,10 +17,12 @@ class PlanRevisionTests(PresentationCase):
 
         fact = {'factId': 'quota'}
         tables, failed, operations = [], [], []
-        for name in ('first', 'second'):
+        shapes = {'first': {'memberColumns': {'fee': 'amount'}},
+                  'second': {'member': 'service', 'period': 'month', 'amount': 'amount'}}
+        for name, columns in shapes.items():
             table = {'derivedId': name, 'operator': 'PYTHON', 'outputKind': 'TABLE',
                      'pythonRunRef': 'run_' + name, 'calculationValidation': 'PASS', 'inputRefs': ['quota'],
-                     'allocationEvidence': {'columns': {'memberColumns': {'fee': 'amount'}}}}
+                     'allocationEvidence': {'columns': columns}}
             op = {'id': 'sum_' + name, 'operator': 'SUM', 'select': {'inputRef': name, 'columnName': 'amount'}}
             tables.append(table)
             operations.append(op)
@@ -44,9 +46,11 @@ class PlanRevisionTests(PresentationCase):
         for used in (['first'], ['quota']):
             with self.subTest(used=used), self.assertRaisesRegex(AnalysisError, '全部分月方案表'):
                 record_revisions(base, replacement(used))
-        operations[0]['select']['columnName'] = 'rate'
-        with self.assertRaisesRegex(AnalysisError, '金额列'):
-            record_revisions(base, replacement(['first', 'second']))
+        for op in operations:
+            with self.subTest(table=op['select']['inputRef']), self.assertRaisesRegex(AnalysisError, '金额列'):
+                op['select']['columnName'] = 'rate'
+                record_revisions(base, replacement(['first', 'second']))
+            op['select']['columnName'] = 'amount'
 
     def test_unbound_monthly_subtotals_use_the_original_named_source_scene(self):
         from analysis_extension.plan_revisions import _unbound_monthly_sum
@@ -144,6 +148,12 @@ class PlanRevisionTests(PresentationCase):
         group_ref = group['inputRef']
         ops = [{'id': 'loss', 'operator': 'SUM', 'inputRefs': [group_ref]},
                {'id': 'stats', 'operator': 'DESCRIBE', 'inputRefs': [group_ref]}]
+        from analysis_extension.engine import frozen_group_operands
+        redundant = {**ops[0], 'select':{'inputRef':group_ref}}
+        self.assertEqual(frozen_group_operands(redundant,base['scope']), [group])
+        for selector in ({'inputRef':'other'}, {'inputRef':group_ref, 'dimensions':{'D':'subset'}}):
+            self.assertEqual(frozen_group_operands({**ops[0], 'select':selector}, base['scope']), [])
+        ops[0] = redundant
         task = {'taskId': 'loss', 'title': '所选来源值合计', 'kind':'COMPUTATION', 'operator':'SUM', 'refs':['loss']}
         built = await self.service.build(baseAnalysisRef=initial['analysisRef'], operations=ops,
                                          workPlan=[task], requestKey='group-operand-build')

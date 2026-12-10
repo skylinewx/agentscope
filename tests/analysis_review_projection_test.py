@@ -60,3 +60,65 @@ class ReviewProjectionTests(TestCase):
         projected = project_analysis_review(original)
         self.assertIn('diagnostic', [item['derivedId'] for item in projected['derived']])
         self.assertIn('old-run', [item['runRef'] for item in projected['pythonRuns']])
+
+    def test_selected_correction_keeps_frozen_inputs_and_excludes_replaced_result(self):
+        original = self.fixture()
+        original['derived'].extend([
+            {'derivedId': 'old_amount', 'operator': 'PYTHON', 'pythonRunRef': 'old',
+             'outputKind': 'SCALAR', 'value': '60', 'inputRefs': ['present']},
+            {'derivedId': 'recomputed', 'operator': 'PYTHON', 'pythonRunRef': 'new',
+             'outputKind': 'SCALAR', 'value': '30', 'inputRefs': ['present']}])
+        original['pythonRuns'].extend([
+            {'runRef': 'old', 'status': 'COMPLETED', 'inputRefs': ['present']},
+            {'runRef': 'new', 'status': 'COMPLETED', 'supersedesRunRefs': ['old'],
+             'inputRefs': ['present', 'old_amount'], 'inputRecords': [{'ref': 'old_amount', 'value': '60'}]}])
+        original['answerOutputRefs'] = ['recomputed', 'output_of_other_analysis']
+        result = project_analysis_review(original)
+        self.assertEqual(result['reviewTargets'], ['recomputed', 'shown'])
+        self.assertNotIn('old_amount', [v['derivedId'] for v in result['derived']])
+        self.assertEqual(result['pythonRuns'][-2:], original['pythonRuns'][-2:])
+        from analysis_extension.review_request import make_review_request
+        markdown = make_review_request(result).markdown
+        self.assertIn('已明确替代', markdown)
+        self.assertIn('60', markdown)
+        self.assertIn('30', markdown)
+
+        for reason in ('delivery', 'delivered_run', 'computed', 'failed', 'unverified_input'):
+            with self.subTest(reason=reason):
+                material = deepcopy(original)
+                if reason == 'delivery':
+                    material['documentBindings']['bindings'].append({'valueRef': 'old_amount'})
+                elif reason == 'delivered_run':
+                    material['claims'] = [{'pythonRunRef': 'old'}]
+                elif reason == 'computed':
+                    material['derived'][-1]['inputRefs'].append('old_amount')
+                elif reason == 'failed':
+                    material['pythonRuns'][-1]['status'] = 'FAILED'
+                else:
+                    material['pythonRuns'][-1]['inputRecords'] = []
+                retained = project_analysis_review(material)
+                self.assertIn('old_amount', [v['derivedId'] for v in retained['derived']])
+
+    def test_unbound_document_preserves_independent_results_after_a_replacement(self):
+        original = self.fixture()
+        original.pop('documentBindings')
+        original['derived'][-1].update(operator='PYTHON', pythonRunRef='old')
+        original['pythonRuns'].append({'runRef': 'old', 'status': 'COMPLETED'})
+        original['pythonRuns'][0].update(status='COMPLETED', supersedesRunRefs=['old'])
+        result = project_analysis_review(original)
+        self.assertEqual([v['derivedId'] for v in result['derived']], ['shown', 'middle', 'unused', 'failed'])
+        self.assertNotIn('reviewTargets', result)
+
+    def test_document_remembers_its_own_result_selection_for_later_reviews(self):
+        from analysis_extension.plan_revisions import delivery_calculation_status
+        from analysis_extension.query_result_evidence import report_answer_outputs
+        values = [{'derivedId': 'd1', 'pythonRunRef': 'p1', 'calculationValidation': 'PASS'},
+                  {'derivedId': 'd2', 'pythonRunRef': 'p2', 'calculationValidation': 'BLOCKED'}]
+        artifact = {'freeDocument': {'valueRefs': []}, 'derivedValues': values}
+        selected = [{'pythonRunRef': 'p1', 'outputRefs': ['d1', 'd2', 'other', 'd1']}]
+        self.assertEqual(report_answer_outputs(artifact, selected), ['d1'])
+        artifact['freeDocument']['answerOutputRefs'] = ['d1']
+        self.assertEqual(report_answer_outputs(artifact, []), ['d1'])
+        self.assertEqual(delivery_calculation_status(artifact), 'PASS')
+        artifact['freeDocument']['answerOutputRefs'] = ['d2']
+        self.assertEqual(delivery_calculation_status(artifact), 'BLOCKED')

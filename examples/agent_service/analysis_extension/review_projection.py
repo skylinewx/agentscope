@@ -16,24 +16,27 @@ def project_analysis_review(material):
     derived = {item['derivedId']: item for item in material.get('derived', [])}
     runs = {item['runRef']: item for item in material.get('pythonRuns', []) if item.get('runRef')}
     known = set(derived) | set(runs)
-    roots = _references({key: material.get(key) for key in ('documentBindings', 'claims', 'completion')}, known)
-    if not roots:
-        # 无结构化交付引用时，不能凭文字、金额相似或最近执行顺序猜测材料范围。
+    roots = _references({key: material.get(key) for key in (
+        'documentBindings', 'claims', 'completion', 'answerOutputRefs', 'reviewTargets')}, known)
+    superseded = {ref for run in runs.values() if run.get('status') == 'COMPLETED'
+                  for ref in run.get('supersedesRunRefs', []) if ref in runs}
+    if not roots and not superseded:
         return material
     # Preserve the difference between a delivered result and execution context.
     # An old exploratory mistake is only blocking if it affects the selected
     # result. The reviewer still gets the full conservative dependency chain.
-    material = {**material, 'reviewTargets': sorted(roots)}
+    if roots:
+        material = {**material, 'reviewTargets': sorted(roots)}
     required = set(roots)
-    superseded = {ref for run in runs.values() if run.get('status') == 'COMPLETED'
-                  for ref in run.get('supersedesRunRefs', [])}
+    required.update(ref for ref, item in derived.items() if item.get('pythonRunRef') in roots)
     # 正文可能直接提及标量；错误、空值及诊断也不能因未展示而隐藏。
     for reference, item in derived.items():
         if item.get('operator') == 'PYTHON' and item.get('pythonRunRef') in superseded:
             continue  # Explicit replacement; delivery roots/dependencies still win.
-        if item.get('outputKind') != 'TABLE' or item.get('executionStatus') != 'COMPLETED' or item.get('diagnostics'):
+        if not roots or item.get('outputKind') != 'TABLE' or item.get('executionStatus') != 'COMPLETED' or item.get('diagnostics'):
             required.add(reference)
-    required.update(reference for reference, run in runs.items() if reference not in superseded and run.get('status') not in (None, 'COMPLETED'))
+    required.update(ref for ref, run in runs.items() if ref not in superseded
+                    and (not roots or run.get('status') not in (None, 'COMPLETED')))
     pending = list(required)
     while pending:
         reference = pending.pop()
@@ -42,7 +45,19 @@ def project_analysis_review(material):
         # identities establish execution dependencies, not incidental IDs in
         # an unused table, old purpose text or a replacement change ledger.
         fields = ('inputRefs', 'sourceFactIds', 'pythonRunRef') if reference in derived else ('inputRefs',)
-        dependencies = _references({key: record.get(key) for key in fields}, known) - required
+        dependencies = _references({key: record.get(key) for key in fields}, known)
+        if reference in runs and record.get('status') == 'COMPLETED' and record.get('supersedesRunRefs'):
+            # A correction can receive the former outputs in its frozen input set. Keep that
+            # input and its producer available for code review. Only a declared output-level
+            # dependency or a delivery reference makes the old output a result to review itself.
+            replaced = set(record['supersedesRunRefs'])
+            for row in record.get('inputRecords', []):
+                prev = row.get('ref')
+                producer = derived.get(prev, {}).get('pythonRunRef')
+                if prev in dependencies and producer in replaced and producer in runs:
+                    dependencies.remove(prev)
+                    dependencies.add(producer)
+        dependencies -= required
         required.update(dependencies)
         pending.extend(dependencies)
     kept_derived = [item for item in material.get('derived', []) if item['derivedId'] in required]
@@ -54,12 +69,14 @@ def project_analysis_review(material):
     result['reviewProjection'] = {
         'basis': 'DELIVERY_REFERENCES_AND_TRANSITIVE_INPUTS',
         'retainedFactCount': len(material.get('facts', [])),
-        'omittedExploratoryTableCount': len(derived) - len(kept_derived),
+        'omittedExploratoryTableCount': sum(item.get('outputKind') == 'TABLE' and ref not in required
+                                            for ref, item in derived.items()),
+        'omittedDerivedCount': len(derived) - len(kept_derived),
         'omittedPythonRunCount': len(material.get('pythonRuns', [])) - len(kept_runs),
         'allSelectedFactsPreserved': True,
         'supersededRuns': [{'runRef': ref, 'supersededBy': [run['runRef'] for run in runs.values()
                            if ref in run.get('supersedesRunRefs', []) and run.get('status') == 'COMPLETED']}
                           for ref in superseded if ref not in required],
-        'meaning': '完整主体事实、范围、空值、诊断和实际执行输入仍保留；仅未被交付或计算引用的探索表格不进入本次核对，原产物未删除。',
+        'meaning': '已保留来源事实、原始执行输入及交付所依赖的计算。未选用的探索表格和已明确更正的旧结果保存在原始分析记录中。',
     }
     return result

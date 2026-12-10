@@ -65,6 +65,7 @@ async def prepare_input_set(service, *, analysisRef=None, captureRefs=None, sele
     from .grid_files import resolve_input
     from .input_state import snapshot, require_unchanged, validate_analysis
     expected = snapshot(service)
+    built = {}
     component_summary = None
     component_selections = []
     if componentInputs is not None:
@@ -117,6 +118,12 @@ async def prepare_input_set(service, *, analysisRef=None, captureRefs=None, sele
         plans = component_history_plans(service, artifact, window, result['inputSetRef'])
         if plans:
             result['monthlyPlanOptions'] = plans
+    if not component_summary and not files:
+        # Dependency reads performed by build belong to the same selected source.
+        # Expose their references without silently adding them to this frozen set.
+        for key in ('allocationInputs', 'allocationSourceIssue'):
+            if key in built:
+                result[key] = built[key]
     if component_summary:
         result['componentCoverage'] = component_summary
     return result

@@ -41,6 +41,21 @@ class DimensionScopeTests(TestCase):
                 self.assertEqual(len(records), 2)
                 self.assertTrue(all(v['ambiguousScope'] for v in records))
 
+        for candidate_catalog, same in [
+                (['connection', 'application', 'snapshot', 'schema'], True),
+                (['connection', 'application', 'republished', 'schema'], False),
+                (['different', 'application', 'snapshot', 'schema'], False)]:
+            trial = deepcopy(state)
+            previous = trial['dimensionScopeCaptures']['one'][0]
+            current = trial['dimensionScopeCaptures']['two'][0]
+            previous['memberCatalog'] = ['connection', 'application', 'snapshot', 'schema']
+            current['memberCatalog'] = candidate_catalog
+            current['confirmedSource']['querySessionId'] = 'independent-read'
+            with self.subTest(catalog=candidate_catalog):
+                selected = snapshot(trial, ['one', 'two'])
+                self.assertEqual(len(selected), 1 if same else 2)
+                self.assertEqual(any(row.get('ambiguousScope') for row in selected), not same)
+
     def test_same_expense_from_a_resolved_term_and_a_condition_remains_usable_on_followup(self):
         draft = {'id': 'expense', 'dimensionHint': '费用', 'sourceText': '线路费',
                  'selector': {'type': 'VALUES', 'members': ['线路费']}, 'targetIds': []}
@@ -182,6 +197,34 @@ class DimensionScopeTests(TestCase):
         missing['question']='继续查这两项'
         with self.assertRaises(AnalysisError):
             inherit(turn,missing)
+
+    def test_named_batch_targets_bind_only_their_own_confirmed_member(self):
+        def confirmed(scope_id, label, code, dimension='FEE'):
+            return {'conditionId': scope_id, 'ambiguousScope': True, 'appliesToAllTargets': False,
+                    'draft': {'id': scope_id, 'dimensionHint': dimension, 'sourceText': label,
+                              'selector': {'type': 'VALUES', 'members': [label]}},
+                    'bindings': [{'dimCode': dimension, 'valueDomain': dimension + '_members',
+                                  'condition': {'dimCode': dimension, 'values': [code]}}],
+                    'confirmedSource': {'scopeId': scope_id, 'executionId': 'fees', 'contextId': 'ctx',
+                                        'querySessionId': 'session'}}
+        line = confirmed('s1', '线路费', 'line')
+        data = confirmed('s2', '流量费', 'data')
+        def query(records, labels=('线路费', '流量费'), question='分别查线路费和流量费'):
+            turn = SimpleNamespace(state={'inheritedDimensionScopes': deepcopy(records),
+                                         'followupContext': {'mode': 'CONTINUE', 'contextRefs': ['selected']}})
+            targets = [{'id': f't{i}', 'businessPhrases': [{'text': name}]} for i, name in enumerate(labels)]
+            return inherit(turn, {'question': question, 'intentDraft': {'targets': targets}})['intentDraft']['dimensionScopes']
+        scopes = query([line, data], ('流量费', '线路费', '流量费'))
+        self.assertEqual({scope['confirmedSource']['scopeId']: scope['targetIds'] for scope in scopes},
+                         {'s1': ['t1'], 's2': ['t0', 't2']})
+        for records in ([line, data, confirmed('s3', '线路费', 'another')],
+                        [line, data, confirmed('s4', '线路费', 'line', 'PRODUCT')],
+                        [line, {**data, 'confirmedSource': {}}],
+                        [line, {**data, 'bindings': []}]):
+            with self.subTest(records=records), self.assertRaises(AnalysisError):
+                query(records)
+        with self.assertRaises(AnalysisError):
+            query([line, data], question='这两项再查一次')
 
     def test_replacing_a_metric_with_its_bound_scenario_in_the_label_keeps_the_cohort_and_scenario(self):
         from analysis_extension.dimension_scopes import condition_history, retained_scopes

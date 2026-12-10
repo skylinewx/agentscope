@@ -2,10 +2,15 @@
 import re
 from collections import defaultdict
 
-from .allocation_evidence import annual_scope, history_coordinate, requested_allocation_history, requested_allocation_places
+from .allocation_evidence import annual_scope, plan_for_reference, reference_scene, same_reference_window, scene_at, history_coordinate, matches_scenario, requested_allocation_history, requested_allocation_places
 from .input_state import require_unchanged, snapshot
 from .models import AnalysisError, digest
 from .query_contract import model_arguments
+
+
+def legacy_scene_spec(window):
+    # Structured plans bind a separate scenario on every reference month.
+    return {} if 'periodScenarios' in window else {'historyScenario': 'ACTUAL'}
 
 
 def source_selections(rows, dimension):
@@ -30,13 +35,13 @@ def source_selections(rows, dimension):
     return list(groups.values())
 
 
-def _matched_periods(rows, quotas, dimension, periods, scene):
-    wanted = {r['dimensions'][dimension]: history_coordinate(r) for r in quotas}
+def _matched_periods(rows, quotas, dimension, periods, scene, history_dims=None):
+    wanted = {r['dimensions'][dimension]: history_coordinate(r, history_dims) for r in quotas}
     matched = defaultdict(dict)
     for row in rows:
         dims = row.get('dimensions') or {}
         member, period = dims.get(dimension), dims.get('DATATIME')
-        if (member not in wanted or period not in periods or dims.get('MD_SCENE') != scene
+        if (member not in wanted or period not in periods or not matches_scenario(row, scene_at(scene, period))
                 or history_coordinate(row) != wanted[member]):
             continue
         if row.get('valueState') not in ('PRESENT', 'NO_VALUE', 'NO_DATA', 'NULL'):
@@ -47,8 +52,8 @@ def _matched_periods(rows, quotas, dimension, periods, scene):
     return matched
 
 
-def current_actuals(rows, quotas, dimension, periods, scene):
-    matched = _matched_periods(rows, quotas, dimension, periods, scene)
+def current_actuals(rows, quotas, dimension, periods, scene, history_dims=None):
+    matched = _matched_periods(rows, quotas, dimension, periods, scene, history_dims)
     expected = len({r['dimensions'][dimension] for r in quotas}) * len(periods)
     if len(matched) != expected or any(len(v) != 1 for v in matched.values()):
         raise AnalysisError('ALLOCATION_SOURCE_COVERAGE', '取数回执尚未唯一覆盖各分项和所选时期。',
@@ -65,13 +70,14 @@ def named_operand_selections(service, captures, scope):
     window = state.get('allocationHistory') or {}
     names = set(window.get('requestedMembers') or ())
     dim = scope.get('memberDimension')
-    if (not dim or not names or not window.get('quotaYear') or not window.get('periods')
-            or window.get('requiredMethod') != 'HISTORY_SHARE' or len(captures) != 2
+    if (not dim or not names or not window.get('quotaYear') or 'periods' not in window
+            or not captures
             or any(scope.get(k) for k in ('members','referenceMembers','excludedMembers'))):
         return None
     annual_period = window['quotaYear'] + 'N0001'
     periods = set(window['periods'])
-    quotas, actuals, shapes = [], [], set()
+    quotas, actuals, support, shapes = [], [], [], set()
+    balance_periods = {code[:4] + "N0001" for code in window.get("forecastBalancePeriods", {})}
     for cap in captures.values():
         if service.sources.for_capture(cap).adapter_id != 'budget-v2':
             return None
@@ -99,10 +105,12 @@ def named_operand_selections(service, captures, scope):
             code = dims.get(dim)
             if not code or not ({code, annual_member_names([row], dim).get(code)} & names):
                 continue
-            if dims.get('DATATIME') == annual_period and dims.get('MD_SCENE') == 'BUDGET':
+            if dims.get('DATATIME') == annual_period and matches_scenario(row, window.get('annualScenario', 'BUDGET')):
                 quotas.append(row)
-            elif dims.get('DATATIME') in periods and dims.get('MD_SCENE') == 'ACTUAL':
+            elif dims.get('DATATIME') in periods and matches_scenario(row, scene_at(reference_scene(window), dims.get('DATATIME'))):
                 actuals.append(row)
+            elif dims.get('DATATIME') in balance_periods and matches_scenario(row, 'FORECAST'):
+                support.append(row)
             else:
                 continue
             binding, measure, fixed = history_coordinate(row)
@@ -117,11 +125,13 @@ def named_operand_selections(service, captures, scope):
             or names - set(labels) - set(labels.values()) or any(v.get('valueState') != 'PRESENT' for v in quotas)):
         return None
     try:
-        covered = current_actuals(actuals, quotas, dim, window['periods'], 'ACTUAL')
+        covered = current_actuals(actuals, quotas, dim, window['periods'], reference_scene(window), window.get('historyDimensions'))
     except AnalysisError:
         return None
     selected = []
-    for rows, role in ((quotas, 'PRIMARY'), (covered, 'REFERENCE')):
+    for rows, role in ((quotas, 'PRIMARY'), ([*covered, *support], 'REFERENCE')):
+        if not rows and role == 'REFERENCE' and not periods:
+            continue
         parts = source_selections(rows, dim)
         if not parts:
             return None
@@ -134,11 +144,11 @@ def history_plan_recovery(service, artifact, window):
     """Offer a runnable plan for an explicitly selected fee with fully observed historical months."""
     state = service.turn.state
     name = (state.get('queryIntent') or {}).get('metric')
-    if not name or window.get('componentQuotas') or window.get('requiredMethod') != 'HISTORY_SHARE' or not window.get('quotaYear'):
+    if not name or window.get('componentQuotas') or not (window.get('plans') or window.get('requiredMethod') == 'HISTORY_SHARE') or not window.get('quotaYear'):
         return None
     rows = artifact.get('facts', ())
     quotas = [r for r in rows if r.get('valueState') == 'PRESENT'
-              and (r.get('dimensions') or {}).get('MD_SCENE') == 'BUDGET'
+              and matches_scenario(r, window.get('annualScenario', 'BUDGET'))
               and (r['dimensions'].get('DATATIME') or '')[:5] == window['quotaYear'] + 'N']
     if len(quotas) != 1 or (window.get('requestedMembers') and set(window['requestedMembers']) != {name}):
         return None
@@ -151,11 +161,11 @@ def history_plan_recovery(service, artifact, window):
     from .allocation_evidence import allocation_places
     from .monthly_plan import compile_plan
     from .python_analysis import input_record
-    spec = {'method':'HISTORY_SHARE', 'annualPeriod':quota['dimensions']['DATATIME'], 'annualScenario':'BUDGET',
-            'memberDimension':dimension, 'members':[quota['dimensions'][dimension]], 'historyScenario':'ACTUAL',
+    spec = {**suggested_method(window), 'annualPeriod':quota['dimensions']['DATATIME'], 'annualScenario':window.get('annualScenario', 'BUDGET'),
+            'memberDimension':dimension, 'members':[quota['dimensions'][dimension]], **legacy_scene_spec(window),
             'places':allocation_places(quotas, window, requested_allocation_places(state.get('request','')))}
     try:
-        observed = current_actuals(rows, quotas, dimension, window['periods'], 'ACTUAL')
+        observed = current_actuals(rows, quotas, dimension, window['periods'], reference_scene(window), window.get('historyDimensions'))
         compile_plan(spec, window, [input_record(r['factId'], r) for r in [quota, *observed]])
     except AnalysisError:
         return None
@@ -163,7 +173,14 @@ def history_plan_recovery(service, artifact, window):
     inputs = freeze_input_set(service, artifact, examples=0)
     return {'tool':'AnalysisPython','inputSetRef':inputs['inputSetRef'],'monthlyPlan':spec,
             'requestKey':'monthly-plan-'+digest([inputs['inputSetRef'],spec])[:20],
-            'purpose':'按所选历史实际与年度预算编制逐月建议','answerOutputs':['monthly_plan']}
+            'purpose':'按所选历史数据与年度预算编制逐月建议','answerOutputs':['monthly_plan']}
+
+
+def suggested_method(window):
+    plans = window.get('plans') or []
+    if len(plans) == 1:
+        return {'method': plans[0]['method'], 'planId': plans[0]['id']}
+    return {'method': window.get('requiredMethod') or 'GUIDED'}
 
 
 def component_history_plans(service, artifact, window, input_set_ref=None):
@@ -171,12 +188,12 @@ def component_history_plans(service, artifact, window, input_set_ref=None):
     from .allocation_evidence import allocation_places, annual_member_names
     from .monthly_plan import compile_plan, selected_quotas
     from .python_analysis import input_record
-    if (not window or window.get('requiredMethod') != 'HISTORY_SHARE' or not window.get('quotaYear')
+    if (not window or not (window.get('plans') or window.get('requiredMethod') == 'HISTORY_SHARE') or not window.get('quotaYear')
             or any(r.get('allocationEvidence') for r in artifact.get('derivedValues', ()))):
         return []
     known = {r['factId']: r for r in artifact.get('facts', ())}
     annual = [r for r in known.values() if r.get('valueState') == 'PRESENT'
-              and (r.get('dimensions') or {}).get('MD_SCENE') == 'BUDGET'
+              and matches_scenario(r, window.get('annualScenario', 'BUDGET'))
               and (r['dimensions'].get('DATATIME') or '').startswith(window['quotaYear'] + 'N')]
     if not annual:
         return []
@@ -224,8 +241,8 @@ def component_history_plans(service, artifact, window, input_set_ref=None):
                     tuple(sorted((k,v) for k,v in dims.items() if k != dimension)), row['dimensions']['DATATIME'])
         if len({identity(r) for r in chosen}) != 1:
             continue
-        spec = {'method':'HISTORY_SHARE', 'annualPeriod':chosen[0]['dimensions']['DATATIME'],
-                'annualScenario':'BUDGET', 'memberDimension':dimension, 'members':members, 'historyScenario':'ACTUAL'}
+        spec = {**suggested_method(window), 'annualPeriod':chosen[0]['dimensions']['DATATIME'],
+                'annualScenario':window.get('annualScenario', 'BUDGET'), 'memberDimension':dimension, 'members':members, **legacy_scene_spec(window)}
         try:
             _, quotas = selected_quotas(spec, records)
             spec['places'] = allocation_places(quotas.values(), window, requested_allocation_places(service.turn.state.get('request','')))
@@ -239,12 +256,12 @@ def component_history_plans(service, artifact, window, input_set_ref=None):
         if not input_set_ref:
             from .prepared_inputs import freeze_input_set
             input_set_ref = freeze_input_set(service, artifact, examples=0)['inputSetRef']
-        key = digest([input_set_ref,dimension,sorted(members),window['periods']])
+        key = digest([input_set_ref,dimension,sorted(members),window['periods'],reference_scene(window)])
         if key in offered:
             continue
         offered[key] = {'sourceParent':parent,'members':{m:names[m] for m in members},'historyStatus':status,
                         'calculation':{'tool':'AnalysisPython','inputSetRef':input_set_ref,'monthlyPlan':spec,
-                            'purpose':'按各分项自己的历史实际编制逐月建议','requestKey':'monthly-plan-'+key[:20],
+                            'purpose':'按各分项自己的历史数据编制逐月建议','requestKey':'monthly-plan-'+key[:20],
                             'answerOutputs':['monthly_plan']}}
     return list(offered.values())
 
@@ -254,13 +271,14 @@ def publication_plan_guidance(service, artifact, window):
     choices = component_history_plans(service, artifact, window)
     if choices:
         return {'requiredInput':'MONTHLY_PLAN', 'monthlyPlanOptions':choices,
-                'next':'已核对列示分项的年度额度。依本轮范围选择对应 calculation。有待取的历史月份时，工具会按原坐标准备实际回执并返回采用步骤。'}
+                'next':'已核对列示分项的年度额度。依本轮范围选择对应 calculation。有待取的历史月份时，工具会按原坐标和指定情景准备回执并返回采用步骤。'}
     if recovery := history_plan_recovery(service, artifact, window):
         return {'requiredInput':'MONTHLY_PLAN', 'requiresSourceQuery':False, 'recovery':recovery,
                 'next':'年度额度和历史各月均有回执。按所选历史编制；历史全零或为空时可给出建议并交代依据。'}
     for ready in service.turn.state.get('allocationRevisionSources', {}).values():
         if (artifact.get('analysisRef') and ready.get('originAnalysisRef') == artifact['analysisRef']
-                and ready.get('monthlyPlan') and ready['historyPeriod'] == window.get('quote')):
+                and ready.get('monthlyPlan') and ready['historyPeriod'] == window.get('quote')
+                and ready.get('periodScenarios', {}) == window.get('periodScenarios', {})):
             return {'requiredInput':'MONTHLY_PLAN','requiresSourceQuery':False,'allocationInputs':ready,
                     'next':'目标年度额度及历史月份已从预算服务取得。使用 AnalysisTask.declare 采用所列 subjectSources，'
                            '再以返回的 inputSetRef 和 monthlyPlan 编制。'}
@@ -271,7 +289,7 @@ def publication_plan_guidance(service, artifact, window):
 
 
 def member_draft(names, quote, scenario, org):
-    targets = [{'id': f'item{i}', 'businessPhrases': [{'text': name, 'sourceText': name}], 'periodText': quote}
+    targets = [{'id': f'item{i}', 'businessPhrases': [{'text': name, 'sourceText': name}], **({'periodText': quote} if quote else {})}
                for i, name in enumerate(names, 1)]
     draft = {'targets': targets, 'sharedConditions': [{'text': scenario, 'sourceText': scenario}]}
     if org:
@@ -323,38 +341,75 @@ def allocation_query_intent(state):
 
 
 def named_plan_requests(question, window, intent):
-    """Offer named operands, or the annual parent cell that defines unnamed components."""
+    """Build the quota and dated actual reads for the chosen metric or its requested members."""
     names, year = window.get('requestedMembers'), window.get('quotaYear')
     parent = allocation_parent(window, intent)
-    if not year or (names and not all(name in question for name in names)):
+    structured = 'referencePeriods' in window
+    if not year or (not structured and names and not all(name in question for name in names)):
         return []
-    if not names and not (window.get('componentQuotas') and parent and parent in question):
-        return []
+    if not names:
+        if not parent or (not structured and parent not in question):
+            return []
+        if not window.get('componentQuotas'):
+            if not window.get('plans'):
+                return []
+            # A plan for one named amount keeps that same member on both operands.
+            names = [parent]
     year_text = re.search(r'(?<!\d)' + re.escape(year) + r'\s*年', question)
-    if not year_text or window['quote'] not in question:
+    if (not structured and not year_text) or not (window.get('plans') or window['quote'] in question):
         return []
     forms = set(re.findall(r'《([^《》]+)》', question))
     form = (intent.get('form') or '').strip('《》') or (forms.pop() if len(forms) == 1 else None)
     org = intent.get('population')
-    org = org if org and org in question else None
-    common = {'formNames': [form]} if form and form in question else {}
+    org = org if org and (structured or org in question) else None
+    common = {'formNames': [form]} if form and (structured or form in question) else {}
+    from .dimension_scopes import scenario_name
+    from .query_comparison import _calendar_caption
+    quota_caption = year_text[0] if year_text else None
+    def scene_label(value):
+        caption = scenario_name(value)
+        return caption if caption in question and value not in question else value
+
+    quota_scene = scene_label(window.get('annualScenario', '预算'))
     annual = {'kind': 'PERIOD', 'start': {'type': 'YEAR', 'year': int(year)}}
     if not names:
         return [model_arguments({'contractVersion': '2.0', 'scope': {**common, 'periodRequest': annual},
-                                 'groupBy': [], 'intentDraft': member_draft([parent], year_text[0], '预算', org)})]
+                                 'groupBy': [], 'intentDraft': member_draft([parent], quota_caption, quota_scene, org)})]
     # A separately declared parent is useful for reconciliation and may occur in the
     # native vocabulary. Keep it out of the requested members used for allocation.
     if parent and parent in question and parent not in names:
         names = [parent, *names]
-    start, end = window['periods'][0], window['periods'][-1]
     def month(code):
         return {'type': 'MONTH', 'year': int(code[:4]), 'period': int(code[5:])}
+    periods = window['periods']
+    scenes = reference_scene(window, '实际')
+    groups = []
+    for p in periods:
+        if (not groups or groups[-1][-1][:4] != p[:4] or int(groups[-1][-1][5:])+1 != int(p[5:])
+                or scene_at(scenes, groups[-1][-1]) != scene_at(scenes, p)):
+            groups.append([])
+        groups[-1].append(p)
+    reads = [(quota_caption, quota_scene, annual)]
+    for slots in groups:
+        start, end = month(slots[0]), month(slots[-1])
+        label = window['quote'] if len(groups) == 1 else f"{start['year']}年"
+        if structured:
+            # A shared quote such as two elided years is not an individual period address.
+            label = next((s.get('periodText') for s in window['referencePeriods']
+                          if s.get('periodText') and s['periodRequest'] == {'kind':'RANGE','start':start,'end':end}
+                          and sum(other.get('periodText') == s['periodText'] for other in window['referencePeriods']) == 1), None)
+        scene = scene_label(scene_at(scenes, slots[0]))
+        reads.append((_calendar_caption(label, scene, question), scene, {'kind': 'RANGE', 'start': start, 'end': end}))
+    from .budget_period_selection import source_period_text
+    balance_years = {code[:4] for code in window.get('forecastBalancePeriods', {})}
+    for y in sorted(balance_years):
+        calendar = {'kind':'PERIOD', 'start':{'type':'YEAR', 'year':int(y)}}
+        reads.append((source_period_text(y + '年', question), scene_label('FORECAST'), calendar))
     return [model_arguments({'contractVersion': '2.0', 'scope': {**common, 'periodRequest': period},
              'intentDraft': member_draft(names, quote, scene, org),
              **({'groupBy':[]} if period['kind'] == 'PERIOD' else {})})
-            for quote, scene, period in (
-                (year_text[0], '预算', annual),
-                (window['quote'], '实际', {'kind': 'RANGE', 'start': month(start), 'end': month(end)}))]
+            for quote, scene, period in reads]
+
 
 
 def _member_request(quotas, names, quote, periods, scenario, intent=None):
@@ -393,17 +448,18 @@ def history_request(quotas, names, window, intent=None):
     def month(code):
         return {'type': 'MONTH', 'year': int(code[:4]), 'period': int(code[5:])}
     periods = {'kind': 'RANGE', 'start': month(window['periods'][0]), 'end': month(window['periods'][-1])}
-    return _member_request(quotas, names, window['quote'], periods, '实际数', intent)
+    scene = scene_at(reference_scene(window, '实际数'), window['periods'][0])
+    return _member_request(quotas, names, window['quote'], periods, scene, intent)
 
 
 def historical_component_basis(artifact, window, intent):
     """Locate direct members on the requested historical form, retaining their dated source rows."""
-    return _component_basis(artifact, window, intent, window.get('periods', ()), 'ACTUAL')
+    return _component_basis(artifact, window, intent, window.get('periods', ()), reference_scene(window))
 
 
 def _component_basis(artifact, window, intent, periods, scene):
     from .allocation_evidence import annual_member_names
-    if not window.get('quotaYear') or not window.get('periods') or not (intent or {}).get('metric'):
+    if not window.get('quotaYear') or not periods or not (intent or {}).get('metric'):
         return
     facts = {r['factId']: r for r in artifact.get('facts', ())}
     member_groups = {}
@@ -413,7 +469,7 @@ def _component_basis(artifact, window, intent, periods, scene):
         if not root or trace.get('structureComplete') is not True:
             continue
         dims = root.get('dimensions') or {}
-        if dims.get('DATATIME') not in periods or dims.get('MD_SCENE') != scene:
+        if dims.get('DATATIME') not in periods or not matches_scenario(root, scene_at(scene, dims.get("DATATIME"))):
             continue
         node = next((n for n in trace.get('nodes', ()) if n.get('factRef') == root['factId']), {})
         children = [facts.get(edge.get('factRef')) for edge in node.get('dependencies', ())]
@@ -438,7 +494,7 @@ def _component_basis(artifact, window, intent, periods, scene):
             children = [r for r in children if r['dimensions'][axis] in names]
         year = int(window['quotaYear'])
         draft = _member_request([root,*children], list(names.values()), f'{year}年',
-                                {'kind':'PERIOD','start':{'type':'YEAR','year':year}}, '预算数', intent)
+                                {'kind':'PERIOD','start':{'type':'YEAR','year':year}}, window.get('annualScenario', '预算数'), intent)
         if not draft:
             continue
         context, query = draft
@@ -459,7 +515,7 @@ def component_quota_window(artifact, window, intent=None):
         return window
     intent = intent or (artifact.get('computationIntent') or {}).get('queryIntent')
     # The target year's own composition takes precedence if its members changed.
-    annual = _component_basis(artifact, window, intent, [window['quotaYear'] + 'N0001'], 'BUDGET')
+    annual = _component_basis(artifact, window, intent, [window['quotaYear'] + 'N0001'], window.get('annualScenario', 'BUDGET'))
     basis = annual or historical_component_basis(artifact, window, intent)
     if basis:
         return {**window, 'requestedMembers': list(basis['names'].values())}
@@ -471,7 +527,7 @@ def annual_component_request(artifact, window, intent=None):
     from .allocation_evidence import annual_member_names
     known = {f['factId']: f for f in artifact.get('facts', [])}
     annual = [f for f in known.values() if ((f.get('dimensions') or {}).get('DATATIME') or '')[4:5] == 'N'
-              and f['dimensions'].get('MD_SCENE') == 'BUDGET' and f.get('valueState') == 'PRESENT']
+              and matches_scenario(f, window.get('annualScenario', 'BUDGET')) and f.get('valueState') == 'PRESENT']
     annual_periods = {f['dimensions']['DATATIME'] for f in annual}
     quota_year = window.get('quotaYear')
     if basis := historical_component_basis(artifact, window, intent):
@@ -479,7 +535,7 @@ def annual_component_request(artifact, window, intent=None):
     if window.get('requestedMembers') and (quota_year or len(annual_periods) == 1):
         year = int(quota_year or next(iter(annual_periods))[:4])
         period = {'kind': 'PERIOD', 'start': {'type': 'YEAR', 'year': year}}
-        request = _member_request(annual, window['requestedMembers'], f'{year}年', period, '预算数', intent)
+        request = _member_request(annual, window['requestedMembers'], f'{year}年', period, window.get('annualScenario', '预算数'), intent)
         if request:
             return request[1]
     for value in artifact.get('derivedValues', []):
@@ -504,18 +560,20 @@ def annual_component_request(artifact, window, intent=None):
             continue
         year = int(quota_year or matched[0]['dimensions']['DATATIME'][:4])
         specified = {'kind': 'PERIOD', 'start': {'type': 'YEAR', 'year': year}}
-        result = _member_request(matched, list(names.values()), f'{year}年', specified, '预算数', intent)
+        result = _member_request(matched, list(names.values()), f'{year}年', specified, window.get('annualScenario', '预算数'), intent)
         if result:
             return result[1]
 
 
-def _quota_parent_locator(facts, metric, year):
+def _quota_parent_locator(facts, metric, year, scene='BUDGET'):
     """Monthly receipts can locate the annual cell, but only the annual receipt supplies its value."""
     from .budget_dimensions import SYSTEM_DIMENSIONS
+    from .period_trends import period_code
     annual_period = year + 'N0001'
-    periods = {annual_period, *(f'{year}Y{month:04}' for month in range(1, 13))}
-    rows = [r for r in facts if (r.get('dimensions') or {}).get('MD_SCENE') == 'BUDGET'
-            and r['dimensions'].get('DATATIME') in periods
+    def in_budget_year(period):
+        return period == annual_period or isinstance(period, str) and period.startswith(year + 'Y') and period_code(period) == period
+    rows = [r for r in facts if (r.get('dimensions') or {}).get('MD_SCENE') == scene
+            and in_budget_year(r['dimensions'].get('DATATIME'))
             and r.get('valueState') in ('PRESENT', 'NO_DATA', 'NO_VALUE', 'NULL')
             and any(name == metric and axis not in SYSTEM_DIMENSIONS for axis, name in (r.get('dimensionNames') or {}).items())]
     annual = [r for r in rows if r['dimensions']['DATATIME'] == annual_period]
@@ -537,16 +595,16 @@ async def current_quota_inputs(service, artifact, window):
     metric, year = intent.get('metric'), window.get('quotaYear')
     if not metric or not year or not window.get('componentQuotas'):
         return
-    parent = _quota_parent_locator(artifact.get('facts', ()), metric, year)
+    parent = _quota_parent_locator(artifact.get('facts', ()), metric, year, window.get('annualScenario', 'BUDGET'))
     if not parent:
         return
     annual_dimensions = {**parent['dimensions'], 'DATATIME': year+'N0001'}
     draft = _member_request([parent], [metric], year+'年', {'kind':'PERIOD','start':{'type':'YEAR','year':int(year)}},
-                            '预算数', intent)
+                            window.get('annualScenario', '预算数'), intent)
     refs = parent.get('captureRefs') or [parent.get('captureRef')]
     if not draft or not refs[0]:
         return
-    key = digest([refs[0], parent['factId'], window['periods'], intent])
+    key = digest([refs[0], parent['factId'], window['periods'], reference_scene(window), intent])
     known = state.setdefault('quotaFormInputs', {})
     if key in known:
         return known[key]
@@ -575,7 +633,7 @@ async def current_quota_inputs(service, artifact, window):
             continue
         trace = trace_formula(cells, roots[0]['factId'])
         shaped = {'facts':cells, 'derivedValues':[{'formulaTrace':trace}]}
-        basis = _component_basis(shaped, window, intent, [year+'N0001'], 'BUDGET')
+        basis = _component_basis(shaped, window, intent, [year+'N0001'], window.get('annualScenario', 'BUDGET'))
         if basis:
             groups.append(basis)
     if len(groups) != 1:
@@ -587,8 +645,8 @@ async def current_quota_inputs(service, artifact, window):
     names = annual_member_names(children, dim)
     ready = await actual_inputs(service, children, names, window, dim, 'ACTUAL')
     if ready:
-        spec = {'method':'HISTORY_SHARE', 'annualPeriod':year+'N0001','annualScenario':'BUDGET',
-                'memberDimension':dim,'members':list(names),'historyScenario':'ACTUAL',
+        spec = {**suggested_method(window), 'annualPeriod':year+'N0001','annualScenario':window.get('annualScenario', 'BUDGET'),
+                'memberDimension':dim,'members':list(names),**legacy_scene_spec(window),
                 'places':allocation_places(children,window,requested_allocation_places(state.get('request','')))}
         known[key] = {**ready, 'monthlyPlan':spec}
         return known[key]
@@ -599,7 +657,7 @@ async def offer_annual_inputs(service, artifact, window):
     from . import source_views
     from .allocation_evidence import allocation_places
     turn = service.turn
-    if (not turn or not window or not service.allocation_reader or window.get('requiredMethod') != 'HISTORY_SHARE'
+    if (not turn or not window or not service.allocation_reader or not (window.get('plans') or window.get('requiredMethod') == 'HISTORY_SHARE')
             or turn.state.get('adoptedReportRef') or turn.state.get('allocationBaselines')
             or any(turn.state.get('executionPolicy', {}).get(k) is False for k in ('sourceQueries','computations'))
             or any(v.get('allocationEvidence') for v in artifact.get('derivedValues', ()))):
@@ -608,7 +666,7 @@ async def offer_annual_inputs(service, artifact, window):
     if not basis:
         return await current_quota_inputs(service, artifact, window)
     axis, children, names = basis['axis'], basis['children'], basis['names']
-    history = current_actuals(basis['observations'].values(), children, axis, window['periods'], 'ACTUAL')
+    history = current_actuals(basis['observations'].values(), children, axis, window['periods'], reference_scene(window), window.get('historyDimensions'))
     historical = source_selections(history, axis)
     if not historical:
         return
@@ -623,7 +681,7 @@ async def offer_annual_inputs(service, artifact, window):
     require_unchanged(service, expected)
     catalog = [r for r in service.sources.catalog(capture, axis)
                if all((r.get('context') or {}).get(k) == v for k,v in basis['context'].items())]
-    quotas = current_actuals(catalog, children, axis, [period], 'BUDGET')
+    quotas = current_actuals(catalog, children, axis, [period], window.get('annualScenario', 'BUDGET'))
     if any(r.get('valueState') != 'PRESENT' for r in quotas):
         raise AnalysisError('ALLOCATION_ANNUAL_QUOTA_EMPTY', '预算服务已查完目标年度，其中有分项的年度额度为空。',
                             {'period':period, 'emptyMembers':[names[r['dimensions'][axis]] for r in quotas
@@ -634,30 +692,36 @@ async def offer_annual_inputs(service, artifact, window):
     choices = []
     for selections, role in ((annual,'PRIMARY'), (historical,'REFERENCE')):
         choices.extend({'sourceRef':view['sourceRef'],'role':role} for view in source_views.register_selections(turn,selections))
-    spec = {'method':'HISTORY_SHARE','annualPeriod':period,'annualScenario':'BUDGET','historyScenario':'ACTUAL',
+    spec = {**suggested_method(window),'annualPeriod':period,'annualScenario':window.get('annualScenario', 'BUDGET'),**legacy_scene_spec(window),
             'memberDimension':axis,'members':list(names),
             'places':allocation_places(quotas, window, requested_allocation_places(turn.state.get('request','')))}
     cache[key] = {'subjectSources':choices,'originAnalysisRef':artifact.get('analysisRef'),
                   'annualCount':len(quotas),'actualCount':len(history),
-                  'historyPeriod':window['quote'],'captureRef':capture['captureRef'],'monthlyPlan':spec}
+                  'historyPeriod':window['quote'],'periodScenarios':window.get('periodScenarios',{}),'captureRef':capture['captureRef'],'monthlyPlan':spec}
     return cache[key]
 
 
 async def actual_inputs(service, quotas, names, window, dim, scene):
     """Recover the distinct historical operand only from these verified annual coordinates."""
     from . import source_views
-    from .allocation_evidence import actual_scene
     turn = service.turn
-    if not actual_scene(scene, []) or not turn:
+    if not turn or window.get('historyDimensions'):
         return
     if turn.state.get('executionPolicy', {}).get('computations') is False or turn.state.get('adoptedReportRef'):
         return
-    draft = history_request(quotas, [names[r['dimensions'][dim]] for r in quotas], window, turn.state.get('queryIntent'))
     quota_inputs = source_selections(quotas, dim)
+    if not window['periods']:
+        if not quota_inputs:
+            return
+        choices = [{'sourceRef': v['sourceRef'], 'role': 'PRIMARY'} for v in source_views.register_selections(turn, quota_inputs)]
+        return {'subjectSources': choices, 'annualCount': len(quotas), 'actualCount': 0,
+                'historyPeriod': window['quote'], 'periodScenarios': window.get('periodScenarios', {}), 'captureRef': quota_inputs[0]['captureRef']}
+    scenes = reference_scene(window, scene)
+    draft = history_request(quotas, [names[r['dimensions'][dim]] for r in quotas], {**window, 'periodScenarios': scenes}, turn.state.get('queryIntent'))
     if not draft or not quota_inputs:
         return
     expected = snapshot(service)
-    key = digest([quota_inputs, dim, window['periods']])
+    key = digest([quota_inputs, dim, window['periods'], scenes])
     cache = turn.state.setdefault('allocationRevisionSources', {})
     if key not in cache:
         origin = service.store.get_capture(service.owner, quota_inputs[0]['captureRef'])
@@ -685,17 +749,22 @@ async def actual_inputs(service, quotas, names, window, dim, scene):
                     (receipt.get('context') or {}).get(k) == v for k, v in context.items()):
                 rows.extend(r for r in service.sources.catalog(capture, dim)
                             if all((r.get('context') or {}).get(k) == v for k, v in context.items()))
-        matched = _matched_periods(rows, quotas, dim, window['periods'], 'ACTUAL')
+        matched = _matched_periods(rows, quotas, dim, window['periods'], scenes, window.get('historyDimensions'))
         # Fetch contiguous gaps for exactly the affected members. An empty source cell counts as read.
         from itertools import groupby
         wanted = {r['dimensions'][dim]: r for r in quotas}
-        for missing, group in groupby(window['periods'], key=lambda p: tuple(m for m in wanted if (m, p) not in matched)):
-            periods = list(group)
+        def gap_key(item):
+            index, period = item
+            # Consecutive calendar months have the same month index minus sequence index.
+            calendar = int(period[:4])*12 + int(period[5:])
+            return tuple(m for m in wanted if (m, period) not in matched), calendar-index, period[:4], scene_at(scenes, period)
+        for (missing, _, _, _), group in groupby(enumerate(window['periods']), key=gap_key):
+            periods = [period for _, period in group]
             if not missing:
                 continue
             if not service.allocation_reader or turn.state.get('executionPolicy', {}).get('sourceQueries') is False:
                 return
-            gap = {**window, 'periods': periods}
+            gap = {**window, 'periods': periods, 'periodScenarios': scenes}
             if periods != window['periods']:
                 labels = [f'{p[:4]}年{int(p[5:])}月' for p in (periods[0], periods[-1])]
                 gap['quote'] = '至'.join(dict.fromkeys(labels))
@@ -705,7 +774,7 @@ async def actual_inputs(service, quotas, names, window, dim, scene):
             require_unchanged(service, expected)
             rows.extend(r for r in service.sources.catalog(captured, dim)
                         if all((r.get('context') or {}).get(k) == v for k, v in context.items()))
-        actuals = current_actuals(rows, quotas, dim, window['periods'], 'ACTUAL')
+        actuals = current_actuals(rows, quotas, dim, window['periods'], scenes, window.get('historyDimensions'))
         actual_inputs = source_selections(actuals, dim)
         if not actual_inputs:
             return
@@ -714,12 +783,14 @@ async def actual_inputs(service, quotas, names, window, dim, scene):
             choices.extend({'sourceRef': v['sourceRef'], 'role': role}
                            for v in source_views.register_selections(turn, inputs))
         cache[key] = {'subjectSources': choices, 'annualCount': len(quotas), 'actualCount': len(actuals),
-                      'historyPeriod': window['quote'], 'captureRef': actual_inputs[0]['captureRef']}
+                      'historyPeriod': window['quote'], 'periodScenarios': window.get('periodScenarios', {}), 'captureRef': actual_inputs[0]['captureRef']}
     return cache[key]
 
 
 async def prepare_revision(service, plan, window, *, offer_only=False):
     from .allocation_evidence import stored_quota_scopes
+    if window.get('compareQuotaChanges') or (service.turn.state.get('allocationHistory') or {}).get('compareQuotaChanges'):
+        return
     guided = plan['guidedPlan']
     baseline = guided['baseline']
     artifact = service.store.get_analysis(service.owner, baseline['analysisRef'])
@@ -738,13 +809,13 @@ async def prepare_revision(service, plan, window, *, offer_only=False):
                 view = service.store.get_source_view(service.owner, item['sourceRef'])
                 if view['selection']['captureRef'] not in prior_caps:
                     return
-    return await actual_inputs(service, quotas, plan['members'], window, dim, guided['historyScenario'])
+    return await actual_inputs(service, quotas, plan['members'], window, dim, guided.get('historyScenario', 'ACTUAL'))
 
 
 async def revision_quota_inputs(service, spec, window):
     """Offer the selected historical plan's individual quotas and current actuals without replacing adopted facts."""
     from .allocation_evidence import history_plan_reference
-    if not service.turn or spec.get('method') != 'GUIDED':
+    if not service.turn or spec.get('method') != 'GUIDED' or window.get('compareQuotaChanges'):
         return
     state = service.turn.state
     references = state.get('allocationBaselines') or []
@@ -753,12 +824,12 @@ async def revision_quota_inputs(service, spec, window):
     baseline = references[0]
     if spec.get('baseline', baseline) != baseline:
         return
-    requested = requested_allocation_history(state.get('request', ''))
+    requested = state.get('allocationHistory') or requested_allocation_history(state.get('request', ''))
     if requested is None:
         declared = state.get('allocationHistory') or {}
         if declared.get('quote') and declared['quote'] in state.get('request', ''):
             requested = declared
-    if not requested or requested['periods'] != window.get('periods'):
+    if not requested or not same_reference_window(requested, window):
         return
     prior = service.store.get_analysis(service.owner, baseline['analysisRef'])
     product = next((row for row in prior.get('derivedValues', []) if row.get('derivedId') == baseline['outputRef']
@@ -768,8 +839,9 @@ async def revision_quota_inputs(service, spec, window):
     plan = history_plan_reference(baseline['analysisRef'], product, prior)
     guided = plan.get('guidedPlan')
     if (not guided or set(spec.get('members', [])) != set(guided['members']) or any(
-            spec.get(key, guided[key]) != guided[key] for key in
-            ('annualPeriod', 'annualScenario', 'memberDimension', 'historyScenario'))):
+            spec.get(key, guided.get(key)) != guided.get(key) for key in
+            ('annualPeriod', 'annualScenario', 'memberDimension')) or (
+            'referencePeriods' not in window and spec.get('historyScenario', guided.get('historyScenario')) != guided.get('historyScenario'))):
         return
     return await prepare_revision(service, plan, window, offer_only=True)
 
@@ -778,13 +850,17 @@ async def recover_history(service, spec, window, inputs):
     from .allocation_evidence import annual_member_names
     from .monthly_plan import selected_quotas
     turn = service.turn
-    requested = requested_allocation_history(turn.state.get('request','')) if turn else None
-    if not requested or requested['periods'] != window['periods']:
+    if not turn:
+        return
+    # AnalysisTask already bound the question's history operand or its confirmed
+    # follow-up reference. Older conversations may have only the original text.
+    requested = turn.state.get('allocationHistory') or requested_allocation_history(turn.state.get('request', ''))
+    if not requested or not same_reference_window(requested, window):
         return
     _, by_member = selected_quotas(spec, inputs)
     quotas = list(by_member.values())
     dim = spec['memberDimension']
-    return await actual_inputs(service, quotas, annual_member_names(quotas, dim), window, dim, spec['historyScenario'])
+    return await actual_inputs(service, quotas, annual_member_names(quotas, dim), window, dim, spec.get('historyScenario', 'ACTUAL'))
 
 
 async def calculate_observed_plan(service, ready, spec):
@@ -830,7 +906,7 @@ async def correct_history_report(service, artifact, window, options):
 
 async def rebuild_comparison(service, artifact, window):
     from .allocation_evidence import history_plan_reference, previous_allocation_window, verified_plan
-    prior_window = previous_allocation_window(service.turn.state)
+    prior_window = window.get('comparisonHistoryWindow') or previous_allocation_window(service.turn.state)
     if not prior_window or prior_window['quote'] != window['comparisonHistoryPeriod']:
         return None
     for table in artifact.get('derivedValues', ()):
@@ -840,12 +916,13 @@ async def rebuild_comparison(service, artifact, window):
         plan = history_plan_reference(artifact['analysisRef'], table, artifact)
         if not plan.get('guidedPlan'):
             continue
-        spec = {**plan['guidedPlan'], 'method': 'HISTORY_SHARE', 'historyPeriod': prior_window['quote']}
+        spec = plan_for_reference({**plan['guidedPlan'], 'method': 'HISTORY_SHARE', 'referenceBasis': 'PREVIOUS'}, prior_window['quote'],
+                                  structured='referencePeriods' in prior_window)
         spec.pop('baseline')
         run = next(r for r in artifact['pythonRuns'] if r['runRef'] == table['pythonRunRef'])
         annual = set(run['allocation']['annualRefs'])
         quotas = [r for r in run['inputRecords'] if r['ref'] in annual]
-        ready = await actual_inputs(service, quotas, plan['members'], prior_window, spec['memberDimension'], spec['historyScenario'])
+        ready = await actual_inputs(service, quotas, plan['members'], prior_window, spec['memberDimension'], spec.get('historyScenario', 'ACTUAL'))
         if ready:
             rebuilt = await calculate_observed_plan(service, ready, spec)
             refs = service.turn.state.setdefault('buildRefs', [])
@@ -899,7 +976,7 @@ def quota_revision_context(service, references, declaration):
                    and r.get('kind') == 'DELIVERED' and r.get('status') == 'READY'), None)
     if not source:
         return
-    plans = history_plan_choices(service, question)
+    plans = history_plan_choices(service, question, selected_contexts=[ref['contextRef']], selected_scope=True)
     if len(plans) == 1 and plans[0][0] == source.get('analysisRef'):
         return {**context, 'mode':'CONTINUE', 'contextRefs':[source['contextRef']]}
 
@@ -909,14 +986,17 @@ async def offer_revision(service, result, *, explicit):
     from .allocation_evidence import continues_allocation
     state = service.turn.state
     plans = result.get('allocationBasis', {}).get('deliveredHistoricalPlans', [])
-    window = requested_allocation_history(state.get('request', ''))
+    window = state.get('allocationHistory') or requested_allocation_history(state.get('request', ''))
     if (not service.allocation_reader or len(plans) != 1 or not plans[0].get('guidedPlan') or not window
             or not continues_allocation(state['request']) or plans[0]['baseline'] not in state.get('allocationBaselines', [])
-            or window['quote'] == plans[0]['historyPeriod'] or state.get('scopeEdits') or state.get('adoptedReportRef')
+            or state.get('scopeEdits') or state.get('adoptedReportRef')
             or state.get('executionPolicy', {}).get('sourceQueries') is False or state.get('executionPolicy', {}).get('computations') is False):
         return
     plan = plans[0]
-    plan['guidedPlan'] = {**plan['guidedPlan'], 'historyPeriod': window['quote']}
+    previous = plan.get('historyWindow')
+    if (same_reference_window(previous, window) if previous is not None else window['quote'] == plan['historyPeriod']):
+        return
+    plan['guidedPlan'] = plan_for_reference(plan['guidedPlan'], window['quote'], structured='referencePeriods' in window)
     try:
         ready = await prepare_revision(service, plan, window)
         if not ready:

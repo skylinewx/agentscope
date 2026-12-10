@@ -9,17 +9,10 @@ from analysis_extension.tools import AnalysisTask, AnalysisPython
 
 
 class InputSetTests(PresentationCase):
-    async def test_missing_month_reads_keep_exact_cell_receipt_of_frozen_quota(self):
+    async def budget_quota(self, value, key):
         import json
-        from unittest.mock import AsyncMock
         from analysis_fixtures import fixture
-        from analysis_extension.allocation_material import source_selections
-        from analysis_extension.turn_completion import TurnCompletion
-
-        request = '按2025年全年的实际支出，把2026年年度额度拆到各月。'
-        self.service.turn = TurnCompletion(self.service, {'turnKey':'monthly-source', 'request':request})
-        await self.service.task(action='declare', mode='ANALYSIS', goal=request, historyPeriod='2025年全年')
-        raw, selections, scope = fixture(('1200',))
+        raw, selections, scope = fixture((value,))
         content = raw['response']['content'][0]
         receipt = json.loads(content['text'])
         cell = receipt['data']['stepResults'][1]['formResults'][0]['page']['cells'][0]
@@ -27,7 +20,17 @@ class InputSetTests(PresentationCase):
         content['text'] = json.dumps(receipt)
         ref = self.store.capture(OWNER, raw)
         selections[0]['captureRef'] = scope['population']['captureRef'] = ref
-        built = await self.service.build([ref], selections, scope, [], 'monthly-quota')
+        return ref, await self.service.build([ref], selections, scope, [], key)
+
+    async def test_missing_month_reads_keep_exact_cell_receipt_of_frozen_quota(self):
+        from unittest.mock import AsyncMock
+        from analysis_extension.allocation_material import source_selections
+        from analysis_extension.turn_completion import TurnCompletion
+
+        request = '按2025年全年的实际支出，把2026年年度额度拆到各月。'
+        self.service.turn = TurnCompletion(self.service, {'turnKey':'monthly-source', 'request':request})
+        await self.service.task(action='declare', mode='ANALYSIS', goal=request, historyPeriod='2025年全年')
+        ref, built = await self.budget_quota('1200', 'monthly-quota')
         frozen = self.store.get_input_set(OWNER, built['inputSetRef'])
         self.assertNotIn('captureRefs', frozen['records'][0])
         self.service.allocation_reader = AsyncMock()
@@ -44,6 +47,35 @@ class InputSetTests(PresentationCase):
             {'captureRef':ref,'stepId':'form-0','observationId':'observation-0',
              'grain':['ACCOUNT'],'cellKeys':['2:1']}])
         self.assertEqual(self.store.get_input_set(OWNER, built['inputSetRef']), frozen)
+
+    async def test_monthly_execution_keeps_confirmed_precision_and_defaults_to_source(self):
+        from decimal import Decimal
+        from analysis_extension.turn_completion import TurnCompletion
+
+        for selected, expected in ((0, 0), (1, 1), (None, 2)):
+            with self.subTest(selected=selected):
+                key = f'precision-{expected}'
+                question = '把同一年度额度换个分法，十二个月等额。'
+                state = {'turnKey':key, 'request':question}
+                self.service.turn = TurnCompletion(self.service, state)
+                await self.service.task(mode='ANALYSIS', goal=question, allocationIntent={
+                    'referencePeriods':[], 'plans':[{'id':'even','method':'GUIDED','equalMonths':True}]})
+                window = state['allocationHistory']
+                if selected is not None:
+                    window['requestedPlaces'] = selected
+                _, built = await self.budget_quota('100', key + '-quota')
+                result = await self.service.python(inputSetRef=built['inputSetRef'], purpose='按已选额度分月',
+                    requestKey=key + '-months', monthlyPlan={
+                        'annualPeriod':'2026年', 'annualScenario':'BUDGET', 'memberDimension':'ACCOUNT',
+                        'members':['profit'], 'method':'GUIDED', 'planId':'even', 'places':0,
+                        'rules':[{'member':'profit','weights':[1]*12}]})
+                report = self.store.get_analysis(OWNER, result['analysisRef'])
+                plan, = [v for v in report['derivedValues'] if v.get('allocationEvidence')]
+                self.assertEqual(plan['allocationEvidence']['places'], expected)
+                amounts = [Decimal(row['values']['m1']) for row in plan['rows']]
+                self.assertEqual(len(amounts), 12)
+                self.assertEqual(sum(amounts), Decimal('100'))
+                self.assertEqual(min(amounts), (Decimal('8'), Decimal('8.3'), Decimal('8.33'))[expected])
 
     async def test_build_prepares_complete_inputs_without_model_reference_list(self):
         capture, selections, scope = saved_fixture(self.store, ('1.005', '2', None))

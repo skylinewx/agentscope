@@ -211,6 +211,12 @@ def remember(turn, capture):
         # Existing captures predate native condition snapshots. Preserve their scope
         # proofs for factual follow-ups without assigning a new confirmation turn.
         records = _legacy_scopes(receipt, capture, draft, scopes, data, targets)
+    context = receipt.get('context') or {}
+    catalog = [capture.get('connectionFingerprint'), context.get('sourceId'),
+               context.get('snapshotId'), context.get('schemaHash')]
+    if all(isinstance(part, str) and part for part in catalog):
+        for record in records:
+            record['memberCatalog'] = catalog
     turn.state.setdefault('dimensionScopeCaptures', {})[capture['captureRef']] = records
     if (capture.get('request', {}).get('conditionContext') or {}).get('omitted'):
         turn.state.setdefault('conditionEffectiveScopes', {})[capture['captureRef']] = [
@@ -309,7 +315,12 @@ def _global_member_key(record):
                 or not all(isinstance(v, str) and v for v in values)):
             return None
         members.add((dimension, domain, digest({**condition, 'values': sorted(values)})))
-    return source['contextId'], source['querySessionId'], tuple(sorted(members))
+    # Independent reads can confirm the same member in the same published catalog.
+    # Older receipts without catalog provenance are comparable within their read session.
+    catalog = record.get('memberCatalog')
+    if isinstance(catalog, (list, tuple)) and len(catalog) == 4 and all(isinstance(v, str) and v for v in catalog):
+        return 'catalog', tuple(catalog), tuple(sorted(members))
+    return 'session', source['contextId'], source['querySessionId'], tuple(sorted(members))
 
 
 def _confirmation_rank(record):
@@ -482,6 +493,54 @@ def _current_scope_coverage(records, scopes, targets, question, target_phrases=N
     return covered
 
 
+def _single_bound_member(record, dimension):
+    codes = set()
+    for binding in record.get('bindings', ()):
+        condition = binding.get('condition') or {}
+        values = condition.get('values') or []
+        if (not binding.get('valueDomain') or set(condition) != {'dimCode', 'values'}
+                or condition['dimCode'] != dimension or len(values) != 1
+                or not isinstance(values[0], str) or not values[0]):
+            return False
+        codes.add(values[0])
+    return len(codes) == 1
+
+
+def _named_target_scopes(records, target_phrases, current, question, changes):
+    """Reuse an unambiguous, previously bound member only for the target that names it."""
+    from .condition_context import SYSTEM_DIMENSIONS
+    by_name = {}
+    for record in records:
+        selector = record['draft']['selector']
+        members = selector.get('members') or []
+        if set(selector) == {'type', 'members'} and selector['type'] == 'VALUES' and len(members) == 1:
+            by_name.setdefault(members[0], []).append(record)
+
+    selected = {}
+    for target, phrases in target_phrases.items():
+        matches = [record for name in phrases if name and name in question for record in by_name.get(name, ())]
+        for record in matches:
+            name = record['draft']['selector']['members'][0]
+            role = scope_identity(record)
+            if (not record.get('ambiguousScope') or len(by_name[name]) != 1 or len(role) != 1
+                    or role[0][0] in SYSTEM_DIMENSIONS or sum(scope_identity(r) == role for r in matches) != 1):
+                continue
+            aliases = _scope_aliases(record)
+            if changes & aliases or any(concept(s.get('dimensionHint')) in aliases and
+                                        (not s.get('targetIds') or target in s['targetIds']) for s in current):
+                continue
+            source = record.get('confirmedSource') or {}
+            if (not all(source.get(k) for k in ('executionId', 'querySessionId', 'contextId', 'scopeId'))
+                    or source['scopeId'] != record.get('conditionId') or not _single_bound_member(record, role[0][0])):
+                continue
+            key = record['conditionId']
+            if key not in selected:
+                selected[key] = {**deepcopy(record['draft']), 'id': key,
+                                 'confirmedSource': deepcopy(source), 'targetIds': []}
+            selected[key]['targetIds'].append(target)
+    return list(selected.values())
+
+
 def scenario_target_choices(records, draft, question):
     """Current scenario operands belong to their own targets; the native resolver chooses the member codes."""
     roles = {}
@@ -497,18 +556,33 @@ def scenario_target_choices(records, draft, question):
     scopes = _current_scope_coverage([r for r in records if scope_identity(r) == role],
                                      draft.get('dimensionScopes', []), targets, question)
     selected.update(scopes.get(role, {}))
-    for target in draft.get('targets', []):
-        for phrase in [*draft.get('sharedConditions', []), *target.get('businessPhrases', [])]:
-            text = phrase.get('text') or ''
-            quote = phrase.get('sourceText') or question
-            if not text or not quote or quote not in question:
-                continue
-            # These are the budget domain's operand words, not configured scenario members.
-            operand = re.fullmatch(r'(预算|实际|预计)(?:数|值)?', text)
-            if (text in historical and text in quote) or (operand and operand[1] in quote):
-                selected.add(target['id'])
-                break
+    selected.update(declared_scenario_targets(draft, question, historical))
     return {role: selected} if selected else {}
+
+
+def declared_scenario_targets(draft, question, known=()):
+    """Target ownership in the current tool request, independent of how a previous receipt stored its scene."""
+    targets = {t['id'] for t in draft.get('targets', [])} or {'*'}
+
+    def is_scene(phrase):
+        text = phrase.get('text') or ''
+        quote = phrase.get('sourceText') or question
+        if not text or not quote or quote not in question:
+            return False
+        operand = re.fullmatch(r'(预算|实际|预计)(?:数|值)?', text)
+        return (text in known and text in quote) or bool(operand and operand[1] in quote)
+
+    if any(is_scene(p) for p in draft.get('sharedConditions', [])):
+        return targets
+    selected = {t['id'] for t in draft.get('targets', []) if any(is_scene(p) for p in t.get('businessPhrases', []))}
+    for scope in draft.get('dimensionScopes', []):
+        if concept(scope.get('dimensionHint')) == '情景':
+            members = selector_evidence(scope.get('selector') or {})
+            quote = scope.get('sourceText') or ''
+            if members and (all(member in question for member in members) or
+                            quote and quote in question and all(member in known for member in members)):
+                selected.update(scope.get('targetIds') or targets)
+    return selected
 
 
 def _form_metric_locators(turn, records, request):
@@ -633,6 +707,10 @@ def inherit(turn, request, *, current_scenarios=None):
             item.update(confirmedSource=deepcopy(known['confirmedSource']), sourceText=known['draft']['sourceText'])
     target_ids = {t['id'] for t in targets} or {'*'}
     target_phrases = {t['id']: {p.get('text') for p in t.get('businessPhrases', [])} for t in targets}
+    if intent_basis and any(r.get('ambiguousScope') for r in applicable):
+        inferred = _named_target_scopes(applicable, target_phrases, current, question, changes)
+        scopes.extend(inferred)
+        current.extend(inferred)
     coverage = _current_scope_coverage(applicable, current, target_ids, question, target_phrases)
     if current_scenarios is None:
         current_scenarios = scenario_target_choices(applicable, draft, question)

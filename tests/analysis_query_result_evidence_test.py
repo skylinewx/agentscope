@@ -130,6 +130,31 @@ class ResultEvidenceTests(PresentationCase):
         self.assertEqual(len(self.store.get_python_run(OWNER, exploration['pythonRunRef'])['outputs'][0]['data']['text']), 200000)
         self.assertEqual(self.store.list_results(OWNER, 0, 100)['total'], 0)
 
+    async def test_published_document_retains_selected_outputs_after_reload(self):
+        from analysis_extension.query_result_evidence import report_answer_outputs
+        from analysis_extension.store import AnalysisStore
+        from analysis_source_boundary_test import SourceBoundaryTests
+
+        turn = self.turn()
+        capture, selectors, scope = SourceBoundaryTests.json_capture(self, ('6',), unit='元')
+        base = await self.service.build([capture], selectors, scope, [], 'source')
+        result = await self.service.python(
+            analysisRef=base['analysisRef'], requestKey='compute', purpose='计算两期合计',
+            code="result=[{'name':'combined','label':'两期合计','value':D(inputs[0]['value'])*2,"
+                 "'unit':'元','inputRefs':[inputs[0]['ref']]}]",
+            answerOutputs=['combined'])
+        selected = turn.state['queryResultRefs'][-1]['outputRefs']
+        self.assertEqual(len(selected), 1)
+        published = await self.service.publish(
+            analysisRef=result['analysisRef'], requestKey='publish',
+            document={'title': '支出合计', 'markdown': '两期合计 {{amount}} 元。',
+                      'bindings': [{'key': 'amount', 'valueRef': selected[0]}]},
+            renderCheckUnavailableReason='本例核对存储和重读，使用独立浏览器套件核对展示。')
+        self.assertTrue(published['delivery']['registered'])
+        stored = AnalysisStore(self.store.root).get_analysis(OWNER, published['analysisRef'])
+        self.assertEqual(stored['freeDocument']['answerOutputRefs'], selected)
+        self.assertEqual(report_answer_outputs(stored, []), selected)
+
     async def test_earlier_run_dependency_is_restored_with_original_input(self):
         turn = self.turn()
         capture, selectors, scope = saved_fixture(self.store, ('2',))

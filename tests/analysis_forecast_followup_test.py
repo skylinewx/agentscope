@@ -95,6 +95,9 @@ class ForecastFollowupTests(TestCase):
             intent = confirmed_metric_intent(state,context,{'metric':label,'scenario':'预算'})
             self.assertEqual(intent,{'metric':'服务费','scenario':'预算'})
             self.assertEqual(intent_context(state,context,intent)['changedFields'],['scenario'])
+        cleared = confirmed_metric_intent(state, context, {'metric':'费用明细 · 服务费', 'form':None})
+        self.assertEqual(cleared, {'metric':'服务费', 'form':None})
+        self.assertEqual(intent_context(state, context, cleared)['changedFields'], ['form'])
         for patch in ({'metric':'费用明细·会议费'}, {'metric':'其他表·服务费'},
                       {'metric':'费用明细·服务费','form':'新表'}):
             self.assertEqual(confirmed_metric_intent(state,context,patch),patch)
@@ -116,6 +119,25 @@ class ForecastFollowupTests(TestCase):
             self.assertFalse(stale_followup_fact_view(state,cap,receipt))
             row['dataPeriod']='2029N0001'
             self.assertTrue(stale_followup_fact_view(state,cap,receipt))
+
+    def test_replaced_direct_metric_uses_only_matching_frozen_amounts(self):
+        from analysis_extension.source_views import stale_followup_fact_view
+
+        result = {'context': {'formName': '费用表'}, 'resolvedTerms': [
+            {'dimensionCode': 'MD_ITEM', 'term': '网络费', 'label': '线路费'}],
+            'rows': [{'dataPeriod': '2031N0001', 'valueState': 'NO_DATA', 'value': None}]}
+        receipt = {'status': 'SUCCEEDED', 'data': {'resultSets': [result]}}
+        cap = {'originalToolName': 'execute_budget_query', 'request': {'basis': {'kind': 'FACTS'}}}
+        followup = {'mode': 'DIRECT', 'queryTargets': ['t1'],
+                    'followupContext': {'mode': 'CONTINUE', 'changedFields': ['metric']}}
+        with patch('analysis_extension.adapters.budget_v2.receipt_from_capture', return_value=receipt):
+            for name, stale in [('运维费', True), ('线路费', False), ('网络费', False), ('费用表·线路费', False)]:
+                with self.subTest(name=name):
+                    state = {**followup, 'queryIntent': {'metric': name}}
+                    self.assertEqual(stale_followup_fact_view(state, cap, receipt), stale)
+            changed = {**followup, 'queryIntent': {'metric': '运维费'}}
+            self.assertFalse(stale_followup_fact_view({**changed, 'comparisonPlan': {'items': ['a','b']}}, cap, receipt))
+            self.assertFalse(stale_followup_fact_view(changed, {**cap, 'request': {'basis': {'kind': 'INTENT'}}}, receipt))
 
     def test_comparison_keeps_each_named_scenario_bound_to_its_native_history(self):
         from analysis_extension.dimension_scopes import inherit, scenario_target_choices, snapshot
@@ -402,6 +424,16 @@ class ForecastFollowupTests(TestCase):
         with self.assertRaises(AnalysisError):
             make_plan(SimpleNamespace(state={'request':question}),{**operands,'relationQuote':'虚构引用'})
 
+    def test_period_and_scenario_can_both_quote_the_full_year(self):
+        from analysis_extension.query_comparison import _bind_operand_scene
+        operand = {'scenario':'全年预计','periodText':'2031年全年预计',
+                   'periodRequest':{'kind':'PERIOD','start':{'type':'YEAR','year':2031}}}
+        native = deepcopy(operand)
+        _bind_operand_scene(operand,'比较两家单位 2031 年全年预计。',False)
+        self.assertEqual(operand['scenario'],'预计数')
+        _bind_operand_scene(native,'比较两家单位 2031 年的「全年预计」情景。',False)
+        self.assertEqual(native['scenario'],'全年预计')
+
     def test_failed_split_needs_full_member_on_each_corrected_source(self):
         question = '查2026年材料及服务费的预计'
         plan = {'items': [{'id':'a', 'terms':['材料']}, {'id':'b', 'terms':['服务费']}],
@@ -430,6 +462,24 @@ class ForecastFollowupTests(TestCase):
             plan['items'][1]['form'] = '另一张表'
             self.assertIsNone(corrected_member_target(turn, plan))
             del plan['items'][1]['form']
+            with patch.dict(ok['data']['resultSets'][1]['resolvedTerms'][0], objectCode='other'):
+                self.assertIsNone(corrected_member_target(turn, plan))
+            with patch.dict(ok['data']['resultSets'][1]['resolvedTerms'][0], baseDataCode='另一个维度'):
+                self.assertIsNone(corrected_member_target(turn, plan))
+            # Separate published forms may use the same label for different accounting coordinates.
+            for index, source in enumerate(ok['data']['resultSets']):
+                source['context'] = {'formName': f'来源{index}', 'target': {'formBindingKey': f'task/view-{index}'}}
+                source['resolvedTerms'][0]['baseDataCode'] = f'cost-{index}'
+                source['rows'] = [{'dimensions': {f'cost-{index}':'f'}, 'originRefs': [f'cell-{index}'],
+                                   'valueState': 'PRESENT' if index == 0 else 'NO_DATA', 'value': 10 if index == 0 else None}]
+            self.assertEqual(corrected_member_target(turn, plan), 'member')
+            alternate = ok['data']['resultSets'][1]
+            with patch.dict(alternate['context'], formName='来源0'):
+                self.assertIsNone(corrected_member_target(turn, plan))
+            with patch.dict(alternate['context']['target'], formBindingKey='task/view-0'):
+                self.assertIsNone(corrected_member_target(turn, plan))
+            with patch.dict(alternate['rows'][0], dimensions={'cost-1': 'wrong'}):
+                self.assertIsNone(corrected_member_target(turn, plan))
             ok['data']['resultSets'][1]['resolvedTerms'] = []
             self.assertIsNone(corrected_member_target(turn, plan))
 
@@ -468,7 +518,8 @@ class ForecastFollowupTests(TestCase):
             rows[ref] = {**cap,'captureRef':ref,'request':request,'response':{**receipt,'context':context}}
         failed = query(pieces,'2027 年全年预计',['华东'])
         capture('original', failed, status='FAILED',error={'code':'QUERY_DRAFT_INCOMPLETE'})
-        capture('retry', deepcopy(failed), status='FAILED',error={'code':'QUERY_DRAFT_PERIOD_UNRESOLVED'})
+        capture('retry', {**deepcopy(failed), 'selection':'CELLS', 'basis':{'kind':'INTENT'}},
+                status='FAILED',error={'code':'QUERY_DRAFT_PERIOD_UNRESOLVED'})
         capture('complete', query([member['label']],'2027 年全年',['华东','预计']),status='SUCCEEDED',
                 data={'complete':True,'resultSets':[result_set]})
         turn = SimpleNamespace(state={'request':question,'turnKey':'key','queryCaptureRefs':list(rows)},
@@ -476,7 +527,16 @@ class ForecastFollowupTests(TestCase):
         with patch('analysis_extension.adapters.budget_v2.budget_receipt',side_effect=lambda response:response), patch(
                 'analysis_extension.adapters.budget_v2.receipt_from_capture',side_effect=lambda record:record['response']):
             self.assertEqual(corrected_member_target(turn,plan), '0')
-            for field, changed in [('scope',{'formNames':['另一张表']}),('purpose','ANALYZE')]:
+            for record in rows.values():
+                record['request']['intentDraft'].pop('dimensionScopes')
+            self.assertEqual(corrected_member_target(turn,plan), '0')
+            for record in rows.values():
+                targets = record['request']['intentDraft']['targets']
+                record['request']['intentDraft']['dimensionScopes'] = [{
+                    'id':'org', 'dimensionHint':'机构', 'selector':{'type':'VALUES','members':['华东']},
+                    'targetIds':[target['id'] for target in targets]}]
+            for field, changed in [('scope',{'formNames':['另一张表']}),('purpose','ANALYZE'),
+                                   ('basis', {'kind':'FACTS'}), ('selection','FULL_FORM')]:
                 with patch.dict(rows['retry']['request'],{field:changed}):
                     self.assertIsNone(corrected_member_target(turn,plan))
             with patch.dict(rows['retry']['request']['intentDraft']['dimensionScopes'][0]['selector'],members=['华南']):
@@ -505,6 +565,65 @@ class ForecastFollowupTests(TestCase):
         request['scope']={'periodRequest':{'start':{'year':2027}}}
         self.assertIsNone(allocation_period_batch(state,request))
         self.assertIsNone(allocation_period_batch({**state,'mode':'DIRECT'},request))
+    def test_each_historical_operand_has_its_own_native_period(self):
+        from analysis_extension.allocation_evidence import declared_months
+        question = '把2032年预算按2029年、2030年前11个月的实际节奏分月。'
+        window = declared_months(['2029年', '2030年前11个月'], question)
+        state = {'mode':'ANALYSIS', 'request':question, 'allocationHistory':window}
+        for active, expected in [('2032年', {'2029年','2030年前11个月'}),
+                                 ('2029年', {'2032年','2030年前11个月'}),
+                                 ('2030年前11个月', {'2032年','2029年'})]:
+            with self.subTest(active=active):
+                request = {'intentDraft':{'targets':[{'id':'otherPeriod1','periodText':active}]}}
+                batch = allocation_period_batch(state,request)
+                self.assertEqual({p['periodText'] for p in batch['peers']},expected)
+                self.assertEqual(len({*batch['targetIds'], *(p['targetId'] for p in batch['peers'])}),3)
+
+    def test_actual_quarter_range_has_the_same_cutoff_as_the_corresponding_months(self):
+        from analysis_extension.query_comparison import make_plan
+        from analysis_extension.forecast_delivery import closing_calendar
+        question = '取2032年全年预计和前三季度实际，计算四季度预计。'
+        turn = SimpleNamespace(state={'request':question})
+        year = {'type':'YEAR','year':2032}
+        def quarter(n):
+            return {'type':'QUARTER','year':2032,'period':n}
+        declaration = {'calculation':'REMAINING_FORECAST','calculationQuote':'计算四季度预计','items':[
+            {'terms':['费用'],'scenario':'预计','periodText':'2032年','periodRequest':{'kind':'PERIOD','start':year}},
+            {'terms':['费用'],'scenario':'实际','periodText':'前三季度','periodRequest':{'kind':'RANGE','start':quarter(1),'end':quarter(3)}},
+            {'terms':['费用'],'scenario':'预计','periodText':'四季度','periodRequest':{'kind':'PERIOD','start':quarter(4)}}]}
+        plan = make_plan(turn, declaration)
+        def calendar(actual, residual=None):
+            example = deepcopy(plan)
+            example['items'][1]['periodRequest'] = actual
+            if residual is not None:
+                example['items'][2]['periodRequest'] = residual
+            return closing_calendar({**turn.state,'comparisonPlan':example})
+        self.assertEqual(calendar(plan['items'][1]['periodRequest']), (2032,9))
+        self.assertEqual(calendar({'kind':'YEAR_TO_DATE','end':quarter(3)}), (2032,9))
+        self.assertEqual(calendar({'kind':'RANGE','start':{**year,'type':'MONTH','period':1},
+                                   'end':{**year,'type':'MONTH','period':9}}),(2032,9))
+        for start, end in ((quarter(2),quarter(3)),(quarter(1),{**quarter(3),'year':2033})):
+            self.assertIsNone(calendar({'kind':'RANGE','start':start,'end':end}))
+        self.assertIsNone(calendar(plan['items'][1]['periodRequest'],{'kind':'PERIOD','start':quarter(3)}))
+
+    def test_declared_closing_calculation_is_bound_to_actual_months_and_forecast_year(self):
+        from analysis_extension.forecast_delivery import closing_calendar
+        statement = '结合本年预计与上半年开支，余下的半年还留有多少。'
+        year = {'type':'YEAR','year':2032}
+        month = {'type':'MONTH','year':2032}
+        plan = {'calculation':'REMAINING_FORECAST','calculationQuote':'余下的半年还留有多少',
+                'items':[{'terms':['甲费用'],'scenario':'预计','periodRequest':{'kind':'PERIOD','start':year}},
+                         {'terms':['甲费用'],'scenario':'实际','periodRequest':{'kind':'RANGE','start':{**month,'period':1},
+                                                                           'end':{**month,'period':6}}}]}
+        state = {'request':statement,'comparisonPlan':plan}
+        self.assertEqual(closing_calendar(state),(2032,6))
+        for key, value in [('terms',['乙费用']),('scenario','预算'),('periodRequest',{'kind':'PERIOD','start':year})]:
+            with self.subTest(key=key):
+                bad = deepcopy(plan)
+                bad['items'][1][key] = value
+                self.assertIsNone(closing_calendar({**state,'comparisonPlan':bad}))
+        self.assertIsNone(closing_calendar({**state,'executionPolicy':{'computations':False}}))
+
 
     def test_monthly_plan_uses_each_confirmed_operand_before_inheriting_prior_year(self):
         from analysis_extension.scope_changes import reconcile_period

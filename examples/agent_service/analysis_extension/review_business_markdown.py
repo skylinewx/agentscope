@@ -541,6 +541,13 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
               '、'.join(kinds.get(kind, kind) for kind in item['kinds'])] for item in material_choices])
         lines.extend(['这是执行计划，不代表用户要求已全部覆盖；只选数值不等于来源没有公式。', ''])
     if value.get('stageInstruction'): lines.extend([value['stageInstruction'],''])
+    for run in runs:
+        if run.get('status') != 'COMPLETED' or run.get('runRef') not in locations:
+            continue
+        prior = [locations[ref] for ref in run.get('supersedesRunRefs', []) if ref in locations]
+        if prior:
+            lines.extend([f"{locations[run['runRef']]} 已明确替代{'、'.join(prior)}。"
+                          '核对本次选用产物及实际依赖。旧输入仍可用于核对脚本是否沿用了旧值。', ''])
     if review_targets:
         lines.extend(['本次审核以标注“本次采用”的结果为交付目标；其他结果属于前置计算或探索上下文。'
             '旧计算有误不自动说明当前结果错误：结合实际输入和代码，判断它是否影响本次采用结果。'
@@ -810,7 +817,32 @@ def render_business_markdown(material, aliases, readable_view=None, wire_referen
             lines.extend([f"分月计划「{escape(item.get('label') or '')}」实际核验了 {proof.get('annualMembers')} 个年度项目（{escape(scope)}），"
                           f"{proof.get('monthlyPositions')} 个分项月值，历史来源 {proof.get('historyPositions')} 个分项月值，"
                           f"固定安排覆盖 {proof.get('fixedRuleMembers')} 项，分月编制精度为 {proof.get('places', 2)} 位。"
-                          "正文中的月合计和两版差额均应按已交付月表的金额核对。历史实际、年化估算、月均和比例各用自己的精度。", ''])
+                          "正文中的月合计和两版差额均应按已交付月表的金额核对。历史原值、年化估算、月均和比例各用自己的精度。", ''])
+            if totals := proof.get('annualTotals'):
+                heading('年度额度与已交付月表核对', 4)
+                lines.append('下表按来源额度和交付表的十二个月值精确计算。核对年额和尾差时使用本表，月度分配依据另行审查。')
+                labels = proof.get('memberNames') or {}
+                table(['分项', '年度', '单位', '来源额度', '十二个月合计', '合计减额度'],
+                      [[escape(labels.get(row['member'], row['member'])), escape(row['year']), escape(row['unit']),
+                        escape(row['quota']), escape(row['monthlyTotal']), escape(row['difference'])] for row in totals])
+                checked_weights = [(row, row['historyWeightCheck']) for row in totals if row.get('historyWeightCheck')]
+                if checked_weights:
+                    heading('历史权重逐月复算', 4)
+                    lines.append('每行已用同一分项的实际来源、缺月处理、全年权重及编制精度核对全部列示月份。'
+                                 '核对分摊金额时使用全年权重合计作分母。检查权重选择时仍应对照用户要求。')
+                    def weight_source(row):
+                        totals = '、'.join(f'{y} 年 {n}' for y, n in row['observedTotals'].items())
+                        missing = {'OBSERVED_MEAN':'缺月用该年已观察月均权重', 'ZERO':'缺月权重为零'}.get(
+                            row['missingMonthWeight'], '使用已有月份权重')
+                        method = '合并各年金额' if row['combination'] == 'POOLED' else '先求各年占比'
+                        factors = '、'.join(f'{y} 年 {n}' for y, n in (row.get('yearWeights') or {}).items())
+                        return '，'.join(filter(None, [totals, method, '年度权重 ' + factors if factors else '', missing]))
+                    table(['分项', '历史合计及权重口径', '来源额度', '全年权重合计', '示例月份',
+                           '该月权重', '该月分摊额', '逐月复算相符数'],
+                          [[escape(labels.get(row['member'], row['member'])), escape(weight_source(check)),
+                            escape(row['quota']), escape(check['totalWeight']), escape(check['examplePeriod']),
+                            escape(check['exampleWeight']), escape(check['exampleAmount']), str(check['matchedMonths'])]
+                           for row, check in checked_weights])
             if comparison := proof.get('comparison'):
                 heading('两版分月方案的差额（本版减历史版）', 4)
                 lines.extend([f"两版已按相同年度额度和分项核对 {comparison.get('positions')} 个分项月值。"

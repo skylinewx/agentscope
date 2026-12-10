@@ -168,6 +168,14 @@ def resolve_dependencies(turn):
                 source = turn.service.store.get_source_view(turn.service.owner, base)
                 subset = source_views.match_members(turn, source, choices[chosen])
                 item['sourceRef'] = source_views.register(turn, subset)['sourceRef']
+            if item.get('dataPeriod') and not item.get('compositionSource'):
+                from .budget_preparation import bind_objective_periods
+                # Re-select the actual producer rows when its membership changes, including to empty.
+                if choices[chosen]['rowCount']:
+                    selected = {k: item[k] for k in ('capability', 'sourceRef', 'dataPeriod')}
+                    item['factRefs'] = bind_objective_periods(turn.service, [selected])[0]['factRefs']
+                else:
+                    item.pop('factRefs', None)
 
 
 def pending_members(state):

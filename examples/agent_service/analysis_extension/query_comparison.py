@@ -91,13 +91,29 @@ def _period_quote(caption, question):
     return None
 
 
-def _calendar_caption(caption, scene, question):
-    """Keep the literal time span when the operand also quotes its scenario."""
-    if not scene or not caption or not _period_quote(caption, question):
+def _calendar_caption(caption, scene, question, material_codes=()):
+    """Keep the source period separate from its scenario and reporting grain."""
+    from .budget_period_selection import annual_caption_year, source_period_text
+    if not caption or not _period_quote(caption, question):
         return caption
-    stem = re.escape(scene.removesuffix('数'))
-    calendar = re.sub(r'(?:的)?' + stem + r'(?:数|值)?(?:累计|合计)?$', '', caption).strip()
-    calendar = re.sub(r'^剩余(?=(?:第?[一二三四1-4]季度|[0-9]+月))', '', calendar)
+    calendar = caption
+    if scene:
+        stem = re.escape(scene.removesuffix('数'))
+        calendar = re.sub(r'(?:的)?' + stem + r'(?:数|值)?(?:累计|合计)?$', '', calendar).strip()
+        calendar = re.sub(r'^剩余(?=(?:第?[一二三四1-4]季度|[0-9]+月))', '', calendar)
+    if material_codes:
+        # An annual source may be presented month by month. Shorten its quote
+        # only when the period service has confirmed every month of that year.
+        span = re.sub(r'\s*(?:逐|按|每|分)\s*(?:月(?:份)?|季(?:度)?|年(?:度)?|周|日)$', '', calendar)
+        if span == calendar and scene:
+            # The registered scenario can introduce a description of the measure
+            # after the annual date. A second calendar qualifier still needs resolution.
+            prefix, marker, detail = calendar.partition(scene.removesuffix('数') or scene)
+            if marker and not re.search(r'[0-9年月日周季旬]', detail):
+                span = prefix.rstrip().removesuffix('的').rstrip()
+        year = annual_caption_year(span)
+        if span != calendar and year and tuple(material_codes) == tuple(f'{year}Y{m:04d}' for m in range(1, 13)):
+            return source_period_text(span, question) or calendar
     return calendar or caption
 
 
@@ -140,8 +156,9 @@ def _bind_operand_scene(operand, question, closing_forecast):
     if qualified:
         calendar, standard = qualified.groups()
         point = period.get('start') or {}
+        date_caption = _calendar_caption(caption, standard, question)
         same_year = (period.get('kind') == 'PERIOD' and point.get('type') == 'YEAR' and calendar == '全年'
-                     and (caption == scene or annual_caption_year(caption) == point.get('year')))
+                     and (caption == scene or annual_caption_year(date_caption) == point.get('year')))
         if calendar == caption or same_year or literal_period(calendar, question) == period:
             operand['scenario'] = standard + '数'
             if caption == scene:
@@ -287,7 +304,7 @@ def make_plan(turn, declaration, *, target_scene=None, target_metric=None, conte
                     break
                 calendar_group = grain
         for term in list(shared):
-            match = re.fullmatch(r'(?:(\d{2,4}\s*年)\s*)?(?:按|各|每)(季度|月份|月)', term)
+            match = re.fullmatch(r'(?:(\d{2,4}\s*年)\s*)?(?:按|各|每)(季度|月份|月)(?:列出|列示|展示|分组|汇总)?', term)
             if not match or not re.search(r'(?:按|各|每)' + match[2], question):
                 continue
             caption = match[1]
@@ -377,6 +394,12 @@ def make_plan(turn, declaration, *, target_scene=None, target_metric=None, conte
             item['periodText'] = _period_quote(next(iter(shared_periods)), turn.state['request'])
         period = item.get('periodRequest')
         caption = item.get('periodText')
+        if period and not caption and terms and not any(item.get(k) for k in ('sourceRef', 'contextRef', 'sameAs')):
+            # A shared literal and a structured coordinate on this operand are two
+            # representations of the same date. Send the original words with it.
+            shared_quote = next((term for term, coordinate in shared_periods.items() if coordinate == period), None)
+            if shared_quote:
+                item['periodText'] = caption = _period_quote(shared_quote, question)
         if period and turn and caption:
             item['periodText'] = caption = _calendar_caption(caption, item.get('scenario'), turn.state['request'])
             if not _period_quote(caption, question):
@@ -452,6 +475,8 @@ def make_plan(turn, declaration, *, target_scene=None, target_metric=None, conte
                     carried_axes = {k:v for k,v in inherited.get('dimensions', {}).items() if concept(k) not in changed_axes}
                     item['dimensions'] = {**carried_axes, **item['dimensions']}
                 item = {**inherited, **item}
+            _, _, source_result = _source_result(turn, anchor)
+            _reuse_observed_period(item, source_result, question)
             item.update(_requery_conditions(turn, anchor, item, shared))
             if repeated_terms:
                 _, _, original = _source_result(turn, anchor)
@@ -483,6 +508,8 @@ def make_plan(turn, declaration, *, target_scene=None, target_metric=None, conte
             if repeated_terms or changed:
                 captured, selection, original = _source_result(turn, reference['sourceRef'])
                 _check_source_terms(original, repeated_terms, item.get('scenario'))
+                _reuse_observed_period(item, original, question)
+                changed = bool(item.get('periodRequest') or item.get('scenario') or item.get('dimensions'))
                 if (item.get('scenario') in _source_scene_names(original)
                         and not (item.get('periodRequest') or item.get('dimensions'))):
                     item.pop('scenario')
@@ -504,25 +531,31 @@ def make_plan(turn, declaration, *, target_scene=None, target_metric=None, conte
     all_items = set(range(1, len(items) + 1))
     paired = {i for pair in linked for i in pair} == all_items
     groups = declaration.get('groups', linked if paired else [list(range(1, len(items) + 1))])
-    if (len(items) < 2 or not groups or any(len(g) < 2 or len(set(g)) != len(g) for g in groups)
-            or {i for group in groups for i in group} != set(range(1, len(items) + 1))):
-        raise AnalysisError('INVALID_COMPARISON', 'groups 用从 1 起的项序号，每组至少两项，并覆盖全部项。全部一起比较时省略 groups。')
-    if turn and declaration.get('groups'):
-        _bind_named_counterparts(turn, items, groups, shared)
-    if turn:
-        counterparts = _check_prior_item_coverage(turn, items)
-        if counterparts and not declaration.get('groups'):
+    if turn and not declaration.get('groups'):
+        counterparts = _check_prior_item_coverage(turn, items, declaration.get('priorScope'))
+        if counterparts:
             groups = []
             for index, source_ref in enumerate(counterparts, 1):
                 original = {'id': 'cmp_fact_' + digest(source_ref)[:16], 'sourceRef': source_ref}
                 items.append(original)
                 groups.append([len(items), index])
+    if (len(items) < 2 or not groups or any(len(g) < 2 or len(set(g)) != len(g) for g in groups)
+            or {i for group in groups for i in group} != set(range(1, len(items) + 1))):
+        raise AnalysisError('INVALID_COMPARISON', 'groups 用从 1 起的项序号，每组至少两项，并覆盖全部项。全部一起比较时省略 groups。')
+    if turn and declaration.get('groups'):
+        _bind_named_counterparts(turn, items, groups, shared)
+        if _check_prior_item_coverage(turn, items, declaration.get('priorScope')) and declaration.get('priorScope'):
+            raise AnalysisError('INVALID_COMPARISON', '已选用原值对照，请把原值项加入对应比较组，或省略 groups 自动配对。')
     requested = calculation_quote(question, items, declaration.get('calculationQuote'))
+    operation = declaration.get('calculation')
+    if operation and (operation != 'REMAINING_FORECAST' or not declaration.get('calculationQuote')):
+        raise AnalysisError('INVALID_COMPARISON', '剩余预计测算需要关联用户要求测算的原话和两个来源项。')
     _mark_annual_values(items, question, requested)
     presentation = _period_statistics(question, items, requested)
     return {'items': items, 'shared': shared, 'groups': [[items[i-1]['id'] for i in g] for g in groups],
             **({'declaredScenario': target_scene} if target_scene else {}),
             **({'calculationQuote': requested} if requested else {}),
+            **({'calculation': operation} if operation else {}),
             **({'presentation': presentation} if presentation else {}),
             **({'groupBy': [calendar_group]} if calendar_group else {})}
 
@@ -713,29 +746,45 @@ def _check_source_terms(result, repeated, requested_scene):
         raise AnalysisError('COMPARISON_SOURCE_TARGET', '提供的指标与所选来源不符，请选择对应来源或单列查询项。')
 
 
-def _check_prior_item_coverage(turn, items):
+def _check_prior_item_coverage(turn, items, prior_scope=None):
     # The count refers to previously delivered items, not to the number of new comparison operands.
     question = turn.state.get('request', '')
-    cited = re.search(r'(?:刚才|上面|上述|前面|上次)(?:的)?\s*([两二三四五六七八九十]|[2-9]|10)\s*项\s*(?:数据|结果|预算)?\s*(?:分别|各自|逐项|都)', question)
-    if not cited:
+    cited = re.search(r'(?:刚才|上面|上述|前面|上次)(?:的)?\s*([两二三四五六七八九十]|[1-9][0-9]*)\s*项\s*(?:数据|结果|预算)?\s*(?:分别|各自|逐项|都)', question)
+    if not prior_scope and not cited:
         return
-    number = cited[1].replace('两','二')
-    count = int(number) if number.isdigit() else '二三四五六七八九十'.index(number) + 2
-    delivered = next((ctx for ctx in reversed(turn.state.get('businessContexts', [])) if ctx.get('kind') == 'DELIVERED'), {})
+    contexts = [ctx for ctx in turn.state.get('businessContexts', ()) if ctx.get('kind') == 'DELIVERED']
+    if prior_scope:
+        delivered = next((ctx for ctx in reversed(contexts) if ctx.get('contextRef') == prior_scope['contextRef']), {})
+    else:
+        delivered = contexts[-1] if contexts else {}
     scope = delivered.get('subjectScope') or {}
     if scope.get('basis') != 'DELIVERED_BUSINESS_TABLES':
+        if prior_scope:
+            raise AnalysisError('INVALID_COMPARISON', '所选上下文没有已交付的业务表范围，请从来源目录选择。')
         return
     from .source_views import SELECTION_FIELDS
     def identity(selection):
         return digest({key: selection[key] for key in SELECTION_FIELDS if key in selection})
     expected = {identity(sel) for sel in scope.get('selections', [])}
-    if len(expected) != count:
-        return
+    delivered_selections = expected
+    if prior_scope and prior_scope.get('sourceRefs'):
+        selected = {identity(turn.service.store.get_source_view(turn.service.owner, ref)['selection']) for ref in prior_scope['sourceRefs']}
+        if not selected <= expected:
+            raise AnalysisError('INVALID_COMPARISON', '选择的部分来源须属于指定的那次交付。')
+        expected = selected
+    count = len(expected)
+    if not prior_scope:
+        number = cited[1].replace('两', '二')
+        quoted_count = int(number) if number.isdigit() else '二三四五六七八九十'.index(number) + 2
+        if count != quoted_count:
+            return
     refs = {item[key] for item in items for key in ('sourceRef', 'membersRef', 'coordinateSourceRef') if item.get(key)}
     present = {identity(turn.service.store.get_source_view(turn.service.owner, ref)['selection']) for ref in refs}
+    if prior_scope and (present & delivered_selections) - expected:
+        raise AnalysisError('INVALID_COMPARISON', '此项来自用户所选子集以外的上次结果，请核对比较范围。')
     # A fresh, explicitly scoped lookup can revisit the same form and measure as well.
     fresh = [i for i in items if i.get('form') and not any(i.get(k) for k in ('sourceRef','membersRef','coordinateSourceRef'))]
-    if fresh and expected - present:
+    if not prior_scope and fresh and expected - present:
         from .adapters.budget_v2 import receipt_from_capture
         from .query_lineage import selected_result_sets
         for selection in scope['selections']:
@@ -759,13 +808,23 @@ def _check_prior_item_coverage(turn, items):
     # A changed-coordinate lookup uses the previous selection as MEMBERS.
     # When each previous value is itself a comparand, include its observed
     # FACTS as well. A request that only switches the lookup keeps the new values.
-    comparison = question[cited.end():]
-    if (len(items) == count and re.match(r'\s*(?:和|与|跟|同)', comparison)
+    comparison = question[cited.end():] if cited else ''
+    include_previous = prior_scope.get('includePreviousValues', False) if prior_scope else bool(re.match(r'\s*(?:和|与|跟|同)', comparison)
             and re.search(r'对比|比较|对照|比一[比下]|相比|比比', comparison)
-            and not re.search(r'(?:只|仅)(?:需|要)?(?:列|给|展示|显示)|(?:不用|无需|不要)重复',question)):
+            and not re.search(r'(?:只|仅)(?:需|要)?(?:列|给|展示|显示)|(?:不用|无需|不要)重复',question))
+    if not include_previous:
+        return
+    if prior_scope:
+        original = {identity(turn.service.store.get_source_view(turn.service.owner, item['sourceRef'])['selection'])
+                    for item in items if item.get('sourceRef')}
+        if expected <= original:
+            return
+    if len(items) == count:
         sources = [item.get('membersRef') or item.get('coordinateSourceRef') for item in items]
         if all(sources) and len(set(sources)) == count:
             return sources
+    if prior_scope:
+        raise AnalysisError('INCOMPLETE_COMPARISON_SCOPE', '原值与新条件无法逐项配对，请在比较项中选择原值来源并指定对照组。')
 
 
 def _source_result(turn, source_ref):
@@ -804,6 +863,27 @@ def _source_period_caption(caption, rows):
             dates.add(label[len(scene):])
     return any(period_code(date) == period or
                (period[4:] == 'N0001' and annual_caption_year(date) == int(period[:4])) for date in dates)
+
+
+def _reuse_observed_period(item, source, question):
+    """A display label on a selected result can repeat a proven coordinate in a follow-up."""
+    from .budget_period_selection import type_code
+    from .period_trends import observed_period
+    request = item.get('periodRequest') or {}
+    caption = item.get('periodText')
+    point = request.get('start') or {}
+    if (not caption or _period_quote(caption, question) or set(request) != {'kind','start'}
+            or request['kind'] != 'PERIOD' or set(point) - {'year','type','period'}
+            or type(point.get('year')) is not int):
+        return
+    kind = type_code(point.get('type'))
+    number = point.get('period', 1 if kind == 'N' else None)
+    rows = source.get('rows') or []
+    if (kind in ('N','J','Y') and type(number) is int
+            and {observed_period(r) for r in rows} == {f"{point['year']:04d}{kind}{number:04d}"}
+            and _source_period_caption(caption, rows)):
+        item.pop('periodRequest')
+        item.pop('periodText')
 
 
 def _requery_conditions(turn, source_ref, changes, shared=()):
@@ -1217,6 +1297,19 @@ async def execute(turn, plan, reader):
             messages.append('、'.join(ids) + '：' + str(error))
         finally:
             await phase(turn, 'QUERYING', 'COMPLETE' if run.get('complete') else 'FAILED', operation_id=operation)
+    if messages and len(runs) == 1 and 'supersededRuns' not in plan:
+        for ref in runs[0]['refs']:
+            capture = turn.service.store.get_capture(turn.service.owner, ref)
+            if capture.get('originalToolName') != 'execute_budget_query':
+                continue
+            try:
+                receipt = turn.service.sources.for_capture(capture).raw_receipt(capture['response'])
+            except AnalysisError:
+                continue
+            extra = _unbound_shared_titles(plan, capture['request'], receipt)
+            if extra:
+                plan.update(shared=[t for t in plan['shared'] if t not in extra], supersededRuns=runs, runs=[])
+                return await execute(turn, plan, reader)
     if messages and _restore_shared_scene(plan, turn.state['request']):
         return await execute(turn, plan, reader)
     if messages and (corrected := _dictionary_comparison(plan, turn.state['request'])):
@@ -1229,12 +1322,16 @@ async def execute(turn, plan, reader):
         pieces = _split_terms(items)
         if pieces and len(list(requests(plan))) == 1:
             question = turn.state['request']
-            pieces = sorted(pieces, key=question.find)
-            literal = re.search(r'\s*(?:以及|及|与|和)\s*'.join(map(re.escape, pieces)), question)
-            if literal and not re.search(r'对比|比较|分别|各自|哪个更', question.replace(literal[0], '')):
+            unassigned = runs[0].get('unassignedPhrases') or []
+            literal = _dictionary_member(question, pieces, unassigned)
+            if not unassigned and all(question.count(piece) == 1 for piece in pieces):
+                # Older services can reject a draft without naming the missing member.
+                # The quoted span is a search candidate until the native result confirms it.
+                literal = question[min(question.index(p) for p in pieces):max(question.index(p) + len(p) for p in pieces)]
+            if literal and not plan.get('calculationQuote') and not re.search(r'对比|比较|分别|各自|哪个更', question.replace(literal, '')):
                 _, probe = next(requests(plan))
                 original = probe['intentDraft']['targets'][0]
-                probe['intentDraft'].update(targets=[{**original, 'id': 'member', 'businessPhrases': [{'text': literal[0]}]}],
+                probe['intentDraft'].update(targets=[{**original, 'id': 'member', 'businessPhrases': [{'text': literal}]}],
                                             relations=[])
                 scopes = probe['intentDraft'].get('dimensionScopes', [])
                 if scopes:
@@ -1258,6 +1355,30 @@ async def execute(turn, plan, reader):
             lines.append('\n用户要求“' + plan['calculationQuote'] + '”。' + instruction + '。答复时列出参与比较的数值和运算方向。应用已返回空值时说明可比较的范围。')
         return '\n'.join(lines)
     return '已取得比较所需的回执，宿主正在核对并交付结果表。'
+
+
+def _unbound_shared_titles(plan, request, receipt):
+    """Retry a fresh comparison without an unsupported model-added title restriction."""
+    from .budget_dimensions import SYSTEM_DIMENSIONS
+    if (receipt.get('status') != 'FAILED' or (receipt.get('error') or {}).get('code') != 'BUDGET_TARGET_UNRESOLVED'
+            or request.get('contextText') or (request.get('conditionContext') or {}).get('conditions')
+            or (request.get('basis') or {}).get('kind', 'INTENT') != 'INTENT'
+            or any(i.get(k) for i in plan['items'] for k in ('sourceRef','membersRef','coordinateSourceRef'))):
+        return set()
+    targets = (receipt.get('data') or {}).get('targets') or []
+    if {t.get('logicalTargetId') or t.get('id') for t in targets} != {i['id'] for i in plan['items']}:
+        return set()
+    question = ''.join(request.get('question', '').split())
+    unbound = {t for t in plan.get('shared', ()) if ''.join(t.split()) not in question}
+    for target in targets:
+        # Keep the original subject and every typed coordinate. A failed title
+        # alone is insufficient proof when no literal business member was bound.
+        if not any(term.get('term') and ''.join(term['term'].split()) in question and
+                   any(c.get('baseDataCode') and c['baseDataCode'] not in SYSTEM_DIMENSIONS
+                       for c in term.get('anyOf', ())) for term in target.get('allOf', ())):
+            return set()
+        unbound.intersection_update(target.get('titleTerms') or ())
+    return unbound
 
 
 def _restore_shared_scene(plan, question):
@@ -1305,6 +1426,13 @@ def _split_terms(items, form_names=()):
     return terms
 
 
+def _dictionary_member(question, pieces, phrases):
+    names = {phrase.strip() for phrase in phrases if phrase.strip()}
+    names = {name for name in names if name in question and all(
+        piece != name and piece in name and piece not in question.replace(name, '') for piece in pieces)}
+    return names.pop() if len(names) == 1 else None
+
+
 def _dictionary_comparison(plan, question):
     """Restore a dictionary-reported compound while preserving each separately requested coordinate."""
     runs = plan.get('runs', [])
@@ -1319,11 +1447,9 @@ def _dictionary_comparison(plan, question):
         pieces = _split_terms(same_scope)
         if not pieces or any(len(item['terms']) != 1 for item in same_scope):
             return None
-        pattern = r'\s*(?:以及|及|与|和)\s*'.join(map(re.escape, sorted(pieces, key=question.find)))
-        names = {p.strip() for p in run['unassignedPhrases'] if p.strip() in question and re.fullmatch(pattern, p.strip())}
-        if len(names) != 1:
+        name = _dictionary_member(question, pieces, run['unassignedPhrases'])
+        if not name:
             return None
-        name = names.pop()
         if items and items[0]['terms'] != [name]:
             return None
         item = {**same_scope[0], 'terms': [name]}
@@ -1342,8 +1468,12 @@ def _dictionary_comparison(plan, question):
 
 def _same_split_attempt(attempt, successful, pieces, form_names):
     """A rejected draft can be superseded when only the spelling and placement of its terms changed."""
-    for key in ('scope', 'conditionContext', 'groupBy', 'basis', 'purpose', 'selection'):
+    for key in ('scope', 'conditionContext', 'groupBy', 'purpose'):
         if attempt.get(key) != successful.get(key):
+            return False
+    # The query contract supplies these same defaults to an omitted selection or basis.
+    for key, default in (('basis', {'kind': 'INTENT'}), ('selection', 'CELLS')):
+        if attempt.get(key, default) != successful.get(key, default):
             return False
     before, after = (request.get('intentDraft') or {} for request in (attempt, successful))
     if (set(before) - {'targets','sharedConditions','relations','dimensionScopes'}
@@ -1372,7 +1502,8 @@ def _same_split_attempt(attempt, successful, pieces, form_names):
         if len(terms) != 1:
             return False
         fragments.extend(terms)
-    return sorted(fragments) == sorted(pieces)
+    whole = texts(after['targets'][0].get('businessPhrases', ())).difference(form_names)
+    return sorted(fragments) == sorted(pieces) or (len(fragments) == 1 and set(fragments) == whole)
 
 
 def corrected_member_target(turn, plan):
@@ -1419,6 +1550,9 @@ def corrected_member_target(turn, plan):
                               and all(i.get('code') == 'TARGET_DISCOVERY_UNRESOLVED' for i in issues))
                 if code != 'QUERY_DRAFT_INCOMPLETE' and not unresolved:
                     return None
+                if (not accepted or failed_data.get('resultSets')
+                        or request != accepted[0] and not _same_split_attempt(request, *accepted)):
+                    return None
                 continue
             if cap.get('captureRef') in registered or raw.get('status') not in ('SUCCEEDED', 'PARTIAL'):
                 return None
@@ -1446,17 +1580,35 @@ def corrected_member_target(turn, plan):
                 or not sets or not period_groups and any(len(rs.get('rows', [])) != 1 for rs in sets)
                 or (request.get('basis') or {}).get('kind', 'INTENT') != 'INTENT'):
             return None
-        names = set.intersection(*[{m['label'] for m in rs.get('resolvedTerms', []) if m.get('label')
-                                   and m['label'] == m.get('term') and m.get('objectCode') and m.get('baseDataCode')}
-                                  for rs in sets])
+        members = [{(m['baseDataCode'], m['objectCode'], m['label']) for m in rs.get('resolvedTerms', [])
+                    if m.get('label') and m['label'] == m.get('term') and m.get('objectCode') and m.get('baseDataCode')}
+                   for rs in sets]
         forms = {(rs.get('context') or {}).get('formName') for rs in sets}
         form_names = forms if len(forms) == 1 and None not in forms else set()
         terms = _split_terms(plan['items'], form_names)
         if not terms:
             return None
         question = request['question']
-        if not any(name in question and all(term != name and term in name for term in terms)
-                   and not re.search(r'对比|比较|分别|各自|哪个更', question.replace(name, '')) for name in names):
+        candidates = [{member for member in found if member[2] in question
+                       and all(term != member[2] and term in member[2] for term in terms)} for found in members]
+        if any(len(found) != 1 for found in candidates):
+            return None
+        members = [next(iter(found)) for found in candidates]
+        names = {member[2] for member in members}
+        if len(names) != 1:
+            return None
+        if len(set(members)) > 1:
+            # One requested label can have independent readings in different forms.
+            # Keep every source, including a confirmed empty cell, visible in the normal point-query table.
+            form_keys = {(result.get('context', {}).get('target') or {}).get('formBindingKey') for result in sets}
+            if (not all(forms) or len(forms) != len(sets) or not all(form_keys) or len(form_keys) != len(sets)
+                    or any(row.get('dimensions', {}).get(axis) != code or not row.get('originRefs')
+                           for result, (axis, code, _) in zip(sets, members) for row in result['rows'])):
+                return None
+        name = names.pop()
+        outside = question.replace(name, '')
+        if (plan.get('calculationQuote') or any(term in outside for term in terms)
+                or re.search(r'对比|比较|分别|各自|哪个更', outside)):
             return None
         corrected.append(targets[0]['id'])
         accepted = (request, terms, form_names)

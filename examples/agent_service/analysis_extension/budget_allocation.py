@@ -8,6 +8,43 @@ else:
     from numeric_policy import decimal_value
 
 
+def historical_month_weights(history, targets, missing=None, combination='POOLED', year_weights=None):
+    """Combine comparable months using their full source periods. None is an observed empty cell."""
+    years = {}
+    for period, value in history.items():
+        years.setdefault(period[:4], {})[period[5:]] = None if value is None else Decimal(str(value))
+    if not years or combination not in ('POOLED', 'YEAR_SHARES'):
+        raise ValueError('请选择已取得历史回执的年度及其合并方式。')
+    if year_weights is not None and (set(year_weights) != set(years) or
+            any(not Decimal(str(v)).is_finite() or Decimal(str(v)) < 0 for v in year_weights.values())
+            or not any(Decimal(str(v)) for v in year_weights.values())):
+        raise ValueError('年度权重须覆盖每个选定历史年度，且为非负数，合计大于零。')
+    months = {p[5:] for p in targets}
+    result = dict.fromkeys(months, Decimal(0))
+    covered = set()
+    has_nonzero_source = False
+    for year, values in years.items():
+        observed = [v for v in values.values() if v is not None]
+        if missing == 'OBSERVED_MEAN' and observed:
+            mean = sum(observed) / len(observed)
+            weights = {m: values[m] if values.get(m) is not None else mean for m in months}
+        else:
+            weights = {m: v or Decimal(0) for m, v in values.items() if m in months}
+        covered.update(weights)
+        total = sum(weights.values())
+        factor = Decimal(str(year_weights[year])) if year_weights is not None else Decimal(1)
+        has_nonzero_source |= bool(factor and any(observed))
+        if combination == 'YEAR_SHARES' and factor and not total and any(weights.values()):
+            raise ValueError(f'{year} 年正负金额抵销后净额为零，无法计算该年度占比。')
+        for month, value in weights.items():
+            result[month] += factor * (value / total if combination == 'YEAR_SHARES' and total else value)
+    if covered != months and missing != 'ZERO':
+        raise ValueError('历史窗口覆盖部分月份，请明确窗口外月份的权重，可选 OBSERVED_MEAN。')
+    if has_nonzero_source and not sum(result.values()):
+        raise ValueError('选定历史的合并权重净额为零，无法按净额占比分摊。')
+    return {p: result[p[5:]] for p in targets}
+
+
 def base_unit(row, other=None):
     factors = {'分': Decimal('0.01'), '角': Decimal('0.1'), '元': 1, '千元': 1000, '万元': 10000, '亿元': 100000000}
     label = row.get('unit') or ''
@@ -166,7 +203,7 @@ def remaining_forecast(annual, actuals, *, actual_scenario, target_period=None, 
             'asOfPeriod': as_of_period, 'method': method, 'inputRefs': refs}
 
 
-def allocate_periods(total, weights, *, fixed=None, places=2, unit_price=None):
+def allocate_periods(total, weights, *, fixed=None, places=2, unit_price=None, signed_weights=False):
     """Allocate in caller-specified period order; source facts and fixed amounts stay exact."""
     if not isinstance(weights, dict) or not weights or type(places) is not int or not 0 <= places <= 16:
         raise ValueError('请提供有序的时期权重和 0—16 位金额精度。')
@@ -182,7 +219,7 @@ def allocate_periods(total, weights, *, fixed=None, places=2, unit_price=None):
     total = exact_amount(total)
     amounts = {p: exact_amount(v) for p, v in fixed.items()}
     active = {p: decimal_value(w) for p, w in weights.items() if p not in amounts}
-    if any(w < 0 for w in active.values()):
+    if not signed_weights and any(w < 0 for w in active.values()):
         raise ValueError('分配权重应为非负数；存在冲销或退费时需要另选并披露分配依据。')
     left = total - sum(amounts.values())
     if unit_price is not None:
@@ -200,7 +237,7 @@ def allocate_periods(total, weights, *, fixed=None, places=2, unit_price=None):
             raise ValueError('剩余额度需要有值且合计大于零的权重。')
         units = int(abs(left) / quantum)
         exact = {p: units * Fraction(w) / weight_sum for p, w in active.items()}
-        rounded = {p: int(n + Fraction(1, 2)) for p, n in exact.items()}
+        rounded = {p: (1 if n >= 0 else -1) * int(abs(n) + Fraction(1, 2)) for p, n in exact.items()}
         delta = units - sum(rounded.values())
         order = sorted(active, key=lambda p: exact[p] - rounded[p], reverse=delta > 0)
         for p in order[:abs(delta)]:

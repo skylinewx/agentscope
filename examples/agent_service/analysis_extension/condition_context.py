@@ -1,13 +1,104 @@
 """Conversation turns and native condition references for budget queries."""
 from copy import deepcopy
 import re
+from typing import NamedTuple
 
 from .models import AnalysisError, digest
 from .budget_dimensions import SYSTEM_DIMENSIONS
 
 
+class _AllocationOperand(NamedTuple):
+    batch: dict
+    scenario: str | None
+    period_text: str | None = None
+    cumulative_quotes: tuple = ()
+
+
+def _declared_operands(window, question, targets, selected):
+    # Bind this read to the declared segment and pass its companions to the native resolver.
+    from .allocation_calendar import annual_request, calendar_request, material_months
+    from .budget_period_selection import source_period_text
+    from .dimension_scopes import scenario_name
+    from .query_comparison import _calendar_caption
+    receipts = window.get('calendarReceipts') or {}
+    if not selected:
+        return None
+    parts = []
+    year = window.get('quotaYear')
+    if year:
+        quota = annual_request(year)
+        parts.append((quota, str(year) + '年', window.get('annualScenario', 'BUDGET'), quota))
+    for segment in window['referencePeriods']:
+        parts.append((segment['periodRequest'], segment.get('periodText'), segment['scenario'], calendar_request(segment)))
+    history_years = sorted({code[:4] for code in window.get('forecastBalancePeriods', {})})
+    balance_start = len(parts)
+    for y in history_years:
+        annual = annual_request(y)
+        parts.append((annual, str(y) + '年', 'FORECAST', annual))
+    annual_read = selected.get('kind') == 'PERIOD' and (selected.get('start') or {}).get('type') == 'YEAR'
+    resolved_parts = []
+    for period, label, scenario, native in parts:
+        receipt = receipts.get(digest(native))
+        if not receipt:
+            return None
+        resolved_parts.append((period, label, scenario, receipt['periodCodes']))
+    own = material_months(selected, receipts)
+    if not own:
+        matches = [codes for period, _, _, codes in resolved_parts if period == selected]
+        if len(matches) != 1:
+            return None
+        own = matches[0]
+    peers, direct, sums = [], [], []
+    ids = {t['id'] for t in targets}
+    for index, (period, label, scenario, codes) in enumerate(resolved_parts, 1):
+        scene = next((s for s in (scenario, scenario_name(scenario)) if s and s in question), None)
+        # Stored scenario codes and formatted captions identify coordinates;
+        # only words from the question can serve as quoted period evidence.
+        unique_label = label and sum(part[1] == label for part in parts) == 1
+        caption = _calendar_caption(label, scene, question, codes) if unique_label else None
+        literal = source_period_text(caption, question) if caption else None
+        if not literal and len({c[:4] for c in codes}) == 1:
+            source_year = codes[0][:4]
+            literal = source_period_text(source_year + '年', question) or source_period_text(source_year, question)
+        # A second mention of the same verified interval can be the
+        # operand of a cumulative calculation elsewhere in the question.
+        # A named cumulative scenario remains an ordinary scenario lookup.
+        prefix = tuple(f'{codes[0][:4]}Y{n:04d}' for n in range(1, len(codes) + 1)) if codes else ()
+        if (scene and tuple(codes) == prefix and len(codes) > 1
+                and len({tuple(c) for _, _, s, c in resolved_parts
+                         if scenario_name(s) == scenario_name(scenario) and len(c) == len(codes)}) == 1):
+            pattern = (rf'(?<![此之])(?P<period>前\s*{len(codes)}\s*个?\s*月)\s*(?:的\s*)?'
+                       + re.escape(scene.removesuffix('数')) + r'(?:数|值)?\s*(?:的\s*)?累计(?!数?情景|科目|单元格)')
+            for match in re.finditer(pattern, question):
+                if match.group() in sums:
+                    continue
+                key = f'cumulative{index}'
+                while key in ids:
+                    key += '_'
+                ids.add(key)
+                peers.append({'targetId':key, 'periodText':match['period'], 'scenario':scene, 'terms':[]})
+                sums.append(match.group())
+        if set(own) <= set(codes) and (index <= balance_start or annual_read):
+            direct.append((scene, literal if tuple(own) == tuple(codes) else None))
+            continue
+        key = f'otherPeriod{index}'
+        while key in ids:
+            key += '_'
+        ids.add(key)
+        peer = {'targetId': key, 'terms': []}
+        if literal:
+            peer['periodText'] = literal
+        if scene:
+            peer['scenario'] = scene
+        if len(peer) > 2:
+            peers.append(peer)
+    if len(direct) != 1 or not peers:
+        return None
+    return _AllocationOperand({'targetIds': [t['id'] for t in targets], 'peers': peers}, *direct[0], tuple(sums))
+
+
 def _allocation_operands(state, request):
-    """Identify the two dated operands of the declared monthly plan from user evidence."""
+    """Register the separate quota and historical periods supporting the current material read."""
     window = state.get('allocationHistory') or {}
     periods = window.get('periods') or []
     if not periods or state.get('mode') not in ('ANALYSIS', 'REPORT') or request.get('selection', 'CELLS') != 'CELLS':
@@ -17,20 +108,23 @@ def _allocation_operands(state, request):
     if not targets or draft.get('valueFilter') or not all(t.get('id') for t in targets):
         return None
     question = state['request']
-    history_year = int(periods[0][:4])
+    if 'referencePeriods' in window:
+        return _declared_operands(window, question, targets, (request.get('scope') or {}).get('periodRequest'))
+    history_years = {int(period[:4]) for period in periods}
     year_pattern = r'(?<!\d)((?:19|20)\d{2})\s*年'
     year_mentions = list(re.finditer(year_pattern, question))
     quotes = {int(m[1]): m[0] for m in year_mentions}
-    if len(quotes) != 2 or history_year not in quotes:
+    target_years = quotes.keys() - history_years
+    if len(target_years) != 1 or not history_years.intersection(quotes):
         return None
-    plan_year, = quotes.keys() - {history_year}
+    plan_year, = target_years
     structured = (request.get('scope') or {}).get('periodRequest') or {}
     bound = {structured[key]['year'] for key in ('start', 'end') if (structured.get(key) or {}).get('year')}
     captions = {int(m[1]) for target in targets for m in re.finditer(r'((?:19|20)\d{2})\s*年', target.get('periodText') or '')}
     own = bound | captions
-    if len(own) != 1:
+    if not own or len(own) > 1 and not own <= history_years:
         return None
-    if not own <= quotes.keys():
+    if not own <= history_years | {plan_year}:
         from .allocation_evidence import previous_allocation_window
         previous = previous_allocation_window(state)
         if not previous or {int(p[:4]) for p in previous['periods']} != own:
@@ -44,28 +138,48 @@ def _allocation_operands(state, request):
             while key in active:
                 key += '_'
             peers.append({'targetId': key, 'periodText': quote, 'terms': []})
-        return {'targetIds': active, 'peers': peers}, '实际'
-    peer = window['quote'] if plan_year in own else quotes[plan_year]
-    peer_id = 'historyPeriod' if plan_year in own else 'planPeriod'
-    active = [t['id'] for t in targets]
-    while peer_id in active:
-        peer_id += '_'
-    peer_year = history_year if plan_year in own else plan_year
+        return _AllocationOperand({'targetIds': active, 'peers': peers}, '实际')
     scenarios = {year: set() for year in quotes}
     for mention in year_mentions:
         clause = re.split(r'[，。；！？,;!?\n]|' + year_pattern, question[mention.end():], maxsplit=1)[0]
         scenarios[int(mention[1])].update(re.findall(r'(?:预算|实际|预计)(?!数?(?:表|任务|系统))(?:数)?', clause))
-    own_scenarios = scenarios[own.pop()]
-    result = {'targetId': peer_id, 'periodText': peer, 'terms': []}
-    if len(scenarios[peer_year]) == 1:
-        result['scenario'] = next(iter(scenarios[peer_year]))
-    return {'targetIds': active, 'peers': [result]}, next(iter(own_scenarios)) if len(own_scenarios) == 1 else None
+    historical_scenes = set().union(*(scenarios.get(y, set()) for y in history_years))
+    own_scenarios = scenarios[plan_year] if plan_year in own else historical_scenes
+    active = [target['id'] for target in targets]
+    taken = set(active)
+    peers = []
+
+    def add_peer(period, scenes):
+        key = 'otherPeriod' + str(len(peers) + 1)
+        while key in taken:
+            key += '_'
+        taken.add(key)
+        peer = {'targetId': key, 'periodText': period, 'terms': []}
+        if len(scenes) == 1:
+            peer['scenario'] = next(iter(scenes))
+        peers.append(peer)
+
+    if plan_year not in own:
+        add_peer(quotes[plan_year], scenarios[plan_year])
+    # Each peer is one literal calendar expression. Punctuation joining two
+    # independent years belongs to the user's sentence, not a period address.
+    for caption in dict.fromkeys(re.split(r'[、,，]|以及|和|与|及', window['quote'])):
+        years = {int(m[1]) for m in re.finditer(year_pattern, caption)}
+        remaining = years - own
+        if remaining and not years.intersection(own):
+            add_peer(caption.strip(), historical_scenes)
+        else:
+            for year in sorted(remaining):
+                add_peer(quotes[year], historical_scenes)
+    if not peers:
+        return None
+    return _AllocationOperand({'targetIds': active, 'peers': peers}, next(iter(own_scenarios)) if len(own_scenarios) == 1 else None)
 
 
 def allocation_period_batch(state, request):
     """Pass the companion period to native resolution without widening this material read."""
     operands = _allocation_operands(state, request)
-    return operands[0] if operands else None
+    return operands.batch if operands else None
 
 
 def annual_allocation_operand(state, request):
@@ -147,17 +261,62 @@ def bind_allocation_scenario(state, request):
     operands = _allocation_operands(state, request)
     if operands:
         _bind_allocation_parent(state, request)
-    if not operands or not operands[1]:
+        window = state.get('allocationHistory') or {}
+        if 'referencePeriods' in window and window.get('quotaYear'):
+            from .allocation_calendar import annual_request, material_months
+            from .budget_period_selection import annual_caption_year, literal_period, source_period_text
+            from .query_comparison import _calendar_caption
+            if operands.period_text:
+                calendars = window.get('calendarReceipts') or {}
+                selected = material_months(request['scope']['periodRequest'], calendars)
+                for target in request['intentDraft']['targets']:
+                    caption = target.get('periodText')
+                    if not caption:
+                        target['periodText'] = operands.period_text
+                    elif source_period_text(caption, state['request']):
+                        target['periodText'] = _calendar_caption(caption, operands.scenario, state['request'], selected)
+                    else:
+                        # Reformat an equivalent calendar only. Conflicting dates
+                        # stay visible to the budget service and its recovery path.
+                        calendar = literal_period(caption, caption)
+                        year = annual_caption_year(caption)
+                        if year is not None:
+                            calendar = annual_request(year)
+                        if calendar and selected and material_months(calendar, calendars) == selected:
+                            target['periodText'] = operands.period_text
+            months = material_months(annual_request(window['quotaYear']), window.get('calendarReceipts') or {})
+            if months:
+                # The months of the proposed table describe its output grain even
+                # while the source read is for an annual limit or a different year.
+                presentation = request['intentDraft'].setdefault('presentation', {})
+                presentation['allocationMonths'] = '、'.join(f'{int(code[5:])}月' for code in months)
+                if window.get('plans') and '合计' in state['request']:
+                    presentation['statistics'] = '、'.join(dict.fromkeys(
+                        [*filter(None, presentation.get('statistics', '').split('、')), '合计']))
+                if operands.cumulative_quotes:
+                    presentation['periodAggregation'] = '、'.join(dict.fromkeys(
+                        [*filter(None, presentation.get('periodAggregation', '').split('、')), *operands.cumulative_quotes]))
+    if not operands or not operands.scenario:
         return
     draft = request['intentDraft']
-    from .dimension_scopes import concept
+    from .dimension_scopes import concept, scenario_name
+    active_scene = operands.scenario
+    part = (request.get('scope') or {}).get('periodRequest') or {}
+    start = part.get('start') or {}
+    history = state.get('allocationHistory') or {}
+    if (part.get('kind') == 'PERIOD' and start.get('type') == 'YEAR' and scenario_name(active_scene) == '预计'
+            and str(start.get('year')) in {p[:4] for p in history.get('forecastBalancePeriods', {})}
+            and request.get('purpose', 'QUERY') == 'QUERY' and request.get('selection', 'CELLS') == 'CELLS'):
+        request['purpose'] = 'PREPARE_MATERIALS'
+    declared = (state.get('allocationHistory') or {}).get('periodScenarios', {})
+    candidates = {scenario_name(s) for s in [active_scene, *declared.values(), 'BUDGET', 'ACTUAL', 'FORECAST']}
     for target in draft['targets']:
         explicit_scope = any(concept(s.get('dimensionHint')) == '情景'
                              and (not s.get('targetIds') or target['id'] in s['targetIds'])
                              for s in draft.get('dimensionScopes', []))
         phrases = [*draft.get('sharedConditions', []), *target.get('businessPhrases', [])]
-        if not explicit_scope and not any(re.fullmatch(r'(预算|实际|预计)(?:数|值)?', p.get('text') or '') for p in phrases):
-            target.setdefault('businessPhrases', []).append({'text': operands[1]})
+        if not explicit_scope and not any(scenario_name(p.get('text')) in candidates for p in phrases):
+            target.setdefault('businessPhrases', []).append({'text': operands.scenario})
 
 
 def system_scope(record):

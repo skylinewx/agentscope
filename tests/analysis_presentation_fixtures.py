@@ -8,6 +8,26 @@ from analysis_extension.service import AnalysisService
 from analysis_extension.store import AnalysisStore
 
 
+def calendar_reply(requests):
+    """Standalone monthly application fixture for the default Gregorian test data."""
+    from analysis_extension.models import digest
+    def bound(point, end, reference):
+        year = point.get('year') or (int(reference[:4]) + point['yearOffset'])
+        kind = point['type']
+        width = {'YEAR': 12, 'HALF_YEAR': 6, 'QUARTER': 3, 'MONTH': 1}[kind]
+        offset = (point.get('period', 1) - 1) * width
+        return year * 12 + offset + (width - 1 if end else 0)
+    items = []
+    for request in requests:
+        end = request.get('end') or request['start']
+        start = request.get('start') or {**end, 'type': 'YEAR', 'period': 1}
+        anchor = request.get('referencePeriod') or request.get('referenceDate')
+        months = [f'{i//12:04d}Y{i%12+1:04d}' for i in range(bound(start, False, anchor), bound(end, True, anchor)+1)]
+        items.append({'periodCodes': months, 'taskPeriodType': 'Y', 'ruleVersion': 'fixture-civil',
+                      'resolutionId': digest(request)})
+    return 'calendar-' + digest(requests), {'action':'resolvePeriods', 'status':'SUCCEEDED', 'periodResolutions': items}
+
+
 class PresentationCase(IsolatedAsyncioTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -21,6 +41,9 @@ class PresentationCase(IsolatedAsyncioTestCase):
         async def authorize():
             pass
         self.service = AnalysisService(self.store, OWNER, authorize, self.rules, delivery=self.delivery)
+        async def calendar(turn, requests):
+            return calendar_reply(requests)
+        self.service.calendar_reader = calendar
 
     async def publish(self, values=("100", "-1033.14", "-8300"), unit="元"):
         ref, selectors, scope = saved_fixture(self.store, values, unit=unit)

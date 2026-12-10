@@ -773,6 +773,7 @@
         "markdown": {"type": "string", "maxLength": 524288},
         "forecastExcerpt": {"type": "string", "minLength": 1, "maxLength": 32768},
         "figureSources": {"type": "array", "items": {"type": "string"}},
+        "answerOutputRefs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
         "allocationOutputRefs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
         "allocationBaselines": {
           "type": "object",

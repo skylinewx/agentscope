@@ -1,4 +1,5 @@
 """Readable task decisions; host-owned historical proof stays in persisted state."""
+from .allocation_evidence import plan_for_reference
 from .business_tables import encode
 
 
@@ -21,40 +22,41 @@ def render(value):
         else:
             sections.append(f"上轮有 {components['count']} 个直接分项。AnalysisInspect 使用 analysisRef={components['analysisRef']}，section=derived。")
     if basis := value.get('allocationBasis'):
-        sections.append('分月依据取自 ' + cell(basis['historyPeriod']) + '。' + basis['verification'])
-        sections.append('用 AnalysisPython 的 monthlyPlan 编制逐项月表，输出名 monthly_plan。'
-                        '以年度额度所在的情景和时期、分项维度与成员定位各项，指定历史实际情景和金额精度。'
-                        '用户点名的分项可以逐项取数。如果给出了合计科目而分项直接定位失败，'
-                        '或者用户只说明合计项，查询该合计的年度预算和逐月历史实际，分别声明 DATA_COMPOSITION。'
-                        '按实际返回的表内构成与用户点名的分项逐一对照，使用分项自身的金额。'
-                        '业务表名用于限定表样，预算任务可从表样绑定取得。'
-                        '年度额度查询使用年度时期，逐月分组用于历史输入和最终月表。')
+        sections.append(('分月依据取自 ' + cell(basis['historyPeriod']) + '。' if basis['historyPeriod'] else '按已登记的业务安排编制。') + basis['verification'])
+        if basis.get('referencePeriods'):
+            sections.append('选用的来源期间和情景：' + cell(basis['referencePeriods']))
+        if not value.get('allocationInputs'):
+            sections.append('用 AnalysisPython 的 monthlyPlan 编制月表。按本轮选定的科目取年度额度。需要历史数据时，再取各参考期间和情景的金额。'
+                            '用户要求各分项分别编制时，通过 DATA_COMPOSITION 取年度额度的直接分项，再用 AnalysisBuild 采用回执。'
+                            '年度单元格取全年，逐月分组用于历史输入和最终月表。')
+        if basis.get('plans'):
+            sections.append('按声明的方案编制；monthlyPlan 或 allocation 的 planId 对应该版标识。' + cell(basis['plans']))
         if comparison := basis.get('historicalComparison'):
             sections.append('上次指定的历史版依据为 ' + cell(comparison['historyPeriod']) + '。' + comparison['next']
-                            + ' 两版输入同时存在时，分别指定 monthlyPlan.historyPeriod，规则版用 GUIDED。')
+                            + ' 重建对照版时用 monthlyPlan.referenceBasis=PREVIOUS，原版也可用 monthlyPlan.historyPeriod 指明已登记的期间。本轮沿用自己的参考期间和情景。')
         if basis.get('next'):
             sections.append(basis['next'])
         if basis.get('annualParentQuery'):
-            sections.append('先取合计科目的年度预算，目标用 DATA_COMPOSITION。按该年度单元格的直接分项取历史实际并编制月表。'
+            sections.append('先取合计科目的年度预算，目标用 DATA_COMPOSITION。按该年度单元格的直接分项取指定情景的历史金额并编制月表。'
                             '年度取数使用下列参数，保留年度时期和空分组。多张表同时命中时，按已确认的表样选择，并保留各表的空值状态。\n' + cell(basis['annualParentQuery']))
         if basis.get('memberQueries'):
-            sections.append('已按原问列出的分项准备两次 execute_budget_query 的取数条件。'
-                            '先取年度额度，再取历史各月实际。每个费用分项各是一个 target。'
-                            '确认原问指定的单位已填入两次请求的组织机构 dimensionScopes，然后执行。'
+            sections.append('已按原问的年度额度和历史期间准备 execute_budget_query 取数条件。'
+                            '年度额度和所选情景的历史金额分别取数，每个取数对象使用独立 target。'
+                            '确认原问指定的单位已填入各次请求的组织机构 dimensionScopes，然后执行。'
                             '原问同时点出合计科目时，把它作为单独 target 一并取回核对。分摊只采用点名分项。\n'
                             + '\n'.join(cell(request) for request in basis['memberQueries']))
         for plan in basis.get('deliveredHistoricalPlans', []):
-            sections.append('已交付历史版 ' + cell(plan['baseline']) + '。引用该版本的逐月金额比较。'
+            sections.append('已交付月表 ' + cell(plan['baseline']) + '。比较时引用这版实际交付的逐月金额。'
                             + (cell(plan['previousAmounts']) if plan.get('previousAmounts') else '可用 AnalysisInspect 读取该月表。'))
             if plan.get('guidedPlan'):
                 if plan.get('historyPeriod') == basis['historyPeriod']:
                     sections.append('沿用这版额度和历史时，可在 AnalysisTask.declare 用 analysisRef='
                                     + cell(plan['baseline']['analysisRef']) + ' 载入原报告的完整输入，再据此编制第二版。')
                 sections.append('同一额度沿用这些已核验的取数坐标。准备本轮输入后，AnalysisPython 的 monthlyPlan 使用 '
-                                + cell({**plan['guidedPlan'], 'historyPeriod':basis['historyPeriod']}) +
-                                '。rules 只列有专门安排的分项，其余按所选实际计算。窗口外月份按已确认的月均安排时设 missingMonthWeight=OBSERVED_MEAN。')
+                                + cell(plan_for_reference(plan['guidedPlan'], basis['historyPeriod'], structured='referencePeriods' in basis)) +
+                                '。rules 只列有专门安排的分项，其余按本轮所选来源计算。窗口外月份按已确认的月均安排时设 missingMonthWeight=OBSERVED_MEAN。')
         if data := value.get('allocationInputs'):
-            sections.append(f"年度额度 {data['annualCount']} 项，本轮 {data['historyPeriod']} 实际 {data['actualCount']} 格，"
+            sections.append(f"年度额度 {data['annualCount']} 项，本轮 {data['historyPeriod']} 历史来源 {data['actualCount']} 格，"
                             + ('已冻结，可直接将 inputSetRef=' + data['inputSetRef'] + ' 交给 AnalysisPython.monthlyPlan。'
                                if data.get('inputSetRef') else '已取得。用 AnalysisTask.declare 采用如下 subjectSources 后，使用返回的冻结输入。' + cell(data['subjectSources'])))
             if data.get('monthlyPlan') and data.get('inputSetRef'):

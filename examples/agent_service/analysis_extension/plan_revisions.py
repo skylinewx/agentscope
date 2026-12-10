@@ -24,6 +24,7 @@ def delivery_calculation_status(artifact):
     """Validate the actual report bindings and required work, including upstream calculations."""
     derived = {value['derivedId']: value for value in artifact['derivedValues']}
     selected = set(artifact['freeDocument']['valueRefs'])
+    selected.update(artifact['freeDocument'].get('answerOutputRefs', []))
     selected.update(reference_id(ref) for task in effective_tasks(artifact)
                     if task.get('kind') == 'COMPUTATION' for ref in task.get('refs', []))
     pending = list(selected)
@@ -103,6 +104,15 @@ def _allocation_inputs(base, previous, incoming, known):
     return quotas, inputs - quotas
 
 
+def _allocation_amount_columns(table):
+    columns = (table.get('allocationEvidence') or {}).get('columns') or {}
+    if 'memberColumns' in columns:
+        return set(columns['memberColumns'].values())
+    if all(columns.get(key) for key in ('member', 'period', 'amount')):
+        return {columns['amount']}
+    return set()
+
+
 def revision_basis(base, previous, incoming):
     """Use only the frozen execution, never a model-declared failure or success flag."""
     old, new = previous.get('operator'), incoming.get('operator', previous.get('operator'))
@@ -153,11 +163,10 @@ def revision_basis(base, previous, incoming):
                     and any(d.get('code') == 'EMPTY_INPUT' for d in value.get('diagnostics', ()))
                     and isinstance(table_ref, str) and table_ref in known):
                 table = known[table_ref]
-                columns = (table.get('allocationEvidence') or {}).get('columns') or {}
-                members = set(columns.get('memberColumns', {}).values())
+                amount_columns = _allocation_amount_columns(table)
                 if (set(selector) != {'inputRef', 'columnName'} or table.get('outputKind') != 'TABLE'
                         or table.get('calculationValidation') != 'PASS' or not table.get('pythonRunRef')
-                        or selector.get('columnName') not in members):
+                        or selector.get('columnName') not in amount_columns):
                     reject('分月合计须能定位到已验证方案表的金额列。')
                 plan_tables.setdefault(table_ref, set()).add(selector['columnName'])
                 recovered_attempts.add(value['derivedId'])
@@ -172,8 +181,7 @@ def revision_basis(base, previous, incoming):
                            for value in attempts):
         reject('部分原计算输入尚未定位，不能只核对已识别的一版方案。')
     for table_ref, selected in plan_tables.items():
-        columns = known[table_ref]['allocationEvidence']['columns']['memberColumns']
-        if selected != set(columns.values()):
+        if selected != _allocation_amount_columns(known[table_ref]):
             reject('替代计算必须能核对原方案表中所选费用的范围。')
         pending.append(table_ref)
     if not attempts:

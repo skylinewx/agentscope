@@ -232,6 +232,32 @@ class QueryLineageTest(PresentationCase):
                 request['intentDraft']['targets'].pop()
                 self.assertEqual(prepare_request(turn, capture, request)['intentDraft']['dimensionScopes'], [])
 
+    def test_phrase_only_receipt_preserves_the_scenario_of_each_read(self):
+        for embedded in (False, True):
+            with self.subTest(previous_scene_in_targets=embedded):
+                _, capture = self.source(scenario_in_targets=embedded)
+                turn = self.service.turn
+                turn.state.update(request='编2032年预算，参考2030年、2031年科目0的实际，并列出科目1',
+                                  queryIntent={'metric': '科目0', 'scenario': '预算'})
+                def prepare(targets, shared=()):
+                    request = {'intentDraft': {'targets': targets, 'sharedConditions': [{'text': p} for p in shared]}}
+                    return prepare_request(turn, capture, request)['intentDraft']
+
+                history = [{'id': key, 'periodText': year, 'businessPhrases': [{'text': '科目0'}]}
+                           for key, year in [('a', '2030年'), ('b', '2031年')]]
+                actual = prepare(history, ['实际'])
+                self.assertEqual([p['text'] for p in actual['sharedConditions']], ['实际'])
+                self.assertEqual([t['periodText'] for t in actual['targets']], ['2030年', '2031年'])
+                self.assertFalse(any(p['text'] == '预算' for t in actual['targets'] for p in t['businessPhrases']))
+
+                partial = prepare([{'id': 'a', 'businessPhrases': [{'text': '科目0'}, {'text': '实际'}]},
+                                   {'id': 'b', 'businessPhrases': [{'text': '科目1'}]}])
+                self.assertEqual(partial['sharedConditions'], [])
+                self.assertEqual([[p['text'] for p in t['businessPhrases']] for t in partial['targets']],
+                                 [['科目0', '实际'], ['科目1', '预算']])
+                annual = prepare([{'id': 'b', 'periodText': '2032年', 'businessPhrases': [{'text': '科目0'}]}])
+                self.assertEqual([p['text'] for p in annual['sharedConditions']], ['预算'])
+
     def test_partial_shared_update_keeps_confirmed_scenario_without_old_value_filter(self):
         for embedded in (False, True):
             with self.subTest(embedded=embedded):

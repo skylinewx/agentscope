@@ -41,10 +41,14 @@ def _field(value, field):
 def frozen_group_operands(operation, scope):
     """Resolve collection operands by the complete set of frozen group identities."""
     refs = operation.get('inputRefs')
-    if (operation.get('operator') not in ('SUM', 'DESCRIBE') or 'select' in operation
+    if (operation.get('operator') not in ('SUM', 'DESCRIBE')
             or not isinstance(refs, list) or not refs or not all(isinstance(ref, str) for ref in refs)
             or len(refs) != len(set(refs))):
         return []
+    if 'select' in operation:
+        selector = operation['select']
+        if selector != {'inputRefs': refs} and not (len(refs) == 1 and selector == {'inputRef': refs[0]}):
+            return []
     groups = [g for g in scope.get('inputGroups', ()) if g.get('inputRef') in refs and g.get('factRefs')]
     return groups if len(groups) == len(refs) and {g['inputRef'] for g in groups} == set(refs) else []
 

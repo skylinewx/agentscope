@@ -105,6 +105,19 @@ class SessionSummaryTests(IsolatedAsyncioTestCase):
             await self.storage._read('fixture', read)
         self.assertEqual(read.await_count, 2)
 
+    async def test_session_resource_lookups_retry_a_transient_timeout_and_preserve_missing_or_unavailable(self):
+        from redis.exceptions import TimeoutError
+        for lookup in (self.storage.get_skill, self.storage.get_mcp, self.storage.get_credential):
+            with self.subTest(lookup=lookup.__name__):
+                with patch.object(self.storage._client, 'get', new_callable=AsyncMock, side_effect=[TimeoutError(), None]) as read:
+                    self.assertIsNone(await lookup(self.user, 'resource'))
+                    self.assertEqual(read.await_count, 2)
+                    self.assertEqual(read.await_args_list[0], read.await_args_list[1])
+                with patch.object(self.storage._client, 'get', new_callable=AsyncMock, side_effect=TimeoutError()) as read:
+                    with self.assertRaises(StorageTemporarilyUnavailable):
+                        await lookup(self.user, 'resource')
+                    self.assertEqual(read.await_count, 2)
+
     async def test_backfill_cannot_overwrite_a_concurrent_newer_record(self):
         record = await self.create()
         summary_key = self.storage._summary_key(self.user, record.id)

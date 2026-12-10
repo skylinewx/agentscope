@@ -294,8 +294,7 @@ def completion_summary(artifact):
         if (not isinstance(update, dict) or not {'taskId', 'refs'} <= set(update) or set(update) - {'taskId', 'refs', 'operator', 'revisionReason'}
                 or not isinstance(update['taskId'], str) or update['taskId'] in updated
                 or update['taskId'] not in {t.get('taskId') for t in plan if isinstance(t, dict)}
-                or not isinstance(update['refs'], list) or len(update['refs']) > 1000
-                or len({reference_key(ref) for ref in update['refs']}) != len(update['refs'])):
+                or not isinstance(update['refs'], list) or len(update['refs']) > 1000):
             raise AnalysisError('INVALID_WORK_PLAN', 'workRefs 只能为已有工作项补充真实引用，不能删除或替换工作项。', {'path': f'/workRefs/{index}'})
         if 'operator' in update:
             from .engine import OPERATORS
@@ -321,8 +320,7 @@ def completion_summary(artifact):
                 or set(task) - {'taskId', 'title', 'kind', 'refs', 'operator', 'targetRefs', 'requiredEvidence', 'revisionReason', 'objectiveRef'}
                 or any(not isinstance(task.get(k), str) or not task[k].strip() or len(task[k]) > 1024 for k in ('taskId', 'title'))
                 or task['taskId'] in seen or task['kind'] not in ('VALUES', 'COMPUTATION', 'RELATION')
-                or not isinstance(task['refs'], list) or len(task['refs']) > 1000
-                or len({reference_key(ref) for ref in task['refs']}) != len(task['refs'])):
+                or not isinstance(task['refs'], list) or len(task['refs']) > 1000):
             raise AnalysisError('INVALID_WORK_PLAN', '工作项须有唯一标识、业务标题、类型和真实引用；尚未取得引用时填空列表，不提交完成状态。')
         if 'objectiveRef' in task and not any(row.get('objectiveRef') == task['objectiveRef'] for row in artifact.get('objectiveCoverage', [])):
             raise AnalysisError('UNKNOWN_OBJECTIVE', '工作项所指目标不在本轮已确认的分析目标中。')
@@ -347,10 +345,15 @@ def completion_summary(artifact):
         supporting_computations = set()
         effective_operator = next((update['operator'] for update in updates if update['taskId'] == task['taskId'] and 'operator' in update), task.get('operator'))
         references = updated.get(task['taskId'], task['refs'] or automatic.get(task['taskId'], []))
+        seen_references = set()
         for reference in references:
+            key = reference_key(reference)
             ref = reference_id(reference)
             if isinstance(reference, dict) and task['kind'] != 'COMPUTATION':
                 raise AnalysisError('INVALID_WORK_REF', '字段引用仅用于 COMPUTATION，取值与关系使用真实 ID。')
+            if key in seen_references:
+                continue
+            seen_references.add(key)
             value = relations.get(ref) if task['kind'] == 'RELATION' else known.get(ref)
             if value is None or (task['kind'] == 'VALUES' and 'factId' not in value) or (task['kind'] == 'COMPUTATION' and 'derivedId' not in value):
                 allowed = list(relations) if task['kind'] == 'RELATION' else [ref for ref, value in known.items() if ('factId' if task['kind'] == 'VALUES' else 'derivedId') in value]

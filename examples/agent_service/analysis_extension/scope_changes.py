@@ -54,7 +54,7 @@ def confirmed_metric_intent(state, context, intent):
     previous = state.get('previousQueryIntent') or {}
     old, new = previous.get('metric'), (intent or {}).get('metric')
     if (context.get('mode') != 'CONTINUE' or not old or not new or old == new
-            or 'form' in intent and intent['form'] != previous.get('form')):
+            or intent.get('form') and intent['form'] != previous.get('form')):
         return intent
     for record in state.get('inheritedDimensionScopes', []):
         draft = record.get('draft') or {}

@@ -137,14 +137,14 @@ def _number(text):
         return None
 
 
-def _coordinate_cells(rows, names, year):
+def _coordinate_cells(rows, names, year, expected_months):
     """A complete month and member axis identifies a plan grid in either orientation."""
     if len(rows) < 2 or any(len(row) != len(rows[0]) for row in rows):
         return
     for oriented in (rows, list(zip(*rows))):
         labels = oriented[0][1:]
         months = {i: _month(label, year) for i, label in enumerate(labels, 1)}
-        if {v for v in months.values() if v} != set(range(1, 13)):
+        if {v for v in months.values() if v} != expected_months:
             continue
         rows_by_member = {names[r[0]]: r for r in oriented[1:] if r[0] in names}
         if not rows_by_member or set(rows_by_member) != set(names.values()):
@@ -452,7 +452,7 @@ def verify_report_tables(artifact, html, *, find_matches=False, forecast=None):
                         checked.append({'heading':title,'valueRef':table['derivedId'],'cells':len(reported)})
                         break
                     continue
-            cells = list(_coordinate_cells(normalized, names, year))
+            cells = list(_coordinate_cells(normalized, names, year, {int(period[5:]) for _, period in source}))
             if not cells:
                 continue
             # Rows for a different fiscal year or an actual/weight series remain independent evidence.

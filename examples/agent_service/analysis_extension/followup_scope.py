@@ -341,7 +341,19 @@ def prepare_request(turn, origin, request, *, host_prepared=False, comparison_re
             from .scope_candidates import check_released_form_subject
             check_released_form_subject(turn, origin, request)
         def remember_query(prepared):
+            from .condition_context import prepare as prepare_conditions
             from .material_plan import request_key
+            if objective and objective.get('capability') == 'VALUES' and objective.get('dataPeriod'):
+                if (prepared.get('basis') or {}).get('kind') == 'FACTS':
+                    from .budget_preparation import bind_objective_periods
+                    selected_source = (model_request.get('basis') or {}).get('sourceRef') or objective.get('sourceRef')
+                    if not selected_source:
+                        raise AnalysisError('INVALID_OBJECTIVE_PERIOD', '请提供这次取值沿用的来源，以核对其数据时期。')
+                    bind_objective_periods(turn.service, [{**objective, 'sourceRef': selected_source}])
+                else:
+                    from .budget_period_selection import bind_value_period
+                    bind_value_period(prepared, objective['dataPeriod'])
+            prepare_conditions(turn, prepared, origin)
             key = request_key(prepared)
             roles = original_turn.state.setdefault('materialQueryRoles', {})
             roles[key] = material_role
@@ -395,8 +407,6 @@ def prepare_request(turn, origin, request, *, host_prepared=False, comparison_re
         from .history_references import apply_source_paths
         if any(b.get('recoveryExecutionId') for b in request.get('scope', {}).get('bindings', [])):
             apply_source_paths(turn, origin, request, material_role)
-            from .condition_context import prepare
-            prepare(turn, request, origin)
             return remember_query(request)
         from .source_views import query_basis
         from .query_lineage import scope_terms
@@ -475,12 +485,11 @@ def prepare_request(turn, origin, request, *, host_prepared=False, comparison_re
         if result.get('intentDraft') is not None:
             result['intentDraft'].setdefault('sharedConditions', [])
             result['intentDraft'].setdefault('targets', [])
-        from .condition_context import prepare as prepare_conditions
-        prepare_conditions(turn, result, origin)
         # A speculative query has a local scope. Only explicit declaration/adoption
         # changes the analysis base; asynchronous completions cannot overwrite it.
+        result = remember_query(result)
         original_turn.state.setdefault('businessEvidence', {}).update(turn.state.get('businessEvidence', {}))
-        return remember_query(result)
+        return result
     result = _inherit_request(turn, origin, request)
     year = turn.state.get('queryIntent', {}).get('formExecutionYear')
     if year and origin.get('originalToolName') == 'execute_semantic_plan':
@@ -596,8 +605,9 @@ def _inherit_business_request(turn, origin, request, source_ref=None, scoped_sce
     selectors = ([turn.service.store.get_source_view(turn.service.owner, source_ref)['selection']]
                  if source_ref else _selectors(turn))
     anchors = _inherited_tables(turn, selectors)
-    from .query_lineage import original_request
+    from .query_lineage import original_request, selected_result_sets
     previous = {}
+    source_scenes = []
     for selection, capture, _, _ in anchors:
         if _same_source(capture, origin) and capture.get('originalToolName') == 'execute_budget_query':
             receipt = (turn.service.sources.for_capture(capture).raw_receipt(capture['response'])
@@ -605,6 +615,26 @@ def _inherit_business_request(turn, origin, request, source_ref=None, scoped_sce
             selected_set = (result.get('basis') or {}).get('source', {}).get('resultSetId') if source_ref else None
             prior = original_request(capture, receipt, selection, selected_set)
             previous[digest(prior)] = prior
+            for item in selected_result_sets(receipt, selection, selected_set):
+                source_scenes.append({member['term'] for member in item.get('resolvedTerms', [])
+                                      if member.get('dimensionCode') == 'MD_SCENE' and member.get('term')})
+    # A phrase-only native scene has no dimensionScope record. Its history still
+    # belongs to the operand that selected it, even when another read uses the same form.
+    from .dimension_scopes import declared_scenario_targets
+    old_scenes = retained_scenarios.union(*source_scenes)
+    draft = result.get('intentDraft') or {}
+    owned = declared_scenario_targets(draft, result.get('question', ''), old_scenes)
+    if owned and old_scenes:
+        remaining = [target for target in draft.get('targets', []) if target['id'] not in owned]
+        evidence = result.get('question', '') + ' ' + result.get('contextText', '')
+        if (remaining and not scoped_scenario_terms and len(old_scenes) == 1
+                and all(source_scenes) and 'scenario' not in _changes(turn)):
+            scene, = old_scenes
+            if scene not in released and scene in evidence:
+                for target in remaining:
+                    target.setdefault('businessPhrases', []).append({'text': scene, 'sourceText': scene})
+        released.update(old_scenes)
+        retained_scenarios.clear()
     # Mixed target scenarios inherit through scoped native conditions. Restoring the same
     # old phrase into sharedConditions would also impose it on the explicitly changed side.
     if scoped_scenario_terms:
@@ -1127,12 +1157,20 @@ def _grouped_selected_members(original, selection, table, rows, grouped, query, 
                 if row.get('factId') in requested and origins.intersection(row.get('originRefs', []))}
     if not requested or set(selected) != requested or any(not set(dimensions) <= coords.keys() for coords in selected.values()):
         return False
+    expected = {tuple(coords[d] for d in dimensions) for coords in selected.values()}
     if entire_selection:
         from .query_lineage import selected_business_rows
-        all_ids = {row['factId'] for _, selected_rows in selected_business_rows(receipt, selection) for row in selected_rows}
-        if requested != all_ids:
+        # MEMBERS projects fact rows onto member coordinates. Several value
+        # columns can identify the same member in the selected result.
+        cohort = set()
+        for _, selected_rows in selected_business_rows(receipt, selection):
+            for row in selected_rows:
+                coords = row.get('dimensions', {})
+                if not all(d in coords for d in dimensions):
+                    return False
+                cohort.add(tuple(coords[d] for d in dimensions))
+        if expected != cohort:
             return False
-    expected = {tuple(coords[d] for d in dimensions) for coords in selected.values()}
     if expected != {tuple(coords.get(d) for d in dimensions) for coords in proof.get('memberTuples', [])}:
         return False
     # The ontology may split a composite cohort across native batches. Each

@@ -194,6 +194,31 @@ class MonthlyPlanningTests(TestCase):
 
 
 class AnalysisDeclarationTests(PresentationCase):
+    async def test_registered_monthly_plan_keeps_its_calculation_when_mode_is_direct(self):
+        question = '用服务费2025年全年的实际分配2027年预算，给出逐月建议。'
+        self.service.turn = turn = TurnCompletion(self.service, {'turnKey':'new-plan','request':question})
+        intent = {'plans':[{'id':'monthly','method':'HISTORY_SHARE','userQuote':'用服务费2025年全年的实际分配2027年预算'}]}
+        declared = await self.service.task(mode='DIRECT',delivery='TEXT',historyPeriod='2025年全年',
+                                           allocationIntent=intent)
+        self.assertEqual((declared['mode'], declared['delivery']), ('ANALYSIS','DOCUMENT'))
+        self.assertEqual(turn.state['allocationHistory']['plans'], intent['plans'])
+        self.assertEqual(turn.check()['status'], 'INCOMPLETE')
+        self.service.turn = TurnCompletion(self.service, {'turnKey':'existing-months','request':'查看已经编好的各月预算。'})
+        actual = await self.service.task(mode='DIRECT', delivery='TEXT')
+        self.assertEqual((actual['mode'], actual['delivery']), ('DIRECT','TEXT'))
+        self.assertNotIn('allocationHistory', self.service.turn.state)
+
+    async def test_incompatible_direct_targets_do_not_silently_request_a_new_plan(self):
+        question = '看上次的服务费月表。'
+        self.service.turn = TurnCompletion(self.service, {'turnKey':'look-up','request':question})
+        for conflict in ({'queryTargets':['stored']}, {'executionPolicy':{'computations':False}}):
+            with self.subTest(conflict=conflict), self.assertRaises(AnalysisError) as error:
+                await self.service.task(mode='DIRECT',allocationIntent={'plans':[{'id':'proposal','method':'GUIDED',
+                                            'userQuote':question}]}, **conflict)
+            self.assertEqual(error.exception.code, 'ALLOCATION_INTENT')
+            self.assertFalse(error.exception.details['requiresSourceQuery'])
+        self.assertNotIn('allocationHistory', self.service.turn.state)
+
     async def test_redeclaring_an_analysis_does_not_drop_the_original_monthly_budget_basis(self):
         request = '想编2029年的月度预算。按2028年全年的实际节奏给我一版逐月建议数。'
         self.service.turn = turn = TurnCompletion(self.service, {'turnKey':'with-history', 'request':request})

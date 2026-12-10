@@ -390,7 +390,9 @@ python -m playwright install chromium
 
 Linux 部署可使用 `python -m playwright install --with-deps chromium` 安装浏览器及系统依赖；
 以实际运行服务的账号安装和验证。当前 Windows 已验证，Linux 仍需部署环境验证。
-在 `analysis-config.local.json` 中配置：
+分析服务默认读取本目录的 `analysis-config.local.json`。验证环境可以通过 `AGENTSCOPE_ANALYSIS_CONFIG` 指定独立配置文件的绝对路径，在该文件中绑定本环境的样例资源。通用样例工具 `read_samples` 的验证配置在 [tests/fixtures/generic-regression-samples/analysis-config.json](../../tests/fixtures/generic-regression-samples/analysis-config.json)。仅在隔离的模拟环境中将上述环境变量指向该文件；若样例工具重新注册，请同步验证配置中的资源 ID。
+
+以下为配置示例。
 
 ```json
 "rendering": {

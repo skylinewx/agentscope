@@ -29,6 +29,7 @@ from service_config import auth_settings, nvwa_settings, redis_settings
 from business_instructions import WORKSPACE_INSTRUCTIONS
 
 service_dir = os.path.dirname(os.path.abspath(__file__))
+analysis_config_path = os.environ.get("AGENTSCOPE_ANALYSIS_CONFIG") or os.path.join(service_dir, "analysis-config.local.json")
 setup_io_file(Path(__file__).resolve().parents[2] / ".cache" / "agentscope")
 config_path = os.path.join(service_dir, "service-config.local.json")
 redis_config = redis_settings(config_path)
@@ -61,7 +62,7 @@ async def longterm_memory_factory(
         ),
         *await create_analysis_middlewares(
             app, user_id, agent_id, session_id, workspace,
-            os.path.join(service_dir, "analysis-config.local.json"),
+            analysis_config_path,
         ),
     ]
 
@@ -160,7 +161,7 @@ so anything you want them to see MUST be sent through `TeamSay`.""",
 from analysis_extension.router import create_analysis_router
 app.state.recoverable_background_tools = {'AnalysisPublish'}
 
-app.include_router(create_analysis_router(os.path.join(service_dir, "analysis-config.local.json")))
+app.include_router(create_analysis_router(analysis_config_path))
 
 
 if __name__ == "__main__":

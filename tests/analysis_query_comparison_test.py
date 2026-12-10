@@ -186,6 +186,10 @@ class ComparisonTests(TestCase):
         question = '到2031年6月底，给我1—6月实际和三季度预计。'
         self.assertEqual(detached_calendar_quote('2031年1—6月',ytd,question),'1—6月')
         self.assertEqual(detached_calendar_quote('2031年第三季度',quarter,question),'三季度')
+        month = {'kind':'PERIOD','start':{'type':'MONTH','year':year,'period':11}}
+        self.assertEqual(detached_calendar_quote('2031年11月',month,'查2031年9月和11 月。'), '11 月')
+        for words in ('查2031年9至11月。','查2031年9月和2030年11月。','查2031年截至11月底的数据。'):
+            self.assertIsNone(detached_calendar_quote('2031年11月',month,words))
         for caption, selection, words in [('2030年1—6月',ytd,question),
                                           ('2031年5—6月',ytd,question),
                                           ('2031年第三季度',quarter,question+'还要看2030年。'),
@@ -566,6 +570,14 @@ class ComparisonTests(TestCase):
         _, request = next(requests(make_plan(turn, declaration)))
         self.assertEqual(request['intentDraft']['sharedConditions'], [{'text':'实际'}])
         self.assertEqual(request['scope']['periodRequest'], period)
+        implicit = deepcopy(declaration)
+        for item in implicit['items']:
+            item.pop('periodText')
+            item['mention'] = item['terms'][0]
+        named_turn = SimpleNamespace(state={'request': '看东区2028年5月租金、水费的实际数'})
+        _, from_shared = next(requests(make_plan(named_turn, implicit)))
+        self.assertEqual([t['periodText'] for t in from_shared['intentDraft']['targets']], ['2028年5月'] * 2)
+        self.assertEqual(from_shared['intentDraft']['sharedConditions'], [{'text': '实际'}])
         request['question'] = '比较东区2028年5月和2028年6月，另看截至2028年7月累计'
         request['intentDraft']['sharedConditions'] += [{'text':m} for m in ('2028年5月','2028年6月','2028年7月')]
         remove_repeated_period_condition(request)
@@ -617,6 +629,12 @@ class ComparisonTests(TestCase):
         self.assertEqual([(i['terms'],i['scenario']) for i in repaired['items']], [(['线路及接入费'],'预算'), (['线路及接入费'],'实际')])
         self.assertEqual(repaired['groups'], [[i['id'] for i in repaired['items']]])
         self.assertIsNone(_dictionary_comparison(plan, '分别比较线路和接入费两项的预算和实际'))
+        named = deepcopy(plan)
+        for run in named['runs']:
+            run['unassignedPhrases'] = ['【线路/接入费】']
+        composite = '比较【线路/接入费】的预算和实际'
+        self.assertEqual([item['scenario'] for item in _dictionary_comparison(named, composite)['items']], ['预算','实际'])
+        self.assertIsNone(_dictionary_comparison(named, composite + '，另查接入费。'))
         plan['runs'][1]['unassignedPhrases'] = ['其他科目']
         self.assertIsNone(_dictionary_comparison(plan, question))
 
@@ -799,6 +817,22 @@ class ComparisonTests(TestCase):
         turn.state['request'] = '查截至2026年11月通讯费和车辆费用的累计支出。'
         _, cumulative = next(requests(make_plan(turn, declaration)))
         self.assertNotIn('periodRequest', cumulative['scope'])
+    def test_unresolved_model_search_title_can_be_retried_only_with_the_requested_members_bound(self):
+        from analysis_extension.query_comparison import _unbound_shared_titles
+        plan = {'items':[{'id':'left'}, {'id':'right'}], 'shared':['巡检费','基础保障']}
+        request = {'question':'对照两张费用表中的巡检费'}
+        def bound(target):
+            return {'logicalTargetId':target,'titleTerms':['基础保障'],
+                    'allOf':[{'term':'巡检费','anyOf':[{'baseDataCode':'FEE','objectCode':'A1'}]}]}
+        raw = {'status':'FAILED','error':{'code':'BUDGET_TARGET_UNRESOLVED'},
+               'data':{'targets':[bound('left'), bound('right')]}}
+        self.assertEqual(_unbound_shared_titles(plan,request,raw), {'基础保障'})
+        for change in ({'question':'对照基础保障中的两笔巡检费'}, {'contextText':'上一问指定了基础保障'},
+                       {'conditionContext':{'conditions':[{'text':'基础保障'}]}}):
+            self.assertFalse(_unbound_shared_titles(plan,{**request,**change},raw))
+        raw['data']['targets'][1]['allOf'] = []
+        self.assertFalse(_unbound_shared_titles(plan,request,raw))
+
     def test_common_annual_caption_is_a_period_and_a_compound_measure_is_not_one(self):
         from analysis_extension.budget_period_selection import remove_repeated_period_condition
         turn = SimpleNamespace(state={'request':'看2026 年全年两类费用'})
@@ -825,6 +859,30 @@ class ComparisonTests(TestCase):
             self.assertEqual([{'text': scene}], request['intentDraft']['sharedConditions'])
         separate = make_plan(turn, {'items': [{'terms': ['线路']}, {'terms': ['接入费']}]})
         self.assertEqual([['线路'], ['接入费']], [item['terms'] for item in separate['items']])
+
+    def test_followup_source_caption_can_repeat_the_proven_date_and_scene(self):
+        from analysis_extension.query_comparison import _reuse_observed_period
+        row = {'dataPeriod':'2030N0001','dimensions':{'DATATIME':'2030N0001','MD_SCENE':'FORECAST'},
+               'dimensionNames':{'MD_SCENE':'预计数'}}
+        period = {'kind':'PERIOD','start':{'type':'YEAR','year':2030}}
+        original = {'periodText':'2030年全年预计','periodRequest':period, 'dimensions':{'机构':['西区']}}
+        repeated = deepcopy(original)
+        _reuse_observed_period(repeated, {'rows':[row]}, '对比西区同一时期的预计')
+        self.assertEqual(repeated, {'dimensions':{'机构':['西区']}})
+        for other in ({'periodText':'2030年实际'}, {'periodRequest':{'kind':'PERIOD','start':{'type':'YEAR','year':2031}}}):
+            scope = {**original, **other}
+            _reuse_observed_period(scope, {'rows':[row]}, '对比西区同一时期的预计')
+            self.assertEqual(scope, {**original, **other})
+
+    def test_dated_display_instruction_is_not_a_search_condition(self):
+        text = '按季度列出服务及维护费和材料费，保留季度结算费口径。'
+        turn = SimpleNamespace(state={'request':text})
+        plan = make_plan(turn, {'shared':['按季度列出','季度结算费'],
+                                'items':[{'terms':['服务及维护费']},{'terms':['材料费']}]})
+        self.assertEqual(plan['groupBy'], ['季度'])
+        self.assertEqual(plan['shared'], ['季度结算费'])
+        _, query = next(requests(plan))
+        self.assertEqual([r['text'] for r in query['intentDraft']['sharedConditions']], ['季度结算费'])
 
     def test_quarter_items_keep_an_explicit_presentation_grain(self):
         question = '按季度并列对比2026年服务费的预算数和实际数，说明第四季度覆盖哪些月份。'

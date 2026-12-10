@@ -117,9 +117,9 @@ def literal_period(caption, question):
 
 
 def detached_calendar_quote(caption, period, question):
-    """A shared year and a separately quoted month range or quarter can identify one period."""
+    """Bind an explicitly named month, quarter or interval to its shared year."""
     parsed = literal_period(caption, caption)
-    if not parsed or parsed['kind'] != 'RANGE' and parsed['start']['type'] != 'QUARTER':
+    if not parsed:
         return None
     start = parsed['start']
     ytd = (period.get('kind') == 'YEAR_TO_DATE' and parsed['kind'] == 'RANGE'
@@ -130,6 +130,13 @@ def detached_calendar_quote(caption, period, question):
     if years != {start['year']}:
         return None
     tail = re.split(r'年\s*', caption, maxsplit=1)[1]
+    if parsed['kind'] == 'PERIOD' and start['type'] == 'MONTH':
+        # An endpoint of a range or a closing date is not an isolated monthly value.
+        for m in re.finditer(r'(?<![\d.])' + str(start['period']) + r'\s*月', question):
+            if (not re.search(r'(?:截至|截止|累计|前|[-—–至到~～])\s*$', question[:m.start()])
+                    and not re.match(r'\s*(?:[-—–至到~～]|份?底|末|为止|的?累计)', question[m.end():])):
+                return m.group()
+        return None
     return source_period_text(tail, question) or source_period_text(tail.removeprefix('第'), question)
 
 
@@ -165,10 +172,35 @@ def reconcile_period_bounds(period, caption, question):
     return period
 
 
+PERIOD_TYPES = {'YEAR': 'N', 'HALF_YEAR': 'H', 'QUARTER': 'J', 'MONTH': 'Y',
+                'TEN_DAY': 'X', 'WEEK': 'Z', 'DAY': 'R'}
+
+
 def type_code(value):
-    # Public intent names and immutable source codes are different representations.
-    return {'YEAR': 'N', 'HALF_YEAR': 'H', 'QUARTER': 'J', 'MONTH': 'Y',
-            'TEN_DAY': 'X', 'WEEK': 'Z', 'DAY': 'R'}.get(value, value)
+    return PERIOD_TYPES.get(value, value)
+
+
+def bind_value_period(request, code):
+    """Give a fresh lookup the single period declared on its own business objective."""
+    from .period_trends import period_code
+    from .models import AnalysisError
+
+    scope = request.setdefault('scope', {})
+    specified = scope.get('periodRequest')
+    kind = next(name for name, letter in PERIOD_TYPES.items() if letter == code[4])
+    point = {'type': kind, 'year': int(code[:4])}
+    if kind != 'YEAR':
+        point['period'] = int(code[5:])
+    expected = {'kind': 'PERIOD', 'start': point}
+    equivalents = [expected, {'kind': 'PERIOD', 'start': {**point, 'period': int(code[5:])}}]
+    targets = (request.get('intentDraft') or {}).get('targets') or []
+    other_dates = {parsed for t in targets if (parsed := period_code(t.get('periodText'))) and parsed != code}
+    if (other_dates or (scope.get('periodCode') and scope['periodCode'] != code)
+            or (specified and specified not in equivalents)):
+        raise AnalysisError('OBJECTIVE_PERIOD_CONFLICT', '本次查询的时期与所选取值目标不同。请核对目标和时期。',
+                            {'dataPeriod': code, 'expectedPeriodRequest': expected})
+    if not specified and not scope.get('periodCode'):
+        scope['periodRequest'] = expected
 
 
 def bounds(code):

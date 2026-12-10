@@ -52,6 +52,25 @@ class ComputationReviewTests(TestCase):
 
 
 class ComputationReviewIntegrationTests(PresentationCase):
+    async def test_calculation_and_final_review_share_the_selected_correction(self):
+        from analysis_extension.turn_completion import prepare_review_parts
+        await review_fixtures.ReportReviewDeliveryTests.prepare(self)
+        values = [{'derivedId': 'previous', 'pythonRunRef': 'first', 'operator': 'PYTHON',
+                   'outputKind': 'SCALAR', 'value': '60', 'executionStatus': 'COMPLETED'},
+                  {'derivedId': 'current', 'pythonRunRef': 'second', 'operator': 'PYTHON',
+                   'outputKind': 'SCALAR', 'value': '30', 'executionStatus': 'COMPLETED'}]
+        material = {'userRequest': '核对合计', 'documentText': '合计为 30', 'facts': [], 'derived': values,
+                    'answerOutputRefs': ['current'], 'pythonRuns': [
+                        {'runRef': 'first', 'status': 'COMPLETED', 'inputRecords': [], 'inputRefs': []},
+                        {'runRef': 'second', 'status': 'COMPLETED', 'supersedesRunRefs': ['first'],
+                         'inputRefs': ['previous'], 'inputRecords': [{'ref': 'previous', 'value': '60'}]}]}
+        business, calculation, _, _, parts = prepare_review_parts(self.turn, material)
+        for reviewed in (calculation, business):
+            self.assertEqual(reviewed['reviewTargets'], ['current'])
+            self.assertEqual([v['derivedId'] for v in reviewed['derived']], ['current'])
+        self.assertEqual(calculation['pythonRuns'][1]['inputRecords'], [{'ref': 'previous', 'value': '60'}])
+        self.assertEqual([review_material(part)['reviewStage'] for part in parts], ['CALCULATION', 'FINAL_BUSINESS'])
+
     async def test_new_calculation_and_late_registration_keep_the_request_that_authorized_the_run(self):
         from agentscope.message import UserMsg
         from agentscope.state import AgentState

@@ -71,7 +71,15 @@ class SourceViewTests(PresentationCase):
             current.state['queryCaptureRefs'].append('this-turn')
             return ['this-turn'], None
         self.service.requery_reader = reader
-        result = await self.service.task(mode='DIRECT',goal=question,references=refs,intent={'metric':'预算','period':'2026年'})
+        for other in ({'sourceRef': 'unrelated-context'}, {'sourceRef': 'ctx-svc', 'role': 'REFERENCE'}):
+            with self.subTest(other=other), self.assertRaises(AnalysisError):
+                await self.service.task(mode='DIRECT', goal=question, references=refs,
+                                        subjectSources=[other], intent={'metric': '预算', 'period': '2026年'})
+        self.assertEqual(reads, [])
+        result = await self.service.task(mode='DIRECT', goal=question,
+            references=[{'use': 'REQUERY', 'mention': question, 'sourceRef': prev['contextRef']}],
+            subjectSources=[{'role': 'PRIMARY', 'sourceRef': prev['contextRef']}],
+            intent={'metric': '预算', 'period': '2026年'})
         self.assertEqual(result['requeriedTable'], {'captureRefs':['this-turn'],'error':None})
         self.assertEqual(reads[0]['intentDraft'], capture['request']['intentDraft'])
         self.assertTrue({'contextId','querySessionId','requestId','conditionContext'}.isdisjoint(reads[0]))
@@ -641,8 +649,15 @@ class SourceViewTests(PresentationCase):
         self.assertNotEqual(self.service.turn.state['inputSetVersion'], old)
         self.assertEqual(len(self.service.turn.state['adoptedInputs']), 1)
         from analysis_extension.input_state import validate_analysis
-        with self.assertRaisesRegex(AnalysisError, '报告完整来源不同'):
+        with self.assertRaisesRegex(AnalysisError, '报告完整来源不同') as mismatch:
             validate_analysis(self.service, artifact)
+        recovery = mismatch.exception.details['useCurrentInputs']
+        self.assertEqual(recovery['tool'], 'AnalysisBuild')
+        rebuilt = await self.service.build(**recovery['arguments'])
+        self.assertNotEqual(rebuilt['analysisRef'], artifact['analysisRef'])
+        current = self.store.get_analysis(OWNER, rebuilt['analysisRef'])
+        self.assertEqual(len(current['plan']['selections']), 1)
+        validate_analysis(self.service, current)
 
     async def test_rewording_goal_and_reordering_sources_keeps_data_version_and_preparation(self):
         self.prepare_sources()

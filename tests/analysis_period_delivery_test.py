@@ -92,7 +92,9 @@ class PeriodDeliveryTest(unittest.TestCase):
         window = task_allocation_window(text, '2026年前11个月', None, None, fragment)
         self.assertEqual(11, len(window['periods']))
         self.assertNotEqual('HISTORY_SHARE', window.get('requiredMethod'))
-        all_history = task_allocation_window(fragment, '2026年前11个月', None, None, fragment)
+        self.assertNotIn('requiredMethod', task_allocation_window(fragment, '2026年前11个月', None, None, fragment))
+        intent = {'plans': [{'id': 'history', 'method': 'HISTORY_SHARE', 'userQuote': fragment}]}
+        all_history = task_allocation_window(fragment, '2026年前11个月', None, None, fragment, intent)
         self.assertEqual('HISTORY_SHARE', all_history.get('requiredMethod'))
 
     def test_composition_binds_value_scenario_independently_of_display_and_anchor(self):
@@ -331,6 +333,48 @@ class PeriodDeliveryTest(unittest.TestCase):
             self.assertNotIn('内部机构', text)
             self.assertNotIn('2030年3月', text)
 
+    def test_new_reference_lookup_can_use_its_own_date_before_any_receipt_exists(self):
+        from analysis_extension.budget_period_selection import bind_value_period
+        service = Mock()
+        request = {'intentDraft': {'targets': [{'id': 'target', 'periodText': '2031年第2季度'}]}}
+        goal = {'role': 'REFERENCE', 'capability': 'VALUES', 'dataPeriod': '2031年第2季度'}
+        bound = bind_objective_periods(service, [goal])[0]
+        self.assertEqual(bound['dataPeriod'], '2031J0002')
+        service.store.get_source_view.assert_not_called()
+        bind_value_period(request, bound['dataPeriod'])
+        self.assertEqual(request['scope'], {'periodRequest': {'kind': 'PERIOD',
+                         'start': {'type': 'QUARTER', 'year': 2031, 'period': 2}}})
+        bind_value_period(request, bound['dataPeriod'])
+        for conflict in ({'scope': {'periodCode': '2030J0002'}},
+                         {'scope': {'periodRequest': {'kind': 'YEAR_TO_DATE', 'end': {'type': 'QUARTER', 'year': 2031, 'period': 2}}}},
+                         {'intentDraft': {'targets': [{'periodText': '2031年3月'}]}}):
+            with self.subTest(conflict=conflict), self.assertRaisesRegex(AnalysisError, '时期'):
+                bind_value_period(conflict, bound['dataPeriod'])
+
+    def test_composition_from_selected_members_uses_their_observed_date(self):
+        from analysis_extension.objectives import resolve_dependencies
+        service = SimpleNamespace(store=Mock(), owner='owner')
+        service.store.get_source_view.return_value = {'selection': {'captureRef': 'c', 'resultSetId': 's'}}
+        one = observation('first', '2030Y0001', '10')
+        two = observation('second', '2030Y0002', None)
+        data = {'data': {'resultSets': [{'resultSetId': 's', 'rows': [one, two]}]}}
+        goal = {'capability': 'DATA_COMPOSITION', 'role': 'PRIMARY', 'membersFromObjective': 'group',
+                'dataPeriod': '2030年2月'}
+        values = {'capability': 'VALUES', 'role': 'REFERENCE', 'dataPeriod': '2030年2月', 'sourceRef': 's'}
+        selection = {'sourceRef': 's', 'rowCount': 2}
+        with patch('analysis_extension.budget_preparation.receipt_from_capture', return_value=data), \
+                patch('analysis_extension.objectives.dependency_sources', return_value=[selection]):
+            dependent = bind_objective_periods(service, [goal])[0]
+            resolve_dependencies(SimpleNamespace(service=service, state={'objectives': [dependent]}))
+            self.assertEqual((dependent['sourceRef'], dependent['factRefs']), ('s', ['second']))
+            with self.assertRaises(AnalysisError):
+                bind_objective_periods(service, [values])
+            data['data']['resultSets'][0]['rows'] = [two]
+            self.assertEqual(bind_objective_periods(service, [values])[0]['dataPeriod'], '2030Y0002')
+            selection['rowCount'] = 0
+            resolve_dependencies(SimpleNamespace(service=service, state={'objectives': [dependent]}))
+            self.assertNotIn('factRefs', dependent)
+
     def test_drill_selects_only_the_given_period_in_each_frozen_source(self):
         service = SimpleNamespace(store=Mock(), owner='owner')
         service.store.get_source_view.side_effect = lambda _, ref: {'selection': {'captureRef':'cap','resultSetId':ref}}
@@ -419,7 +463,7 @@ class MonthlyAllocationTest(unittest.TestCase):
                       'rows':[{'period':p, 'member':'A','amount':'10'} for p in self.months],
                       'columns':[{'name':k} for k in ('period','member','amount')],
                       'inputRefs':[f['ref'] for f in self.facts]}
-        self.basis = {'memberDimension':'MD_ITEM','historyScenario':'ACTUAL','annualRefs':['quota'],'output':'plan',
+        self.basis = {'method':'GUIDED','memberDimension':'MD_ITEM','historyScenario':'ACTUAL','annualRefs':['quota'],'output':'plan',
                       'columns':{k:k for k in ('period','member','amount')}}
 
     def verify(self):
@@ -486,7 +530,9 @@ class MonthlyAllocationTest(unittest.TestCase):
         request = '沿用已算好的两版月表，核对本版和按2025年实际编制的历史版之间的差额。'
         saved = delivered_plan_comparison(service, request, None)
         self.assertEqual({'analysisRef':'ana_200:2', 'outputRef':table['derivedId'],
-                          'historyPeriod':self.window['quote'], 'baseline':baseline}, saved)
+                          'historyPeriod': self.window['quote'], 'baseline': baseline,
+                          'historyWindow': {'quote': self.window['quote'], 'periods': self.window['periods'],
+                                            'periodScenarios': {p: 'ACTUAL' for p in self.window['periods']}}}, saved)
         window = dict(self.window, deliveredOutputRef=saved['outputRef'])
         self.assertTrue(verified_plan({'derivedValues':[table]}, window, [baseline]))
         self.assertFalse(verified_plan({'derivedValues':[dict(table, derivedId='different')]}, window, [baseline]))

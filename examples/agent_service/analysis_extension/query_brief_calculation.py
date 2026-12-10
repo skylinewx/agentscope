@@ -21,6 +21,27 @@ CALCULATION = {'type': 'object', 'properties': {
     'required': ['expression', 'inputs'], 'additionalProperties': False}
 
 
+def slice_filter_guide(table):
+    """Describe the subtotal/detail combinations actually present in this result."""
+    from .business_tables import BUDGET_TOTAL_MEMBER
+    domains = {key: {row['dimensions'].get(key) for row in table.rows} for key in table.display_dimensions}
+    mixed = [key for key, values in domains.items() if BUDGET_TOTAL_MEMBER in values and len(values) > 1]
+    if not mixed:
+        return []
+    grains = dict.fromkeys(tuple(row['dimensions'].get(key) == BUDGET_TOTAL_MEMBER for key in mixed)
+                          for row in table.rows)
+    lines = []
+    for key in mixed:
+        members = {row['dimensions'][key]: row['labels'][key] for row in table.rows if row['dimensions'].get(key)}
+        shown = [f'{code} {label}' for code, label in members.items() if code != BUDGET_TOTAL_MEMBER]
+        examples = '、'.join(shown[:8]) + ('等' if len(shown) > 8 else '')
+        lines.append(f'{key} 的合计成员是 {BUDGET_TOTAL_MEMBER}，明细成员有 {examples}。')
+    levels = [' / '.join(key + ('合计' if total else '明细') for key, total in zip(mixed, grain))
+              for grain in grains]
+    lines.append('表内已有的组合：' + '；'.join(levels))
+    return lines
+
+
 def request_schema(tables, *, independent_amounts=False):
     from copy import deepcopy
     schema = deepcopy(CALCULATION)
@@ -28,8 +49,10 @@ def request_schema(tables, *, independent_amounts=False):
     fields['table']['enum'] = list(tables)
     fields['column']['enum'] = sorted({key for _, _, _, columns, _ in tables.values() for key, _ in columns})
     dimensions = {key for _, _, _, _, dims in tables.values() for key, _ in dims}
-    fields['filters'] = {'type': 'object', 'properties': {key: {'type': 'string'} for key in sorted(dimensions)},
-                         'additionalProperties': False, 'description': '用下方维度标识筛选。值用该维度的原始编码或表中成员名称。'}
+    member = {'oneOf': [{'type': 'string'}, {'type': 'array', 'items': {'type': 'string'},
+                                             'minItems': 1, 'maxItems': 100, 'uniqueItems': True}]}
+    fields['filters'] = {'type': 'object', 'properties': {key: member for key in sorted(dimensions)},
+                         'additionalProperties': False, 'description': '按维度选择一个成员或一组成员。使用原表编码或名称。'}
     if independent_amounts:
         del schema['properties']['expression']
         schema['properties']['presentation'] = {
@@ -76,6 +99,30 @@ def point_comparison_schema(tables):
               'required':['operation','left','right'],'additionalProperties':False}
     return {'type':'object','properties':{'calculations':{'type':'array','items':choice,'uniqueItems':True}},
             'required':['calculations'],'additionalProperties':False}
+
+
+def compute_period_comparisons(choices, operands):
+    """Only amounts checked against the application's period coverage enter these calculations."""
+    from numeric_tools import calculate
+    from .formatting import grouped_value
+    lines = []
+    for choice in choices:
+        left, right = choice.get('left'), choice.get('right')
+        op = choice.get('operation')
+        if op not in POINT_OPERATIONS or left not in operands or right not in operands or left == right:
+            raise AnalysisError('INVALID_VALUE_REFERENCE', '请选择两个不同的已核实期间金额。')
+        a, b = operands[left], operands[right]
+        if any(a[k] != b[k] for k in ('unit','currency','scale')):
+            raise AnalysisError('INCOMPATIBLE_UNIT', '请选择币种、计量单位和缩放一致的期间金额。')
+        if op != 'DIFFERENCE' and not Decimal(str(b['value'])):
+            lines.append(f"{a['label']}与{b['label']}的比率无法计算，分母为零。")
+            continue
+        value = calculate(POINT_OPERATIONS[op], {'v0':a['value'], 'v1':b['value']},
+                          decimalPlaces=None if op == 'DIFFERENCE' else 2)['value']
+        unit = ('个百分点' if a['unit'] in ('%', '％') else a['unit']) if op == 'DIFFERENCE' else '%'
+        wording = {'DIFFERENCE': '减去{}的差额', 'PERCENT_OF': '占{}的比例', 'PERCENT_CHANGE': '相对{}的增减率'}[op]
+        lines.append(f"{a['label']}{wording.format(b['label'])}为 {grouped_value(value)}{unit}。")
+    return list(dict.fromkeys(lines))
 
 
 async def compute_point_comparisons(turn, choices, tables):
@@ -140,6 +187,9 @@ def unsupported_figures(text, figures, *, labels=(), thresholds=()):
                             and re.search(r'\d', name) and re.search(r'[^\d.,\s+\-]', name)}, key=len, reverse=True)
     if numeric_names:
         text = re.sub('(?:' + '|'.join(map(re.escape, numeric_names)) + r')(?![0-9])', '〔名称〕', text)
+    # A shared month suffix applies to every member of an enumeration.
+    month = r'(?:0?[1-9]|1[0-2])'
+    text = re.sub(r'(?<![\d.])' + month + r'(?:\s*[、和与及]\s*' + month + r')+\s*月', '〔月份〕', text)
     raw_values = set()
     for value, unit in figures:
         base, factor = _quantity_unit(unit)
@@ -200,15 +250,16 @@ async def compute(turn, request, tables, *, figures=None, publication=None, resu
             raise AnalysisError('TABLE_NOT_FOUND', '简述计算引用的表不在本次查询内。')
         capture_ref, table_ref, name, columns, _ = tables[item['table']]
         filters = item.get('filters', {})
-        if not isinstance(filters, dict) or any(not isinstance(v, str) for v in filters.values()):
-            raise AnalysisError('INVALID_TABLE_FILTER', '筛选需要维度和成员。')
+        if not isinstance(filters, dict) or any(not (isinstance(v, str) or isinstance(v, list) and
+                1 <= len(v) <= 100 and all(isinstance(m, str) for m in v)) for v in filters.values()):
+            raise AnalysisError('INVALID_TABLE_FILTER', '每个筛选维度需要一个成员或一组成员。')
         cols = dict(columns)
         column = item.get('column')
         if not isinstance(column, str) or column not in cols:
             raise AnalysisError('INVALID_TABLE_COLUMNS', '简述计算引用的列不在该表内。')
         refs['v' + str(i)] = {'captureRef': capture_ref, 'tableRef': table_ref, 'columnRef': column,
                               'aggregation': item.get('operation'), 'filters': [
-                                  {'column': k, 'operator': 'EQ', 'value': v} for k, v in filters.items()]}
+                                  {'column': k, 'operator': 'IN' if isinstance(v, list) else 'EQ', 'value': v} for k, v in filters.items()]}
         labels.append(f"v{i} {name} {cols[column]} {filters} {item.get('operation')}")
     if source_measure_sums:
         from .arithmetic_contract import parse_arithmetic
@@ -253,7 +304,8 @@ def _calculation_text(request, tables, inputs, amount, unit):
     for item, checked in zip(request['inputs'], inputs):
         _, _, table, columns, dims = tables[item['table']]
         dim_labels = dict(dims)
-        scope = [f'{dim_labels.get(key, key)}为{member}' for key, member in item.get('filters', {}).items()]
+        scope = [f"{dim_labels.get(key, key)}为{'、'.join(member) if isinstance(member, list) else member}"
+                 for key, member in item.get('filters', {}).items()]
         qualified = '、'.join([table, dict(columns)[item['column']], *scope])
         source_unit = checked.get('unit') or ''
         lines.append(f'{qualified}，{operations[item["operation"]]}为 {grouped_value(checked["value"])}{source_unit}。')

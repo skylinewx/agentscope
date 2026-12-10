@@ -6,13 +6,13 @@ DIRECT_QUERY_DECLARATION = ('只需并列取值时用 DIRECT + comparison。要�
                             '另需计算、换算或解释查询过程时省略 queryTargets。完成查询后宿主附来源表，正文直接解读；额外要求仍须完成。')
 
 DESCRIPTION = (
-    f'每个用户轮先 declare。编制参考历史的月度计划时，此次声明同时填写 historyPeriod 的历史期间原文。{DIRECT_QUERY_DECLARATION}宿主展示查询条件和结果表，有值时附一两句业务解读，整次无数据或全为空值时直接交表。ANALYSIS 用于分析，REPORT 用于明确报告。'
+    f'每个用户轮先 declare。编制月度建议时，用 allocationIntent.referencePeriods 逐段声明参考时期及情景。{DIRECT_QUERY_DECLARATION}宿主展示查询条件和结果表，有值时附一两句业务解读，整次无数据或全为空值时直接交表。ANALYSIS 用于分析，REPORT 用于明确报告。'
     '按用户要看的内容选择 VALUES 或 DATA_COMPOSITION。任意单位、时期、情景及其组合可比较。需要不同情景和时期作运算输入时，用 comparison.items 分别登记每一项的指标、情景和时期。金额、差额、趋势和按表内维度看分布用 VALUES。追溯一个数由哪些业务分项形成时，用 DATA_COMPOSITION。'
     '复合问题可先取值判断，再为相关对象追加目标。可选调查按需开展。'
     'goal 默认用本轮原问。沿用上一批成员查新值时只声明本轮目标；用户要求续做时再接续未完成的任务。'
     'intent 和 scopeEdits 只填变化项，null 明确解除。'
     '只填本轮变化。比较已取得的值用 FACTS 引用相应结果，直接分析其原范围；解释某一期时仅补该期构成。明确扩大对象时提交新范围。'
-    '按用户指定历史编月度建议时，historyPeriod 填历史年度或月段的原文；年度额度和实际历史各自绑定。'
+    'allocationIntent 按用户意图区分参考资料、强制占比和方案数。同一份方案可参考多个年度。历史全零或为空时改用 AI 建议，是同一版的备选依据。'
     'contexts/sources 查看可选来源。subjectSources 完整替换采用集合，分主体和对照；目标可只追加自己的来源。'
     '建立或续用报告后直接发布。action=tools 查看工具，按需填 toolName。'
     '数值筛选用查询 valueFilter，FACTS 沿用旧事实，MEMBERS 沿用成员取新值。'
@@ -66,11 +66,35 @@ def schema(obj, array, text, string_map, intent_fields):
         'search': {'type': 'string', 'maxLength': 200}, 'offset': {'type': 'integer', 'minimum': 0},
         'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20},
         'reason': text, 'failedToolCallIds': array(text, 20, 1), 'evidenceCaptureRefs': array(text, 20, 1)}, ['action'])
-    result['properties']['historyPeriod'] = {**text, 'description': '月度计划采用的历史期间原文，如 2025年全年 或 2026年前11个月。'}
-    result['properties']['historyShareQuote'] = {**text, 'description': '用户指定按历史各月实际占比或按各项历史实际支出节奏分月时，引用说明来源与分摊方式的本轮原文，可以跨分句。同一问明确要历史和业务两版时，在同一分析上分别编制。'}
+    result['properties']['historyPeriod'] = {'oneOf': [text, array(text, 100, 1)],
+        'description': '兼容此前按原文登记的历史期间。新编制可用 allocationIntent.referencePeriods 逐段给出时期及情景。'}
+    result['properties']['allocationIntent'] = {**obj({
+        'plans': array(obj({'id': text, 'method': {'enum': ['GUIDED', 'HISTORY_SHARE']},
+            'userQuote': text, 'nonnegativeMonths': {'type': 'boolean', 'description': '仅此版需要每月金额非负时填 true。'}, 'equalMonths': {'type':'boolean', 'description':'该版所有分项均要求按月等额时填 true。'}}, ['id', 'method']), 20, 1),
+        'scope': {'enum':['FORM_COMPONENTS','SELECTED_MEMBERS'], 'description':'当前表内的单个总科目或多个科目均可选 FORM_COMPONENTS。沿用先前选中的对象或已发布月表时用 SELECTED_MEMBERS，并选择对应上下文。'},
+        'members': {**array(text, 95, 1), 'description':'用户明确限定整张月表范围时列出各项。表内父项由 metric 指定，单独结算的项目填入各自的分摊规则。'}, 'componentQuotas': {'type': 'boolean',
+            'description': '仅在用户要用各分项自己的年度额度分月时选 true。对一个科目分月时用该科目的年度额度与月度历史。'},
+        'referencePeriods': {**array(obj({'periodRequest': {'type': 'object', 'description': '与取数相同的时期对象。PERIOD 用 start，RANGE 用 start 和 end，YEAR_TO_DATE 用 end。每个端点填 type（YEAR、HALF_YEAR、QUARTER、MONTH）、year 或 yearOffset，以及适用的期号 period。'},
+            'scenario': text, 'periodText': text,
+            'emptyForecastBasis': {**text, 'description':'仅在这段预计为空且允许使用全年预计余额时，引用用户授权此计算的原话。直接取得的月预计优先。'},
+            'anchorYear': {'type':'integer', 'minimum':1000, 'maximum':9999,
+                           'description':'相对年偏移所用的基年，取自已确认的业务日期或应用回执。也可直接提供已解析的绝对年。'}}, ['periodRequest', 'scenario']), 100),
+            'description': '逐段登记参考期间和来源情景。年份或情景变化可分段，同一原话可供多段共用。确认无历史依据的业务安排填 []。'},
+        'componentQuote': {**text, 'description': '可引用用户指定各分项额度的原话。表内构成和已选择的业务范围也可提供分项依据。'},
+        'shareMembers': array(text, 95, 1), 'historyMembers': {**array(text, 95, 1), 'description':'有单独业务安排且还需参考历史的已点名分项。整版参考各项自己的历史时省略此字段，父科目放在 metric。'}, 'quotaYear': {'type': 'string', 'pattern': '^[0-9]{4}$'},
+        'nonnegativeMonths': {'type': 'boolean', 'description': '用户或已确认编制规则明确要求每月建议金额非负时填 true。此约束只检查建议金额，历史退款保留符号。'},
+        'annualScenario': {**text, 'description':'编制年度的额度情景，默认预算。参考年度的全年预计是历史输入，填在相应参考段。'},
+        'annualSourceText': {**text, 'description':'额度选用其他情景且参考期也用该情景时，引用单独指定编制年度额度的原话。'},
+        'historyDimensions': {**string_map,
+            'description': '只列历史取数相对年度额度确实不同的版本等维度。各段情景填在 referencePeriods，并按回执核对。'},
+        'compareQuotaChanges': {'type':'boolean', 'description':'比较同一业务项目调整额度前后的月表时填 true。'}}, ['plans']),
+        'description': '按本轮业务要求声明交付的各版，可用 userQuote 保留原话。GUIDED 可采用多期历史、业务安排或混合方法；用户明确要求严格按占比时选 HISTORY_SHARE。单版内只有部分科目按占比时选 GUIDED 并用 shareMembers 指定。members 列用户点名的完整科目。严格按占比分月时，该科目的权重取自所选参考时期和情景的金额。要求分别分配各分项额度时才展开表内明细。annualScenario 和 historyDimensions 仅用于用户明确指定的不同情景或历史版本，填来源可验证的值。'}
+    result['properties']['historyShareQuote'] = {**text, 'description': '保留用户提及历史分摊依据的原话。方案数和分项方法在 allocationIntent 登记，计算时使用相应 method。'}
     result['properties']['toolName'] = {**text, 'description': 'action=tools 选目录中的工具名。'}
     result['properties']['comparison'] = obj({
         'shared': array(text, 32),
+        'priorScope': obj({'contextRef': text, 'sourceRefs': {**array(text, 100, 1), 'uniqueItems': True},
+            'includePreviousValues': {'type': 'boolean'}}, ['contextRef']),
         'relationQuote': {**text, 'description':'用户要同时看多个口径或与先前结果比较时，引用表达这一关系的本轮原话。'},
         'calculationQuote': {**text, 'description': '除并列原值外还要求运算时，引用本轮要求小计、差额、比例等运算的原话。取值后使用同批回执完成计算。'},
         'items': array(obj({'terms': array(text, 32, 1), 'periodText': {**text, 'description': '用户原文时期，例如“去年同期”；解析的年份放 periodRequest。'},
@@ -82,16 +106,18 @@ def schema(obj, array, text, string_map, intent_fields):
                             'periodRequest': {'type': 'object', 'description': '单期例 {"kind":"PERIOD","start":{"type":"YEAR","yearOffset":-1}}。指定年份用 year。月号和季号用 period，如 {"type":"MONTH","year":2026,"period":2}。区间 RANGE 用 start/end，年初累计 YEAR_TO_DATE 用 end。periodText 单独保留原话。'},
                             'sameAs': {'type': 'integer', 'minimum': 1, 'description': '沿用前面已绑定来源的表、指标及本轮条件，只填写这一项变化的机构等维度、时期或情景。'},
                             'sourceRef': {**text, 'description': '从来源目录选择。单独填写沿用原值。附新机构等维度、时期或情景时，从同一表按新条件取数。'},
-                            'contextRef': text, 'mention': {**text, 'description': '历史原值项填写本轮的指代原话。新查询项只需 terms。'}}), 100, 2),
+                            'contextRef': text, 'mention': {**text, 'description': '历史原值项填写本轮的指代原话。新查询项只需 terms。'}}), 100, 1),
         'groups': array({**array({'type': 'integer', 'minimum': 1}, 100, 2), 'uniqueItems': True}, 100, 1)
     }, ['items'])
+    result['properties']['comparison']['properties']['calculation'] = {
+        'enum': ['REMAINING_FORECAST'], 'description': '按全年预计和截至结账期的实际差额求剩余期间预计时选择，同时在 calculationQuote 引用本轮计算要求。'}
     result['properties']['comparison']['description'] = ('多项独立取值。只查数用 DIRECT；取数后还要分析、测算或编制方案时，在 ANALYSIS/REPORT 下把这些项作为材料，并保留最终目标。每项 terms 写完整指标或科目名称，可以相同。机构填 dimensions，时期填 periodText 和 periodRequest，情景填 scenario。shared 填其余共用条件。'
         '同一句比较不同时期或情景，每个指标在每种口径各列一项，填 terms、scenario、时期原话 periodText，以及解析出的 periodRequest。'
         '只切换到新的情景，用 intent.scenario 声明单项查询，沿用表和对象。旧情景仅作定位依据。需要旧值作对照时，在 comparison 引用表达比较关系的 relationQuote。'
-        '追问同一指标时每项可填同一 sourceRef，再填本项时期或 scenario；也可用本轮指代原词 mention 选来源。宿主沿用已确认的表、指标和对象。'
+        '逐项追问已交付的一组结果时，用 priorScope.contextRef 选那次交付。省略 sourceRefs 表示全部，选部分时列该次交付的来源引用，需要把原值也列来对照时可设 includePreviousValues。追问同一指标时每项可填同一 sourceRef，再填本项时期或 scenario；也可用本轮指代原词 mention 选来源。宿主沿用已确认的表、指标和对象。'
         '与前一次查得的金额作比较时，第一项用 mention 或 sourceRef 沿用原值，第二项用 sameAs:1 填变化的机构、时期或情景。两项都列出，某项为空时保留另一项的金额。'
         '宿主从原值确定表样、对象和参照期。sameAs 自动配对；其他配对用 groups 如 [[1,3],[2,4]]。'
-        '“及”“与”可能是一个完整科目名称的一部分，按科目原名查数。一个指标按季度、月份列示用一次查询和 groupBy。'
+        '业务词典命中一个完整科目时沿用原名。只有原问独立指定的对象或不同业务坐标才各列一项。一个指标按季度、月份列示用一次查询和 groupBy。'
         '单列金额可直接交付；需要累计或差额时保留计算目标并用工具计算。两门槛同时满足用查询筛选，数据构成或趋势分析用 objectives。')
     result['properties']['queryTargets'] = {**array(text, 100, 1), 'uniqueItems': True,
           'description': '单项查询、排序或多条件联合筛选时登记目标 id，例如 ["t1"]，取数 intentDraft.targets 复用这些 id。并列取值比较使用 comparison.items。还需要换算单位、选取限定名次或另行计算、分析时省略。'}
@@ -99,7 +125,7 @@ def schema(obj, array, text, string_map, intent_fields):
         'capability': {'enum': ['VALUES', 'DATA_COMPOSITION']},
         'role': {'enum': ['PRIMARY', 'REFERENCE', 'STRUCTURE']},
         'question': {**text, 'maxLength': 500},
-        'subjectText': {**text, 'description': '并列查构成时，填写原问中本项目的完整科目或指标名称，保留名称中的“及”“与”。'},
+        'subjectText': {**text, 'description': '并列查构成时，填写原问中本项目的完整科目或指标名称，按业务表保留全名。'},
         'statisticsText': {**text, 'description': '用户明确要求的统计或展示方式可摘录于此，例如“合计和分项金额”。取数沿用这段原话。'},
         'objectiveRef': text, 'sourceRef': text,
         'independent': {'type': 'boolean', 'description': '已有目标采用同一来源、用途和能力，确需另立业务问题时使用。更新已有目标用 objectiveRef。'},
@@ -107,7 +133,7 @@ def schema(obj, array, text, string_map, intent_fields):
             'description': '用上一查询已选成员时直接填 sourceRef。本轮需要先筛选再分析时，在产生新成员的 VALUES 目标省略 sourceRef，在此填该目标序号或引用。父目标显式绑定 sourceRef 时，其成员已确定。'},
         'memberSourceRef': {**text, 'description': '仅当该取值目标返回多个候选范围时选择。'},
         'exploratory': {'type': 'boolean', 'description': '额外探索可标记 true；采用探索结论时仍需依据。'},
-        'dataPeriod': {**text, 'description': '展开已取得的某一期时，用该来源的实际数据时期（如2026年9月）。宿主在所选来源内匹配目标格。预算和实际分属不同来源时分别声明。'},
+        'dataPeriod': {**text, 'description': '单一期取值可指定该目标的数据时期。按一期展开构成时选择 sourceRef，或用 membersFromObjective 选取成员，再在该来源中定位。'},
         'factRefs': {**array(text, 100, 1), 'uniqueItems': True},
     }, ['capability']), 20, 1)
     result['properties']['objectives']['description'] = (

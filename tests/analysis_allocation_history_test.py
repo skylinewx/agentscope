@@ -15,6 +15,404 @@ from analysis_extension.python_program import evaluate
 
 
 class AllocationHistoryTest(TestCase):
+    def test_parts_of_a_single_metric_name_are_not_evidence_for_separate_quota_rows(self):
+        name = '语音及数据服务费'
+        question = '将语音及数据服务费的2027年年度额度用2025年全年实际占比分月。'
+        plan = {'id':'p','method':'HISTORY_SHARE','userQuote':'用2025年全年实际占比分月'}
+        intent = {'scope':'FORM_COMPONENTS','members':['语音','数据服务费'],'plans':[plan],'componentQuotas':True}
+        def declare(text, args):
+            return task_allocation_window(text, '2025年全年', None, None, intent=args, metric=name)
+        with self.assertRaises(AnalysisError) as error:
+            declare(question, intent)
+        self.assertEqual(error.exception.details['unconfirmedMembers'], ['语音','数据服务费'])
+        with self.assertRaisesRegex(AnalysisError, 'componentQuote') as parent_only:
+            declare(question, {**intent,'members':[name]})
+        self.assertFalse(parent_only.exception.details['requiresSourceQuery'])
+        self.assertEqual(declare(question, {**intent,'members':[name],'componentQuotas':False})['requestedMembers'], [name])
+        named = question + '只编语音和数据服务费两项。'
+        self.assertEqual(declare(named, intent)['requestedMembers'], intent['members'])
+        with_root = {**intent, 'members':[name, *intent['members']]}
+        self.assertEqual(declare(named, with_root)['requestedMembers'], intent['members'])
+        expand = '按表内两项明细分别编制。'
+        self.assertEqual(declare(question + expand, {**intent, 'componentQuote':expand})['componentRoot'], name)
+
+    def test_selected_published_quota_members_and_payment_exceptions_are_independent(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from analysis_extension.allocation_evidence import history_plan_choices, history_plan_reference, historical_baseline
+        rows = self.facts({'通信费':[5]*12, '线路费':[3]*12, '租赁费':[2]*12})
+        basis, tables, proof = self.calculate(rows, window={k:v for k,v in self.window.items() if k != 'requiredMethod'})
+        self.assertEqual(proof['method'], 'GUIDED')
+        table = {**tables[0], 'allocationEvidence':proof}
+        artifact = {'analysisRef':'prior:2','publicationState':'PUBLISHED','derivedValues':[table],
+                    'pythonRuns':[{'runRef':table['pythonRunRef'], 'inputRecords':rows, 'allocation':basis}]}
+        state = {'businessContexts':[{'contextRef':'prior','analysisRef':'prior:2','status':'READY'},
+                                     {'contextRef':'recent','analysisRef':'recent:1','status':'READY'}]}
+        service = SimpleNamespace(owner='owner', turn=SimpleNamespace(state=state), store=Mock())
+        service.store.get_analysis.side_effect = lambda _, ref: artifact if ref == 'prior:2' else {'publicationState':'DRAFT'}
+        question = '沿用同一套年度额度。线路费在六月支付，其余看2025年全年实际。'
+        opts = {'plans':[{'id':'new','method':'GUIDED','userQuote':'线路费在六月支付'}],
+                'componentQuotas':True,'scope':'SELECTED_MEMBERS'}
+        def declare(selected, **changes):
+            return task_allocation_window(question, '2025年全年', None, None, intent={**opts, **changes},
+                                          prior_members=selected)
+        candidates = history_plan_choices(service, question, selected_scope=True, selected_contexts=['prior'])
+        self.assertEqual(len(candidates), 1)
+        plan = history_plan_reference(*candidates[0], artifact)
+        self.assertEqual(set(plan['guidedPlan']['members']), set(proof['annualScopes']))
+        roster = plan['members'].values()
+        self.assertCountEqual(declare(roster)['requestedMembers'], ['通信费','线路费','租赁费'])
+        self.assertEqual(declare(roster, members=['线路费'])['requestedMembers'], ['线路费'])
+        with self.assertRaisesRegex(AnalysisError, 'componentQuote'):
+            declare(())
+        self.assertEqual(history_plan_choices(service, question, selected_scope=True, selected_contexts=['recent']), [])
+        state.update(selectedContextRefs=['prior'], allocationBaselines=[plan['baseline']])
+        self.assertEqual(historical_baseline(service, proof['annualScopes'], question), plan['baseline'])
+
+    def test_reference_to_delivered_history_based_amounts_preserves_the_original_method(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from analysis_extension.allocation_evidence import history_plan_choices, complete_history_proof
+
+        rows = self.facts({'线路费':[5]*12, '租赁费':[2]*12})
+        basis, tables, proof = self.calculate(rows, window={k:v for k,v in self.window.items() if k != 'requiredMethod'})
+        self.assertEqual(proof['method'], 'GUIDED')
+        self.assertFalse(complete_history_proof(proof, required=True))
+        table = {**tables[0], 'allocationEvidence':proof}
+        document = {'analysisRef':'prior:2', 'publicationState':'PUBLISHED', 'derivedValues':[table],
+                    'freeDocument': {'allocationOutputRefs': [table['derivedId']]},
+                    'pythonRuns':[{'runRef':table['pythonRunRef'], 'inputRecords':rows, 'allocation':basis}]}
+        prior = {'contextRef':'prior','analysisRef':'prior:2','status':'READY'}
+        state = {'businessContexts':[prior]}
+        service = SimpleNamespace(owner='user',turn=SimpleNamespace(state=state),store=Mock())
+        service.store.get_analysis.return_value = document
+        question = '沿用同一年度额度，按月拆分，说明和上一版的差别。'
+        choices = history_plan_choices(service, question)
+        self.assertEqual([(ref, t['derivedId']) for ref,t in choices], [('prior:2',table['derivedId'])])
+        self.assertFalse(complete_history_proof(choices[0][1]['allocationEvidence'], required=True))
+        for changes in ({'historyPositions': 0}, {'fixedRuleMembers': 1}, {'monthlyPositions': 0}):
+            with self.subTest(changes=changes), patch.dict(proof, changes):
+                self.assertEqual(history_plan_choices(service, question), [])
+        with patch.dict(document['freeDocument'], allocationOutputRefs=[]):
+            self.assertEqual(history_plan_choices(service, question), [])
+        state['businessContexts'].append({'contextRef':'newer','status':'DIRECT'})
+        self.assertEqual(history_plan_choices(service, question), [])
+        self.assertTrue(history_plan_choices(service, question, selected_contexts=['prior']))
+
+    def test_form_component_root_is_not_accepted_as_its_own_only_component(self):
+        question = '查询线路费各分项的年度额度，按2025年全年实际节奏编2027年的月表。'
+        intent = {'plans':[{'id':'plan','method':'GUIDED','userQuote':'按2025年全年实际节奏'}],
+                  'componentQuote':'线路费各分项的年度额度','scope':'FORM_COMPONENTS','members':['线路费']}
+        window = task_allocation_window(question, '2025年全年', None, None, intent=intent, metric='线路费')
+        self.assertTrue(window['componentQuotas'])
+        self.assertEqual(window['componentRoot'], '线路费')
+        self.assertFalse(window.get('requestedMembers'))
+        rows = self.facts({'线路费':[10]*12})
+        with self.assertRaisesRegex(AnalysisError, '直接分项'):
+            self.calculate(rows, window=window)
+        single_intent = {'plans':intent['plans'], 'scope':'SELECTED_MEMBERS','componentQuotas':False,'members':['线路费']}
+        single = task_allocation_window(question, '2025年全年', None, None, intent=single_intent, metric='线路费')
+        _, tables, proof = self.calculate(rows, window=single)
+        report = {'derivedValues':[{**tables[0],'allocationEvidence':proof}]}
+        self.assertTrue(verified_plan(report, single))
+        self.assertFalse(verified_plan(report, window))
+
+    def test_quota_and_actual_scenario_names_resolve_to_the_same_native_codes(self):
+        from analysis_extension.monthly_plan import bind_plan_coordinates
+        from analysis_extension.allocation_evidence import matches_scenario, resolve_allocation_scenario
+        question = '用2025年全年实际占比分月，2027年年度预算按整元列示。'
+        intent = {'plans':[{'id':'split','method':'HISTORY_SHARE','userQuote':'用2025年全年实际占比分月'}],
+                  'quotaYear':'2027','annualScenario':'预算'}
+        window = task_allocation_window(question,'2025年全年',None,None,intent=intent)
+        self.assertEqual(window['annualScenario'],'BUDGET')
+        rows = self.facts({'线路费':['NO_DATA']*12})
+        for caption in ('预算','预算数','BUDGET'):
+            spec = {'annualPeriod':'2027N0001','annualScenario':caption,'historyScenario':'实际值',
+                    'memberDimension':'cost','members':['线路费'],'method':'HISTORY_SHARE'}
+            bound = bind_plan_coordinates(spec, rows, {})
+            self.assertEqual((bound['annualScenario'],bound['historyScenario']), ('BUDGET','ACTUAL'))
+            _, _, proof = self.calculate(rows, window={**window,'annualScenario':caption}, method='HISTORY_SHARE')
+            self.assertEqual(proof['historyBasis']['线路费'], 'NO_DATA')
+        with self.assertRaisesRegex(AnalysisError,'额度情景'):
+            self.calculate(rows, window={**window,'annualScenario':'预计数'}, method='HISTORY_SHARE')
+        self.assertFalse(matches_scenario({'dimensions':{'MD_SCENE':'ACTUAL'},
+                                         'dimensionNames':{'MD_SCENE':'预算数'}}, '预算'))
+        custom = [{'dimensions':{'MD_SCENE':c}, 'dimensionNames':{'MD_SCENE':'特定口径'}} for c in ('S1','S2')]
+        with self.assertRaises(AnalysisError):
+            resolve_allocation_scenario('特定口径', custom)
+        self.assertEqual(resolve_allocation_scenario('S2',custom), 'S2')
+
+    def test_only_declared_members_can_be_issued_even_when_more_facts_are_available(self):
+        question = '按2025年全年实际拆分2027年预算，只编电话费和宽带费。'
+        selected = ['电话费', '宽带费']
+        window = task_allocation_window(question, '2025年全年', None, None, intent={
+            'members': selected, 'plans':[{'id':'split','method':'HISTORY_SHARE','userQuote':'按2025年全年实际拆分'}]})
+        all_rows = self.facts({name:[1]*12 for name in [*selected,'房租']})
+        for chosen in (['电话费'], [*selected, '房租']):
+            with self.subTest(chosen=chosen), self.assertRaises(AnalysisError):
+                self.calculate([r for r in all_rows if r['dimensions']['cost'] in chosen], window=window, method='HISTORY_SHARE')
+        spec = {'method':'HISTORY_SHARE', 'members':selected, 'annualScenario':'BUDGET','annualPeriod':'2027N0001',
+                'memberDimension':'cost','historyScenario':'ACTUAL','places':0}
+        basis, code = compile_plan(spec, window, all_rows)
+        facts = {r['ref']:r for r in all_rows}
+        output = products(evaluate(code, all_rows, None), facts, list(facts), 'org', 'run')
+        proof = verify_allocation(basis, window, all_rows, output)
+        self.assertEqual(set(proof['annualScopes']), set(selected))
+        self.assertEqual(sum(Decimal(row['values'][c]) for row in output[0]['rows']
+                             for c in ('m1','m2')), 2400)
+        self.assertTrue(verified_plan({'derivedValues':[{'allocationEvidence':proof}]}, window))
+        _, broad, old = self.calculate(all_rows, window=self.window, method='HISTORY_SHARE')
+        self.assertFalse(verified_plan({'derivedValues':[{**broad[0],'allocationEvidence':old}]}, window))
+
+    def test_frozen_guided_plan_must_cover_current_member_history_instructions(self):
+        question = '编2027年电话费和房租月度预算。电话费按2025年全年实际占比，房租按月均摊。'
+        intent = {'plans':[{'id':'mixed','method':'GUIDED','userQuote':'电话费和房租月度预算'}],
+                  'members':['电话费','房租']}
+        window = task_allocation_window(question, '2025年全年', None, None, intent=intent)
+        strict = task_allocation_window(question, '2025年全年', None, None, intent={**intent,'shareMembers':['电话费']})
+        rows = self.facts({'电话费':[0]*11+[100], '房租':[2]*12})
+        rules = [{'member':member,'weights':[1]*12} for member in intent['members']]
+        def run(window, rows):
+            _, out, proof = self.calculate(rows, rules, window)
+            return {'derivedValues':[{**out[0], 'allocationEvidence':proof}]}, [Decimal(r['values']['m1']) for r in out[0]['rows']]
+        earlier, equal = run(window, rows)
+        self.assertEqual(equal, [100]*12)
+        self.assertTrue(verified_plan(earlier, window))
+        self.assertFalse(verified_plan(earlier, strict))
+        current, actual = run(strict, rows)
+        self.assertTrue(verified_plan(current, strict))
+        self.assertEqual(actual, [0]*11+[1200])
+        for months in ([0]*12, ['NO_DATA']*12):
+            fallback, monthly = run(strict, self.facts({'电话费':months, '房租':[2]*12}))
+            self.assertTrue(verified_plan(fallback, strict))
+            self.assertEqual(sum(monthly),1200)
+
+    def test_changed_quotas_bind_comparison_and_publication_to_same_business_coordinates(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from analysis_extension.allocation_evidence import compare_allocation, historical_baseline
+        question = '按2025年全年实际占比给出2027年调额前和调额后两版。'
+        plans = [{'id':name, 'method':'HISTORY_SHARE','userQuote':quote} for name,quote in
+                 [('old','调额前'),('new','调额后')]]
+        window = task_allocation_window(question, '2025年全年', None, None,
+                                        intent={'plans':plans,'compareQuotaChanges':True})
+        def make(annual, plan_id, org='org'):
+            rows = self.facts({'电话费':[1]*12})
+            rows[0]['value'] = str(annual)
+            for r in rows:
+                r['dimensions']['MD_ORG'] = org
+            _, tables, proof = self.calculate(rows, window=window, method='HISTORY_SHARE', plan_id=plan_id)
+            return {**tables[0], 'allocationEvidence':proof}
+        old, new = make(1200,'old'), make(1440,'new')
+        artifact = {'derivedValues':[old,new]}
+        self.assertTrue(verified_plan(artifact, window))
+        self.assertFalse(verified_plan(artifact, {**window,'compareQuotaChanges':False}))
+        self.assertFalse(verified_plan({'derivedValues':[old,make(1440,'new','other')]}, window))
+        prior = {'analysisRef':'ana_old:1', 'publicationState':'PUBLISHED','derivedValues':[old]}
+        delta = compare_allocation(new['allocationEvidence'],new,prior,old['derivedId'])
+        self.assertEqual(Decimal(delta['annualDifferences']['电话费']),240)
+        self.assertEqual({Decimal(row['difference']) for row in delta['largestChanges']}, {20})
+        service = SimpleNamespace(owner='owner', store=Mock(),turn=SimpleNamespace(state={
+            'businessContexts':[{'contextRef':'prior','analysisRef':prior['analysisRef'],'status':'READY'}]}))
+        service.store.get_analysis.return_value = prior
+        proof = new['allocationEvidence']
+        result = historical_baseline(service, proof['annualScopes'], question, coordinates=proof['quotaCoordinates'])
+        self.assertEqual(result, {'analysisRef':prior['analysisRef'],'outputRef':old['derivedId']})
+        self.assertIsNone(historical_baseline(service, proof['annualScopes'], question))
+        other = {**prior, 'analysisRef':'ana_alt:1', 'derivedValues':[make(1320,'old')]}
+        service.turn.state['businessContexts'].append({'contextRef':'second','analysisRef':other['analysisRef'],'status':'READY'})
+        service.store.get_analysis.side_effect=lambda _, ref: {prior['analysisRef']:prior, other['analysisRef']:other}[ref]
+        with self.assertRaisesRegex(AnalysisError, '选择'):
+            historical_baseline(service, proof['annualScopes'], question, coordinates=proof['quotaCoordinates'])
+        service.turn.state['selectedContextRefs'] = ['prior']
+        self.assertEqual(historical_baseline(service,proof['annualScopes'],question,coordinates=proof['quotaCoordinates']), result)
+
+    def test_wording_and_equipment_units_do_not_set_allocation_method(self):
+        from analysis_extension.allocation_evidence import allocation_method
+        for verb in ('参考','参照'):
+            for unit in ('条','台','份'):
+                question = f'请编2027年月度预算建议数，{verb}2025年全年的实际支出。设备从1{unit}增到2{unit}。'
+                window = task_allocation_window(question, '2025年全年', None, None)
+                self.assertNotIn('requiredMethod', window)
+                self.assertNotIn('fixedScheduleInstructions',window)
+                with self.assertRaises(AnalysisError) as failure:
+                    allocation_method(window,{})
+                self.assertEqual(failure.exception.code,'ALLOCATION_INTENT')
+                self.assertFalse(failure.exception.details['requiresSourceQuery'])
+                for method in ('GUIDED','HISTORY_SHARE'):
+                    self.assertEqual(allocation_method(window,{'method':method}),method)
+                self.assertEqual(allocation_method(window,{'rules':[{'member':'设备费','weights':[1]*12}]}),'GUIDED')
+
+    def test_one_plan_uses_both_years_and_discloses_an_empty_month(self):
+        from analysis_extension.allocation_history_display import historical_actuals
+        question = '按2025年、2026年的实际占比把2027年预算分到各月，只给一版。'
+        declaration = {'plans': [{'id': 'share', 'method': 'HISTORY_SHARE', 'userQuote': '按2025年、2026年的实际占比'}]}
+        window = task_allocation_window(question, ['2025年', '2026年'], None, None, intent=declaration)
+        self.assertEqual(len(window['periods']), 24)
+        with self.assertRaises(AnalysisError):
+            task_allocation_window(question, '2026年', None, None, intent=declaration)
+        rows = self.facts({'通信费': [20] + [10]*11})
+        rows += [self.fact('通信费', f'2026Y{month:04}', 'ACTUAL', 10 if month < 12 else None,
+                           'PRESENT' if month < 12 else 'NULL') for month in range(1, 13)]
+        basis, outputs, proof = self.calculate(rows, window=window, method='HISTORY_SHARE', missing_month_weight='OBSERVED_MEAN')
+        self.assertEqual(proof['historyPositions'], 24)
+        self.assertEqual(proof['annualMembers'], 1)
+        amounts = [Decimal(r['values']['m1']) for r in outputs[0]['rows']]
+        self.assertEqual((amounts[0], amounts[-1], sum(amounts)), (144, 96, 1200))
+        outputs[0]['allocationEvidence'] = proof
+        artifact = {'derivedValues': outputs, 'pythonRuns': [{'runRef': outputs[0]['pythonRunRef'],
+                    'allocation': basis, 'inputRecords': rows}]}
+        self.assertTrue(verified_plan(artifact, window))
+        grids = historical_actuals(artifact)
+        self.assertEqual([g['periods'][0] for g in grids], ['2025Y0001', '2026Y0001'])
+        self.assertIsNone(grids[1]['columns'][0][2][-1])
+        with self.assertRaises(AnalysisError):
+            self.calculate(rows[:-1], window=window, method='HISTORY_SHARE', missing_month_weight='OBSERVED_MEAN')
+
+    def test_guided_plan_can_mix_contract_and_history_for_named_members(self):
+        question = '参考2025年实际，2027年年度预算只做一版。三项分别为甲，乙和丙。其中甲按合同付款，乙按实际占比。'
+        intent = {'plans': [{'id': 'mixed', 'method':'GUIDED', 'userQuote':'只做一版'}],
+                  'members':['甲','乙','丙'], 'shareMembers':['乙']}
+        window = task_allocation_window(question, '2025年', None, None, intent=intent)
+        self.assertNotIn('requiredMethods', window)
+        rules = [{'member':'甲', 'weights':[0]*11+[1]}]
+        rows = self.facts({'甲':[1]*12, '乙':[0]*11+[100], '丙':[2]*12})
+        _, _, proof = self.calculate(rows, rules, window=window)
+        self.assertEqual(proof['verifiedShareMembers'], ['乙'])
+        with self.assertRaises(AnalysisError):
+            self.calculate([r for r in rows if r['dimensions']['cost'] != '丙'], rules, window=window)
+
+    def test_source_version_and_quota_scenario_can_be_selected_explicitly(self):
+        question = '用2027年预计额度，根据2025年实际占比分月。历史看上报版。'
+        intent = {'plans':[{'id':'profile','method':'HISTORY_SHARE','userQuote':'根据2025年实际占比分月'}],
+                  'annualScenario':'FORECAST', 'historyDimensions':{'MD_MGRVER':'REPORT'}, 'quotaYear':'2027'}
+        window = task_allocation_window(question, '2025年', None, None, intent=intent)
+        rows = self.facts({'通信费':[20]*12})
+        rows[0]['dimensions'].update(MD_SCENE='FORECAST', MD_MGRVER='WORK')
+        for row in rows[1:]:
+            row['dimensions']['MD_MGRVER'] = 'REPORT'
+        spec = {'method':'HISTORY_SHARE','annualPeriod':'2027N0001','annualScenario':'FORECAST',
+                'memberDimension':'cost','members':['通信费'],'historyScenario':'ACTUAL'}
+        basis, code = compile_plan(spec, window, rows)
+        by_ref = {r['ref']:r for r in rows}
+        outputs = products(evaluate(code, rows, None), by_ref, list(by_ref), 'org', 'run')
+        proof = verify_allocation(basis, window, rows, outputs)
+        self.assertEqual(proof['historyPositions'], 12)
+        from analysis_extension.allocation_history_display import historical_actuals
+        for row in rows[1:]:
+            row.setdefault('dimensionNames', {})['MD_MGRVER'] = '上报版'
+        outputs[0]['allocationEvidence'] = proof
+        artifact = {'derivedValues': outputs, 'pythonRuns': [{'runRef': outputs[0]['pythonRunRef'],
+                    'allocation': basis, 'inputRecords': rows}]}
+        history, = historical_actuals(artifact)
+        self.assertEqual(history['scope']['MD_MGRVER'], ('REPORT', '上报版'))
+        with self.assertRaises(AnalysisError):
+            verify_allocation(basis, {**window, 'annualScenario':'BUDGET'}, rows, outputs)
+        with self.assertRaises(AnalysisError):
+            verify_allocation(basis, {**window, 'historyDimensions':{}}, rows, outputs)
+
+    def test_quoted_coordinates_do_not_change_the_allocation_grain(self):
+        def window(question, quote, **options):
+            declaration = {'scope': 'FORM_COMPONENTS', 'componentQuote': quote,
+                           'plans': [{'id': 'p', 'method': 'HISTORY_SHARE', 'userQuote': '按各月占比'}], **options}
+            return task_allocation_window(question, '2025年', None, None, intent=declaration,
+                                          metric='线路及设备费', scope_labels=['运营费用', '乙单位'])
+
+        for subject in ('《运营费用》线路及设备费', '乙单位／运营费用／线路及设备费', '线路及设备费'):
+            with self.subTest(subject=subject):
+                question = f'将{subject}的年度预算按2025年实际拆分，按各月占比列示。'
+                requested = window(question, subject)
+                self.assertFalse(requested.get('componentQuotas'))
+                self.assertEqual(requested['requestedMembers'], ['线路及设备费'])
+                with self.assertRaisesRegex(AnalysisError, 'componentQuote'):
+                    window(question, subject, componentQuotas=True)
+        instruction = '表内每种结算项目分别编一份月表'
+        with self.assertRaises(AnalysisError) as unconfirmed:
+            window(question + instruction, instruction)
+        self.assertFalse(unconfirmed.exception.details['requiresSourceQuery'])
+        self.assertEqual(unconfirmed.exception.details['field'], 'allocationIntent.componentQuotas')
+        expanded = window(question + instruction, instruction, componentQuotas=True)
+        self.assertEqual(expanded['componentRoot'], '线路及设备费')
+        self.assertFalse(expanded.get('requestedMembers'))
+
+    def test_one_quota_and_its_components_have_distinct_history_weights(self):
+        question = '把线路费的2027年预算按2025年实际占比分月。'
+        declaration = {'plans':[{'id':'plan', 'method':'HISTORY_SHARE', 'userQuote':'按2025年实际占比分月'}]}
+        def declare(question, **options):
+            return task_allocation_window(question, '2025年', None, None,
+                intent={**declaration, **options}, metric='线路费')
+        single = declare(question)
+        self.assertEqual(single['requestedMembers'], ['线路费'])
+        with self.assertRaisesRegex(AnalysisError, 'componentQuote'):
+            declare(question, componentQuotas=True)
+        explicit = question + '专线和宽带用各自的额度单独编。'
+        parts = declare(explicit, componentQuotas=True, componentQuote='专线和宽带用各自的额度单独编')
+        self.assertTrue(parts['componentQuotas'])
+        self.assertFalse(parts.get('requestedMembers'))
+        self.assertFalse(declare(question, scope='SELECTED_MEMBERS').get('requestedMembers'))
+        parent = self.facts({'线路费':[9,1]+[0]*10})
+        children = self.facts({'专线':[9]+[0]*11, '宽带':[0,1]+[0]*10})
+        children[0]['value'] = '100'
+        children[13]['value'] = '1100'
+        _, total_table, _ = self.calculate(parent, window=single, method='HISTORY_SHARE')
+        self.assertEqual(Decimal(total_table[0]['rows'][0]['values']['m1']), 1080)
+        _, child_table, proof = self.calculate(children, window=parts, method='HISTORY_SHARE')
+        child_table[0]['allocationEvidence'] = proof
+        self.assertEqual(proof['annualMembers'], 2)
+        self.assertFalse(verified_plan({'derivedValues': child_table}, single))
+        with self.assertRaises(AnalysisError):
+            self.calculate(children, window=single, method='HISTORY_SHARE')
+        with self.assertRaisesRegex(AnalysisError, '单独选择'):
+            self.calculate(parent + children, window=single, method='HISTORY_SHARE')
+
+    def test_serialized_history_periods_require_evidence_for_each_window(self):
+        from analysis_extension.allocation_evidence import declared_months
+        question = '参考2025年全年和2026年前11个月的实际。'
+        expected = declared_months(['2025年全年', '2026年前11个月'], question)
+        yearly = declared_months('2025年全年逐月', '查2025年全年逐月实际。')
+        self.assertEqual(yearly, declared_months('2025年全年', question))
+        self.assertEqual(declared_months('["2025年全年", "2026年前11个月"]', question), expected)
+        with self.assertRaises(AnalysisError):
+            declared_months('["2024年", "2026年前11个月"]', question)
+
+    def test_redeclared_actual_scene_is_not_a_version_override_for_empty_history(self):
+        question = '将2027年预算按2025年实际占比分月，历史为空时给建议。'
+        declaration = {'plans':[{'id':'p', 'method':'HISTORY_SHARE', 'userQuote':'按2025年实际占比分月'}]}
+        for label, scene in [('MD_SCENE','ACTUAL'), ('情景','实际'), ('本期情景','实际数')]:
+            with self.subTest(label=label):
+                window = task_allocation_window(question, '2025年', None, None,
+                    intent={**declaration, 'historyDimensions':{label:scene}})
+                self.assertEqual(window['historyDimensions'], {})
+                _, _, proof = self.calculate(self.facts({'通信费':['NO_DATA']*12}), window=window, method='HISTORY_SHARE')
+                self.assertEqual(proof['historyBasis'], {'通信费':'NO_DATA'})
+        with self.assertRaisesRegex(AnalysisError, 'historyScenario'):
+            task_allocation_window(question, '2025年', None, None,
+                intent={**declaration,'historyDimensions':{'情景':'预算数'}})
+
+    def test_multi_year_aggregation_distinguishes_weights_from_unequal_annual_totals(self):
+        from analysis_extension.budget_allocation import historical_month_weights
+        observed = {'2030Y0001':900, '2030Y0002':100, '2031Y0001':1, '2031Y0002':9}
+        targets = ['2032Y0001','2032Y0002']
+        self.assertEqual(list(historical_month_weights(observed, targets).values()), [901,109])
+        weights = historical_month_weights(observed, targets, combination='YEAR_SHARES', year_weights={'2030':1,'2031':3})
+        self.assertEqual(list(weights.values()), [Decimal('1.2'),Decimal('2.8')])
+
+    def test_a_retained_published_plan_fulfils_its_own_historical_comparison_operand(self):
+        prior = {'analysisRef': 'previous', 'outputRef': 'monthly'}
+        window = task_allocation_window('保留历史版，再按每月等额编制一版。', None, None, self.window,
+            intent={'plans':[{'id':'old', 'method':'HISTORY_SHARE', 'userQuote':'保留历史版'},
+                             {'id':'new', 'method':'GUIDED', 'userQuote':'每月等额'}]})
+        comparison = {**prior, 'verifiedHistoricalBaseline':True, 'historyPeriod':window['quote']}
+        proof = {'historyPeriod':window['quote'], 'annualScopes':{'fee':'quota'}, 'method':'GUIDED',
+                 'planId':'new', 'places':0, 'comparison':comparison}
+        artifact = {'derivedValues':[{'allocationEvidence':proof}]}
+        self.assertTrue(verified_plan(artifact, window, [prior]))
+        self.assertFalse(verified_plan(artifact, window, [{'analysisRef':'other', 'outputRef':'monthly'}]))
+        proof['comparison'] = {**comparison, 'verifiedHistoricalBaseline':False}
+        self.assertFalse(verified_plan(artifact, window, [prior]))
+        proof['comparison'] = {**comparison, 'historyPeriod':'2030年'}
+        self.assertFalse(verified_plan(artifact, window, [prior]))
+
     def test_visible_history_values_and_totals_use_source_units_and_periods(self):
         from analysis_extension.allocation_history_display import missing_history_tables
         from analysis_extension.report_markdown import parser
@@ -303,6 +701,21 @@ class AllocationHistoryTest(TestCase):
         self.assertEqual(named_plan_requests(ask, {**window, 'componentQuotas': False}, intent), [])
         self.assertEqual(named_plan_requests(ask, window, {'metric': '其他费用'}), [])
 
+    def test_single_metric_quota_and_each_actual_year_have_distinct_ready_queries(self):
+        from analysis_extension.allocation_material import named_plan_requests
+        question = '甲单位参照2023年和2025年实际，把2027年服务费预算分到各月。'
+        intent = {'metric':'服务费', 'population':'甲单位'}
+        window = task_allocation_window(question, ['2023年', '2025年'], None, None,
+            intent={'plans':[{'id':'one','method':'GUIDED','userQuote':'分到各月'}], 'quotaYear':'2027'})
+        annual, first, second = named_plan_requests(question, window, intent)
+        for query, year in ((annual,2027), (first,2023), (second,2025)):
+            self.assertEqual(query['scope']['periodRequest']['start']['year'], year)
+            self.assertEqual(query['intentDraft']['targets'][0]['businessPhrases'], [{'text':'服务费'}])
+        self.assertEqual(annual['scope']['periodRequest']['kind'], 'PERIOD')
+        self.assertEqual(first['scope']['periodRequest']['end'], {'type':'MONTH','year':2023,'period':12})
+        self.assertEqual(second['scope']['periodRequest']['kind'], 'RANGE')
+        self.assertEqual(len(named_plan_requests(question, {**window,'componentQuotas':True}, intent)),1)
+
     def test_missing_guided_quotas_offer_only_the_selected_matching_published_baseline(self):
         import asyncio
         from types import SimpleNamespace
@@ -338,8 +751,10 @@ class AllocationHistoryTest(TestCase):
         from analysis_extension.input_state import _current_report
         prior = declared_months('2024年全年', '2024年全年')
         question = '同一个年度额度再给一版业务建议，按每月等额发生分摊。保留上一版，比较两个方案。'
-        chosen = task_allocation_window(question, None, None, prior)
-        self.assertTrue(chosen['guidedEqual'])
+        from analysis_extension.allocation_evidence import equal_months
+        intent = {'plans':[{'id':'new','method':'GUIDED','userQuote':'按每月等额发生分摊','equalMonths': True}]}
+        chosen = task_allocation_window(question, None, None, prior, intent=intent)
+        self.assertTrue(equal_months(chosen, 'new'))
         self.assertEqual(chosen['periods'], prior['periods'])
         specific = question.replace('按每月等额发生分摊', '宽带费按每月等额发生分摊，其余按各自合同')
         self.assertFalse(task_allocation_window(specific, None, None, prior).get('guidedEqual'))
@@ -473,6 +888,22 @@ class AllocationHistoryTest(TestCase):
         self.assertFalse(choices(other))
         self.assertFalse(choices(other,requestedMembers=['电话费','专线费']))
 
+    def test_history_recovery_uses_declared_periods_and_rejects_an_unselected_year(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from analysis_extension.allocation_material import recover_history
+        window = {'periods': ['2026Y0001'], 'quote': '2026年1月'}
+        service = SimpleNamespace(turn=SimpleNamespace(state={'request': '沿用选好的参考期。',
+                                                              'allocationHistory': window}))
+        spec = {'annualPeriod': '2027N0001', 'annualScenario': 'BUDGET', 'historyScenario': 'ACTUAL',
+                'memberDimension': 'cost', 'members': ['话费']}
+        rows = self.facts({'话费': [2] * 12})
+        with patch('analysis_extension.allocation_material.actual_inputs', new=AsyncMock(return_value={'actualCount': 1})) as read:
+            self.assertEqual(asyncio.run(recover_history(service, spec, window, rows)), {'actualCount': 1})
+            self.assertIsNone(asyncio.run(recover_history(service, spec, {**window, 'periods':['2025Y0001']}, rows)))
+            read.assert_awaited_once()
+
     def test_recovery_reuses_confirmed_empty_history_but_not_a_missing_receipt(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -541,9 +972,11 @@ class AllocationHistoryTest(TestCase):
     def test_named_history_weights_and_fixed_schedule_use_one_target_budget_year(self):
         question = ('编制2027年的月度预算，电话费分别按自己2025年全年的实际支出拆。'
                     '专线费在6月和12月各确认一半，给我月度预算建议数。')
-        window = task_allocation_window(question, '2025年全年', None, None)
+        intent = {'plans':[{'id':'mixed','method':'GUIDED','userQuote':'给我月度预算建议数'}],
+                  'shareMembers':['电话费']}
+        window = task_allocation_window(question, '2025年全年', None, None, intent=intent)
         self.assertEqual(window['quotaYear'], '2027')
-        self.assertIn('电话费', window['memberShareInstructions'][0])
+        self.assertEqual(window['shareMembers'], ['电话费'])
         data = self.facts({'电话费': [1]*11+[13], '专线费': [1]*12})
         fixed = [{'member':'电话费', 'weights':[1]*12},
                  {'member':'专线费', 'weights':[0]*5+[1]+[0]*5+[1]}]
@@ -561,15 +994,17 @@ class AllocationHistoryTest(TestCase):
         rule = {'member': '维护费', 'weights': [0] * 5 + [1] + [0] * 5 + [1]}
         for remaining in ('数据服务费分别按自己2025年全年的实际支出拆', '其余结合2025年全年的实际支出判断'):
             question = '编2027年预算。维护费在6月和12月各确认一半。' + remaining
-            window = task_allocation_window(question, '2025年全年', None, None)
+            intent = {'plans':[{'id':'mixed','method':'GUIDED','userQuote':'维护费在6月和12月各确认一半'}]}
+            window = task_allocation_window(question, '2025年全年', None, None, intent=intent)
             with self.subTest(remaining=remaining):
-                basis, output, proof = self.calculate(actual, [rule], window, method='HISTORY_SHARE')
+                basis, output, proof = self.calculate(actual, [rule], window, method='GUIDED')
                 self.assertEqual((basis['method'], proof['method']), ('GUIDED', 'GUIDED'))
                 self.assertEqual(proof['historyPositions'], 12)
                 self.assertEqual([Decimal(r['values']['m2']) for r in output[0]['rows']],
                                  [Decimal(600) * i for i in rule['weights']])
                 self.assertEqual(Decimal(output[0]['rows'][-1]['values']['m1']), 650)
-                self.assertEqual(verify_allocation({**basis, 'method':'HISTORY_SHARE'}, window, actual, output), proof)
+                with self.assertRaisesRegex(AnalysisError, 'planId'):
+                    verify_allocation({**basis, 'method':'HISTORY_SHARE'}, window, actual, output)
         for strict in (self.window, {**self.window, 'requiredMethods': ['HISTORY_SHARE','GUIDED']}):
             with self.subTest(strict=strict), self.assertRaisesRegex(AnalysisError, '缺少历史月份'):
                 self.calculate(actual, [rule], strict, method='HISTORY_SHARE')
@@ -589,18 +1024,129 @@ class AllocationHistoryTest(TestCase):
                 rows.append(self.fact(member, month, 'ACTUAL', value if state == 'PRESENT' else None, state))
         return rows
 
-    def calculate(self, inputs, rules=(), window=None, method='GUIDED', missing_month_weight=None):
+    def calculate(self, inputs, rules=(), window=None, method='GUIDED', missing_month_weight=None, plan_id=None):
         window = window or self.window
         members = [r['dimensions']['cost'] for r in inputs if r['dimensions']['MD_SCENE'] == 'BUDGET']
         spec = {'annualPeriod': '2027N0001', 'annualScenario': 'BUDGET', 'members': members,
                 'memberDimension': 'cost', 'historyScenario': 'ACTUAL', 'method': method,
                 'places': 0, 'rules': list(rules)}
+        if plan_id is not None:
+            spec['planId'] = plan_id
         if missing_month_weight:
             spec['missingMonthWeight'] = missing_month_weight
         basis, code = compile_plan(spec, window, inputs)
         by_ref = {r['ref']: r for r in inputs}
         outputs = products(evaluate(code, inputs, None), by_ref, list(by_ref), 'org', 'run')
         return basis, outputs, verify_allocation(basis, window, inputs, outputs)
+
+    def test_monthly_plan_uses_confirmed_member_captions_and_quota_year(self):
+        from analysis_extension.allocation_evidence import allocation_review_evidence, plan_values
+        inputs = self.facts({'S1': [3] * 12, 'S2': [1] * 12})
+        captions = {'S1': '支持服务', 'S2': '设备巡检'}
+        for row in inputs:
+            row['dimensionNames']['cost'] = captions[row['dimensions']['cost']]
+        basis, wide, _ = self.calculate(inputs, method='HISTORY_SHARE')
+        wide_columns = basis['columns']
+        table = deepcopy(wide[0])
+        columns = {'member': 'service', 'period': 'month', 'amount': 'amount'}
+        table['columns'] = [{'name': field, 'type': 'DECIMAL_STRING' if field == 'amount' else 'STRING'}
+                            for field in columns.values()]
+        table['rows'] = [{'values': {'service': captions[member], 'month': f'{index}月',
+                                    'amount': row['values'][key]}}
+                         for index, row in enumerate(wide[0]['rows'], 1)
+                         for member, key in basis['columns']['memberColumns'].items()]
+        basis = {**basis, 'columns': columns}
+        proof = verify_allocation(basis, self.window, inputs, [table])
+        table['allocationEvidence'] = proof
+        expected = plan_values(wide[0], wide_columns, captions)
+        self.assertEqual(plan_values(table, columns, captions), expected)
+        review = allocation_review_evidence(table, {'pythonRuns': [{'runRef': table['pythonRunRef'], 'inputRecords': inputs}]})
+        self.assertEqual({Decimal(v['difference']) for v in review['annualTotals']}, {Decimal(0)})
+        first = table['rows'][0]['values']
+        for label, date, reason in [('其他业务', '1月', '唯一'), ('S1', '2月', '多次'),
+                                    ('S1', '2028年1月', '月份'), ('S1', '13月', '逐月')]:
+            with self.subTest(label=label, date=date), self.assertRaisesRegex(AnalysisError, reason):
+                first.update(service=label, month=date)
+                verify_allocation(basis, self.window, inputs, [table])
+        first.update(service='同名', month='1月')
+        for source in inputs:
+            source['dimensionNames']['cost'] = '同名'
+        with self.assertRaisesRegex(AnalysisError, '唯一'):
+            verify_allocation(basis, self.window, inputs, [table])
+        first.update(service='S1', month='1月')
+        with self.assertRaisesRegex(AnalysisError, '逐月'):
+            plan_values(table, columns, captions, coordinates={'quotaYears':['2027','2028'], 'memberNames':captions})
+
+    def test_history_rule_for_individual_members_cannot_name_the_form_parent(self):
+        from analysis_extension.allocation_evidence import declared_allocation_intent
+        question = '将平台服务的各项额度分月，参考历史，其中巡检按上年占比。'
+        plan = {'plans': [{'id': 'p', 'method': 'GUIDED', 'userQuote': '参考历史'}],
+                'scope': 'FORM_COMPONENTS', 'componentQuote': '各项额度分月', 'componentQuotas': True}
+        for field in ('historyMembers', 'shareMembers'):
+            with self.subTest(field=field), self.assertRaises(AnalysisError) as error:
+                declared_allocation_intent(question, {**plan, field: ['平台服务']}, {}, metric='平台服务')
+            self.assertEqual(error.exception.details['field'], 'allocationIntent.' + field)
+            self.assertFalse(error.exception.details['requiresSourceQuery'])
+        selected = declared_allocation_intent(question, {**plan, 'shareMembers': ['巡检']}, {}, metric='平台服务')
+        self.assertEqual((selected['componentRoot'], selected['shareMembers']), ('平台服务', ['巡检']))
+        parent = declared_allocation_intent('将平台服务分月，参考历史。', {**plan, 'componentQuotas': False,
+                'componentQuote': '', 'historyMembers': ['平台服务']}, {}, metric='平台服务')
+        self.assertEqual(parent['historyMembers'], ['平台服务'])
+
+    def test_review_reproduces_each_month_with_the_declared_weight_denominator(self):
+        from analysis_extension.allocation_evidence import allocation_review_evidence
+        from analysis_extension.review_business_markdown import render_business_markdown
+        rows = self.facts({'维护费':[10, 20, 30], '包年费':[12, 24, 36]})
+        window = {**self.window, 'periods':self.months[:3]}
+        window.pop('requiredMethod', None)
+        basis, outputs, proof = self.calculate(rows, [{'member':'包年费', 'weights':[1]*12}],
+                                              window=window, missing_month_weight='OBSERVED_MEAN')
+        plan = {**outputs[0], 'allocationEvidence':proof}
+        run = {'runRef':plan['pythonRunRef'], 'inputRecords':rows, 'allocation':basis}
+        def check():
+            evidence = allocation_review_evidence(plan, {'pythonRuns':[run]})
+            return evidence, {r['member']: r.get('historyWeightCheck') for r in evidence['annualTotals']}
+        evidence, by_member = check()
+        share = by_member['维护费']
+        self.assertEqual(share['matchedMonths'], 12)
+        self.assertEqual([Decimal(share[key]) for key in ('totalWeight','exampleWeight','exampleAmount')], [240,10,50])
+        self.assertEqual(Decimal(share['observedTotals'][self.months[0][:4]]), 60)
+        self.assertIsNone(by_member['包年费'])
+        document = render_business_markdown({'derived':[{**plan,'allocationEvidence':evidence}]}, {})
+        self.assertIn('历史权重逐月复算', document)
+        self.assertIn('缺月用该年已观察月均权重', document)
+        self.assertIn('全年权重合计', document)
+
+        column = basis['columns']['memberColumns']['维护费']
+        for i, change in ((0, 1), (1, -1)):
+            values = plan['rows'][i]['values']
+            values[column] = str(Decimal(values[column]) + change)
+        changed, members = check()
+        self.assertEqual(Decimal(next(r['difference'] for r in changed['annualTotals'] if r['member']=='维护费')), 0)
+        self.assertIsNone(members['维护费'])
+
+    def test_review_compares_the_twelve_delivered_values_to_the_original_annual_amount(self):
+        from analysis_extension.allocation_evidence import allocation_review_evidence
+        from analysis_extension.review_business_markdown import render_business_markdown
+        rows = self.facts({'服务费': [3] * 12})
+        basis, outputs, proof = self.calculate(rows, method='HISTORY_SHARE')
+        plan = {**outputs[0], 'allocationEvidence': proof}
+        artifact = {'pythonRuns': [{'runRef': plan['pythonRunRef'], 'inputRecords': rows}]}
+        different_quota = {**rows[0], 'value': '1200.01'}
+        self.assertNotIn('annualTotals', allocation_review_evidence(plan, {'facts': [different_quota]}))
+        proof_view = allocation_review_evidence(plan, artifact)
+        total, = proof_view['annualTotals']
+        self.assertEqual((total['member'], total['unit'], total['year']), ('服务费', '元', '2027'))
+        self.assertEqual([Decimal(total[key]) for key in ('quota', 'monthlyTotal', 'difference')], [1200, 1200, 0])
+        markdown = render_business_markdown({'derived': [{**plan, 'allocationEvidence': proof_view}]}, {})
+        self.assertIn('来源额度 | 十二个月合计 | 合计减额度', markdown)
+        self.assertIn('| 服务费 | 2027 | 元 |', markdown)
+
+        plan['rows'][0]['values']['m1'] = str(Decimal(plan['rows'][0]['values']['m1']) + Decimal('0.03'))
+        changed, = allocation_review_evidence(plan, artifact)['annualTotals']
+        self.assertEqual(Decimal(changed['difference']), Decimal('0.03'))
+        with self.assertRaisesRegex(AnalysisError, '合计等于来源年度额度'):
+            verify_allocation(basis, self.window, rows, [plan])
 
     def test_history_allocations_and_following_formula_have_independent_precision(self):
         for values, policy in (([100] * 11 + [101], None), ([100, 100, 101], 'OBSERVED_MEAN')):
@@ -792,23 +1338,26 @@ class AllocationHistoryTest(TestCase):
 
     def test_declaration_binds_the_current_instruction(self):
         question = '用费用表2025年全年逐月实际占比，把2027年年度预算额度分到12个月。'
-        expected = {**self.window, 'quotaYear': '2027'}
-        self.assertEqual(task_allocation_window(question, None, None, None), expected)
-        self.assertEqual(task_allocation_window(question, '2025年全年逐月实际', None, None, question[:-1]), expected)
+        intent = {'plans':[{'id':'strict','method':'HISTORY_SHARE','userQuote':'逐月实际占比'}]}
+        for period in (None, '2025年全年逐月实际'):
+            window = task_allocation_window(question, period, None, None, question[:-1], intent)
+            self.assertEqual((window['requiredMethod'],window['quotaYear'],window['periods']),
+                             ('HISTORY_SHARE','2027',self.months))
         guided = '参考2025年全年实际支出，结合业务安排把年度预算分到12个月，和上一版按历史占比的方案比较。'
-        self.assertNotIn('requiredMethod', task_allocation_window(guided, None, None, None))
+        self.assertNotIn('requiredMethod', task_allocation_window(guided, None, None, None, '历史占比'))
         with self.assertRaises(AnalysisError):
-            task_allocation_window(guided, None, None, None, '历史占比')
+            task_allocation_window(guided, None, None, None, '按当前的支出权重')
 
     def test_spending_profile_can_set_monthly_weights_or_inform_a_business_plan(self):
         quote = '按各项费用在2025年全年的实际支出节奏'
         question = f'编2027年月度预算，先查各分项年度额度，再{quote}，给我一版1—12月的建议数。'
-        self.assertEqual(task_allocation_window(question, None, None, None, quote),
-                         {**self.window, 'quotaYear': '2027', 'componentQuotas': True})
+        intent = {'plans':[{'id':'history','method':'HISTORY_SHARE','userQuote':quote}]}
+        window = task_allocation_window(question, None, None, None, quote, intent)
+        self.assertEqual((window['requiredMethod'],window['componentQuotas'],window['quotaYear']), ('HISTORY_SHARE',True,'2027'))
         guided = question.replace('再' + quote, '参考2025年全年的实际支出节奏，按今年合同约定的月份付款')
-        self.assertNotIn('requiredMethod', task_allocation_window(guided, None, None, None))
+        self.assertNotIn('requiredMethod', task_allocation_window(guided, None, None, None, '实际支出节奏'))
         with self.assertRaises(AnalysisError):
-            task_allocation_window(guided, None, None, None, '实际支出节奏')
+            task_allocation_window(guided, None, None, None, '完全按历史支出分配')
 
     def test_business_schedule_can_quote_historical_reference_without_requesting_historical_weights(self):
         reference = '其余项目根据实际支出来判断'
@@ -830,23 +1379,26 @@ class AllocationHistoryTest(TestCase):
     def test_current_history_source_can_precede_the_allocation_instruction(self):
         q = '把2027年年度额度分到12个月。取2025年全年实际支出，按各月占比分配。'
         for quote in (None, '取2025年全年实际支出，按各月占比分配'):
-            window = task_allocation_window(q, None, None, None, quote)
-            self.assertEqual(window, {**self.window, 'quotaYear': '2027'})
+            intent = {'plans':[{'id':'share','method':'HISTORY_SHARE','userQuote':'按各月占比分配'}]}
+            window = task_allocation_window(q, None, None, None, quote, intent)
+            self.assertEqual((window['requiredMethod'],window['quotaYear'],window['periods']), ('HISTORY_SHARE','2027',self.months))
             rows = self.facts({'电话费': [1]*11+[11]})
             with self.assertRaisesRegex(AnalysisError, '实际占比不符'):
-                self.calculate(rows, [{'member': '电话费', 'weights': [1]*12}], window=window)
+                self.calculate(rows, [{'member': '电话费', 'weights': [1]*12}], window=window, method='HISTORY_SHARE')
         for other in ('按各月合同金额占比分配', '不用按各月占比分配', '与上一版按各月占比的方案比较'):
             window = task_allocation_window(q.replace('按各月占比分配', other), None, None, None)
             self.assertNotIn('requiredMethod', window)
 
     def test_two_current_versions_require_two_proofs_for_the_same_quota(self):
         q = '把2027年年度额度分到12个月，给两版。第一版取2025年全年实际支出，按各月占比分配。第二版按月等额分摊。'
-        window = task_allocation_window(q, None, None, None)
+        intent = {'plans':[{'id':'share','method':'HISTORY_SHARE','userQuote':'按各月占比分配'},
+                           {'id':'equal','method':'GUIDED','userQuote':'按月等额分摊','equalMonths':True}]}
+        window = task_allocation_window(q, None, None, None, intent=intent)
         self.assertEqual(window['requiredMethods'], ['HISTORY_SHARE', 'GUIDED'])
-        self.assertTrue(window['guidedEqual'])
+        self.assertTrue(window['plans'][1]['equalMonths'])
         rows = self.facts({'电话费': [1]*11+[11]})
-        _, historical, share = self.calculate(rows, window=window, method='HISTORY_SHARE')
-        guided_basis, business, guided = self.calculate(rows, window=window, method='GUIDED')
+        _, historical, share = self.calculate(rows, window=window, method='HISTORY_SHARE', plan_id='share')
+        guided_basis, business, guided = self.calculate(rows, window=window, method='GUIDED', plan_id='equal')
         self.assertEqual(Decimal(historical[0]['rows'][-1]['values']['m1']), 600)
         self.assertEqual(Decimal(business[0]['rows'][-1]['values']['m1']), 100)
         with self.assertRaisesRegex(AnalysisError, '等额方式'):
@@ -857,7 +1409,7 @@ class AllocationHistoryTest(TestCase):
         for incomplete in ((share,), (guided,), (share, share), (share, {**guided, 'annualScopes': {'别的费用': 'other'}})):
             self.assertFalse(passes(*incomplete))
         rows = self.facts({'电话费': [0]*12})
-        _, _, empty = self.calculate(rows, window=window, method='HISTORY_SHARE')
+        _, _, empty = self.calculate(rows, window=window, method='HISTORY_SHARE', plan_id='share')
         self.assertEqual(empty['historyBasis'], {'电话费': 'ALL_ZERO'})
         self.assertFalse(passes(empty, empty))
         self.assertTrue(passes(empty, guided))

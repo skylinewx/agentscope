@@ -245,13 +245,15 @@ class ProgressStreamTests(IsolatedAsyncioTestCase):
         tracker = ReplyProgress()
         tracker.observe(ReplyStartEvent(session_id='session', reply_id='reply', name='agent'))
         self.assertEqual(tracker.observe(HintBlockEvent(reply_id='reply', block_id='other',
-            source='{"label":"System"}', hint='secret internal instructions 999')), [])
+            source='{"label":"System"}', hint='secret internal instructions 999.875')), [])
         update = tracker.observe(HintBlockEvent(reply_id='reply', block_id='background',
             source=json.dumps({'label': 'tool_output', 'backgroundToolCallId': 'actual',
                                'backgroundState': 'success', 'backgroundToolName': 'query'}),
             hint=json.dumps(table())))
         self.assertIn('123456789.1200', update[0].value['steps'][-1]['summary'])
-        self.assertNotIn('999', json.dumps(update[0].value))
+        snapshot = json.dumps(update[0].value)
+        self.assertNotIn('secret internal instructions', snapshot)
+        self.assertNotIn('999.875', snapshot)
 
     def test_resume_reuses_reply_snapshot_without_restarting_revision(self):
         previous = AssistantMsg('agent', [ToolCallBlock(id='one', name='query', input='{}')], id='reply',

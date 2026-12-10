@@ -250,8 +250,10 @@ class ClosingMaterialsTest(TestCase):
 
     def test_history_rule_for_remaining_members_survives_named_settlements(self):
         q = ('将2030年度额度拆到各月。专线从4月起由1条增到2条，'
-             '设备费改为半年结算，6月和12月各确认一半。其余项目结合2029年前11个月的实际支出判断。')
-        window = task_allocation_window(q, '2029年前11个月', None, None)
+             '设备费改为半年结算，6月和12月各确认一半。其余项目中的通讯费结合2029年前11个月的实际支出判断。')
+        intent = {'plans': [{'id':'guided','method':'GUIDED','userQuote':'结合2029年前11个月的实际支出判断'}],
+                  'historyMembers':['通讯费']}
+        window = task_allocation_window(q, '2029年前11个月', None, None, intent=intent)
         self.assertEqual(history_bound_members(window,{'a':'专线费','b':'设备费','c':'通讯费'}), ({'c'},set()))
 
     def test_direct_components_follow_only_the_selected_root(self):

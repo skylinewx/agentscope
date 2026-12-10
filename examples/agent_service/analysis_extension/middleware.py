@@ -124,6 +124,23 @@ class AnalysisMiddleware(MiddlewareBase):
                 raise AnalysisError('ALLOCATION_SOURCE_UNAVAILABLE', '分月编制所需的预算或实际取数尚未成功。', error)
             return self.service.store.get_capture(self.service.owner, refs[-1])
         self.service.allocation_reader = allocation_operands if preview_turn is not None else None
+        async def calendar_read(turn, requests):
+            from .allocation_calendar import calendar_origin
+            from .execution_policy import require
+            require(turn, 'sourceQueries', 'get_context')
+            available = await agent.toolkit._get_available_tools(agent.state.tool_context.activated_groups)
+            origins = [origin for registration in available.values()
+                       if (origin := leased_mcp_origin(registration.tool, self.capture.resource_ids))
+                       and origin['originalToolName'] == 'get_context'
+                       and getattr(self.service.sources.for_tool(registration.tool, origin), 'adapter_id', None) == 'budget-v2']
+            origin = calendar_origin(self.service, turn, origins)
+            refs, error = await prepare_source(turn, origin, 'get_context',
+                {'contractVersion': '2.0', 'action': 'resolvePeriods', 'periodRequests': requests})
+            if error or not refs:
+                raise AnalysisError('ALLOCATION_CALENDAR_UNAVAILABLE', '预算应用未能确认所选期间的业务月份。', error)
+            saved = self.service.store.get_capture(self.service.owner, refs[-1])
+            return refs[-1], self.service.sources.for_capture(saved).raw_receipt(saved['response'])
+        self.service.calendar_reader = calendar_read if preview_turn is not None else None
         async def repeat_read(turn, origin, arguments):
             if turn is not preview_turn or self.service.turn is not turn:
                 raise AnalysisError('TASK_TURN_CHANGED', '当前提问已经切换。')
@@ -437,7 +454,7 @@ class AnalysisMiddleware(MiddlewareBase):
                 return status
             if artifact.get('missingFollowupAmount'):
                 return {**status, 'status':'INCOMPLETE', 'issues':[issue('FOLLOWUP_SOURCE_MISMATCH',
-                    '已有回执属于上一口径。沿用已确认的机构、表样和科目，按本轮时期及情景重新取数。')]}
+                    '已有回执属于上一口径。请用本轮确认的指标、机构、时期和情景向应用重新取数。')]}
             from .forecast_delivery import closing_calendar, monthly_advice_requested, verify_closing_sources
             if closing_calendar(turn.state):
                 try:
@@ -1084,7 +1101,7 @@ class AnalysisMiddleware(MiddlewareBase):
             origin = leased_mcp_origin(tool, self.capture.resource_ids)
             if (origin and origin.get('originalToolName') == tool_name and source_identity(origin) == source_identity(capture)
                     and (readonly_capability(tool, origin, self.capture.sources)
-                         or tool_name == 'get_context' and arguments.get('action') in ('discover', 'open'))):
+                         or tool_name == 'get_context' and arguments.get('action') in ('discover', 'open', 'resolvePeriods'))):
                 candidates.append(tool)
         if len(candidates) != 1:
             raise AnalysisError('VERIFICATION_TOOL_UNAVAILABLE' if tool_name == 'validate_evidence' else 'PREPARATION_TOOL_UNAVAILABLE',
@@ -1123,7 +1140,9 @@ class AnalysisMiddleware(MiddlewareBase):
         async for event in capture_runtime.run(agent, {'tool_call': call}, execute):
             if isinstance(event, ToolResponse):
                 if not condition_read:
-                    turn.observe(call, event)
+                    # A calendar describes which periods exist. It supplies no business amounts.
+                    if tool_name != 'get_context' or arguments.get('action') != 'resolvePeriods':
+                        turn.observe(call, event)
                     turn.record_tool_result(call, event, sequence, (perf_counter() - started) * 1000)
                 refs = list(dict.fromkeys([*event.metadata.get('analysisCaptureRefs', []), event.metadata.get('analysisCaptureRef')]))
                 refs = [ref for ref in refs if ref]

@@ -34,6 +34,19 @@ def select_results(turn, selections):
             'boundary': '已登记答复依据；执行成功不代表业务核对通过。原始文件及探索记录保留，必要依赖由宿主追溯。'}
 
 
+def report_answer_outputs(artifact, selections):
+    """Use the document's frozen selection, or match turn selections to this analysis and producer."""
+    frozen = artifact.get('freeDocument', {})
+    if 'answerOutputRefs' in frozen:
+        return list(frozen['answerOutputRefs'])
+    if not selections:
+        return []
+    producers = {v['derivedId']: v['pythonRunRef'] for v in artifact.get('derivedValues', [])
+                 if v.get('pythonRunRef')}
+    return list(dict.fromkeys(ref for selection in selections for ref in selection.get('outputRefs', [])
+                              if ref in producers and producers[ref] == selection.get('pythonRunRef')))
+
+
 def bind_answer_outputs(service, run, names, *, analysis_ref=None):
     """在同一次计算中选定最终产物，避免为登记引用再增加一次模型往返。"""
     if names is None:

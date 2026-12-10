@@ -238,7 +238,7 @@ class TurnCompletion:
             self.state['toolPerformance'] = progress['tools']
 
     @receipt_read_scope()
-    def task(self, action="declare", mode=None, goal=None, reason=None, failedToolCallIds=None, delivery=None, evidenceCaptureRefs=None, intent=None, materials=None, context=None, resultRefs=None, search=None, offset=0, limit=6, groupingCaptureRefs=None, executionPolicy=None, objectives=None, queryTargets=None, toolName=None, historyPeriod=None, historyShareQuote=None):
+    def task(self, action="declare", mode=None, goal=None, reason=None, failedToolCallIds=None, delivery=None, evidenceCaptureRefs=None, intent=None, materials=None, context=None, resultRefs=None, search=None, offset=0, limit=6, groupingCaptureRefs=None, executionPolicy=None, objectives=None, queryTargets=None, toolName=None, historyPeriod=None, historyShareQuote=None, allocationIntent=None):
         if action == 'contexts':
             from .conversation_context import context_directory
             return context_directory(self.state, search, offset, limit)
@@ -254,30 +254,59 @@ class TurnCompletion:
             from .allocation_evidence import previous_allocation_window
             previous_window = previous_allocation_window(self.state)
             history_plans = []
+            reuse_members = False
+            selected = ()
             saved_comparison = None
             if historyPeriod is not None or mode in ('ANALYSIS', 'REPORT'):
                 from .allocation_evidence import (continues_allocation, declared_months, delivered_plan_comparison, history_plan_choices,
                                                   history_plan_reference, task_allocation_window)
                 if self.service:
                     saved_comparison = delivered_plan_comparison(self.service, question, context)
-                    history_plans = [history_plan_reference(ref, table, self.service.store.get_analysis(self.service.owner, ref)) for ref, table in
-                                     history_plan_choices(self.service, question)]
+                    adjusted = bool((allocationIntent or {}).get('compareQuotaChanges'))
+                    selection = context if isinstance(context, dict) else self.state.get('followupContext') or {}
+                    selected = selection.get('contextRefs', self.state.get('selectedContextRefs', ()))
+                    reuse_members = ((allocationIntent or {}).get('scope') == 'SELECTED_MEMBERS'
+                                    and selection.get('mode') != 'NEW'
+                                    and (selected or selection.get('mode') == 'CONTINUE' or continues_allocation(question)))
+                    choices = history_plan_choices(self.service, question, quota_changes=adjusted, selected_contexts=selected,
+                                                   selected_scope=bool(reuse_members))
+                    history_plans = [history_plan_reference(ref, table, self.service.store.get_analysis(self.service.owner, ref))
+                                     for ref, table in choices]
                 inherited = None
                 if saved_comparison:
                     self.state['allocationBaselines'] = [saved_comparison['baseline']]
                     quote = saved_comparison['historyPeriod']
-                    window = dict(declared_months(quote, quote), deliveredOutputRef=saved_comparison['outputRef'])
+                    window = dict(saved_comparison.get('historyWindow') or declared_months(quote, quote), deliveredOutputRef=saved_comparison['outputRef'])
                 else:
                     if history_plans and continues_allocation(question):
                         self.state['allocationBaselines'] = [item['baseline'] for item in history_plans]
-                        periods = {item['historyPeriod'] for item in history_plans}
-                        if len(periods) == 1:
-                            quote = periods.pop()
-                            inherited = declared_months(quote, quote)
-                    window = task_allocation_window(question, historyPeriod, self.state.get('allocationHistory'), inherited, historyShareQuote)
-                    if window and previous_window and previous_window['periods'] != window['periods']:
-                        window = {**window, 'comparisonHistoryPeriod': previous_window['quote']}
-                    if window and len(history_plans) == 1 and continues_allocation(question):
+                        windows = [item.get('historyWindow') or declared_months(item['historyPeriod'], item['historyPeriod']) for item in history_plans]
+                        if all(w == windows[0] for w in windows):
+                            inherited = windows[0]
+                    allocation_context = intent or self.state.get('queryIntent') or {}
+                    metric = allocation_context.get('metric')
+                    scope_labels = [allocation_context.get(field) for field in ('form', 'population', 'task', 'scenario', 'period')]
+                    prior_members = ()
+                    if (len(history_plans) == 1 and reuse_members and history_plans[0].get('guidedPlan')):
+                        prior_members = history_plans[0]['members'].values()
+                    window = task_allocation_window(question, historyPeriod, self.state.get('allocationHistory'), inherited,
+                                                    historyShareQuote, allocationIntent, metric, prior_members, scope_labels,
+                                                    self.state.get('allocationCalendar'))
+                    if (window and 'requestedPlaces' not in window and reuse_members
+                            and selected and len(history_plans) == 1):
+                        prior_plan = history_plans[0]
+                        prior_quota = prior_plan.get('guidedPlan') or {}
+                        prior_places = (prior_plan.get('historyWindow') or {}).get('requestedPlaces')
+                        if (prior_places is not None and window.get('quotaYear')
+                                and str(prior_quota.get('annualPeriod', ''))[:4] == window['quotaYear']
+                                and prior_quota.get('annualScenario') == window.get('annualScenario', 'BUDGET')):
+                            window['requestedPlaces'] = prior_places
+                    if window and previous_window:
+                        from .allocation_evidence import same_reference_window
+                        if not same_reference_window(previous_window, window):
+                            window = {**window, 'comparisonHistoryPeriod': previous_window['quote'], 'comparisonHistoryWindow': previous_window}
+                    if (window and len(history_plans) == 1 and not (allocationIntent or {}).get('scope')
+                            and (context or {}).get('mode') != 'NEW' and continues_allocation(question)):
                         names = list((history_plans[0].get('members') or {}).values())
                         if names and not window.get('requestedMembers'):
                             window = {**window, 'requestedMembers': names}
@@ -311,6 +340,10 @@ class TurnCompletion:
             install(self.state, executionPolicy)
             from .followup_scope import declare_context, review_context, query_anchors
             from .conversation_context import select_context, selected_contexts
+            if ((allocationIntent or {}).get('scope') == 'FORM_COMPONENTS' and context is None
+                    and not self.state.get('selectedContextRefs') and not self.state.get('adoptedInputs')):
+                # Retain any named business scope in the intent, release the prior result's row filter.
+                context = {'mode': 'NEW', 'userQuote': question}
             followup_context = declare_context(self.state, context)
             from .grouping_policy import validate_grouping_selection
             validate_grouping_selection(self, groupingCaptureRefs)
@@ -356,9 +389,15 @@ class TurnCompletion:
                 'objectives': deepcopy(proposed),
                 **({'allocationBasis': {'historyPeriod': self.state['allocationHistory']['quote'],
                                        'historyMonthCount': len(self.state['allocationHistory']['periods']),
+                                       **({k:self.state['allocationHistory'][k] for k in ('referencePeriods',) if k in self.state['allocationHistory']}),
+                                       **({'quotaMembers':self.state['allocationHistory']['requestedMembers']}
+                                          if self.state['allocationHistory'].get('requestedMembers') else {}),
+                                       **({'componentRoot':self.state['allocationHistory']['componentRoot']}
+                                          if self.state['allocationHistory'].get('componentRoot') else {}),
+                                       **({'plans': self.state['allocationHistory']['plans']} if self.state['allocationHistory'].get('plans') else {}),
                                        **({'requiredMethod': 'HISTORY_SHARE'} if self.state['allocationHistory'].get('requiredMethod') else {}),
                                        **({'requiredMethods': self.state['allocationHistory']['requiredMethods'],
-                                           'next': '在同一分析上分别运行 HISTORY_SHARE 和 GUIDED。第二次沿用第一次返回的 analysisRef，复用相同的年度额度与费用分项，报告展示两份已核验的逐月数。'}
+                                           'next': '在同一分析上按已声明的方案分别编制。比较调额使用各版自身额度，比较拆法使用同一额度。交付各版已核验的月表。'}
                                           if self.state['allocationHistory'].get('requiredMethods') else {}),
                                        **({'deliveredComparison': saved_comparison,
                                            'next': '在给出的 analysisRef 上修订报告。从该月表的 allocationEvidence.comparison 读取两版逐月合计和各分项差额。'}
@@ -369,7 +408,7 @@ class TurnCompletion:
                                            'next': '按原问的历史期间读取各分项的月度实际，与同一年度额度一起重建历史版，用其结果对照当前规则版。'}}
                                           if not history_plans and previous_window else {}),
                                        'verification': ('保留两版已经核验的逐月原值，并按当前版减对照版逐项核对差额。' if saved_comparison else
-                                                        '用已核对的年度额度和历史实际编制月表。指定按历史占比时逐项验算，有成功回执证明历史全零或为空的分项可给 AI 建议并说明依据。独立的结算安排用 GUIDED。')}}
+                                                        '按已核对的年度额度及各版依据编制月表。指定按历史占比时逐项验算，有成功回执证明历史全零或为空的分项可给 AI 建议并说明依据。独立的结算安排用 GUIDED。')}}
                    if self.state.get('allocationHistory') else {}),
                 'executionPolicy': deepcopy(self.state.get('executionPolicy', {})),
                 'intent': self.state.get('queryIntent', {}),
@@ -476,6 +515,9 @@ class TurnCompletion:
         from .grouping_policy import remember_grouping
         from .budget_preparation import remember_capability
         capture = self.service.store.get_capture(self.service.owner, capture_ref)
+        if (capture.get('originalToolName') == 'get_context' and isinstance(capture.get('request'), dict)
+                and capture['request'].get('action') == 'resolvePeriods'):
+            return False
         refs = self.state.setdefault('queryCaptureRefs', [])
         if capture_ref not in refs:
             refs.append(capture_ref)
@@ -492,6 +534,7 @@ class TurnCompletion:
         remember_capability(self, capture)
         from .dimension_scopes import remember
         remember(self, capture)
+        return True
 
     def recover_background_evidence(self):
         """存储暂时不可用后重读已保存回执，不重新执行业务查询。"""
@@ -517,8 +560,7 @@ class TurnCompletion:
         for page_ref in response.metadata.get('analysisCaptureRefs', []):
             if isinstance(page_ref, str):
                 self._add_query_capture(page_ref)
-        if isinstance(capture_ref, str):
-            self._add_query_capture(capture_ref)
+        if isinstance(capture_ref, str) and self._add_query_capture(capture_ref):
             performance = response.metadata.get('queryPerformance')
             if performance is not None:
                 from .execution_policy import record
@@ -881,6 +923,7 @@ def review_payload(turn, artifact, answer):
     from .review_business_projection import report_source_tables
     from .review_materials import failure_summary
     from .aggregation_explanation import annotate
+    from .query_result_evidence import report_answer_outputs
     from .forecast_delivery import verify_closing_sources
     verify_closing_sources(turn.state, artifact)
     parser = _VisibleText()
@@ -901,7 +944,7 @@ def review_payload(turn, artifact, answer):
         item = {k: value[k] for k in ("derivedId", "operator", "inputRefs", "sourceFactIds", "value", "unit", "executionStatus", "sourceConsistency", "checkScope", "diagnostics", "expression", "orderedFactIds", "counts", "statistics", "denominator", "boundary", "meaning", "top", "pythonRunRef", "outputKind", "columns", "rows", "data", "text", "filename") if k in value}
         if value.get('allocationEvidence'):
             from .allocation_evidence import allocation_review_evidence
-            item['allocationEvidence'] = allocation_review_evidence(value)
+            item['allocationEvidence'] = allocation_review_evidence(value, artifact)
         if "formulaTrace" in value:
             from .review_revision import formula_review_trace
             item["formulaTrace"] = formula_review_trace(value["formulaTrace"])
@@ -946,6 +989,7 @@ def review_payload(turn, artifact, answer):
                                  for r in turn.state.get("reviews", [])[-3:]],
                "facts": facts, "supportingEvidence": supporting_evidence,
                "derived": derived, "completion": completion_summary(artifact),
+               "answerOutputRefs": report_answer_outputs(artifact, turn.state.get('queryResultRefs')),
                **document_text,
                "documentBindings": {key: artifact.get('freeDocument', {}).get(key) for key in
                                     ('title', 'bindings', 'datasetBindings')},
@@ -1632,7 +1676,8 @@ def prepare_review_parts(turn, material):
     with use_budget(turn.service.review_budget):
         if key:
             calculation_parts = [] if proof else analysis_review_payloads(calculation_material(computations, key))
-            focused = business_material(focused, proof, key)
+            report_evidence = computations if focused is material else project_analysis_review(focused)
+            focused = business_material(report_evidence, proof, key)
             payloads = calculation_parts + analysis_review_payloads(focused)
         else:
             payloads = analysis_review_payloads(focused)

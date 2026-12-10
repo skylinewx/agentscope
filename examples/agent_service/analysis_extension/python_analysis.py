@@ -392,10 +392,25 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
             window = {**window, 'emptyHistoryReads': empty}
     if window and (monthlyPlan is not None or allocation is not None):
         from .allocation_evidence import requested_allocation_places
-        window = {**window, 'requestedPlaces': requested_allocation_places(state.get('request', ''))}
+        # A selected plan can already carry an explicit precision from the user's earlier turn.
+        # Without a confirmed precision, the quota's preparation metadata supplies the default.
+        if window.get('requestedPlaces') is None:
+            window = {**window, 'requestedPlaces': requested_allocation_places(state.get('request', ''))}
     if not window and (monthlyPlan is not None or allocation is not None):
         raise AnalysisError('ALLOCATION_PERIOD', '先在本轮 AnalysisTask 声明用户给定的历史期间 historyPeriod，再核对月度计划。')
-    from .monthly_plan import bind_plan_coordinates
+    from .monthly_plan import annual_period, bind_plan_coordinates
+    if window is not None and (monthlyPlan is not None or allocation is not None):
+        from .allocation_calendar import annual_request, confirm_legacy_window, read_calendar
+        if 'calendarReceipts' not in window:
+            window = await confirm_legacy_window(service, service.turn, window, state.get('allocationCalendar'))
+        plan = monthlyPlan or allocation
+        selected_refs = set(plan.get('annualRefs') or ())
+        annual_codes = {r['dimensions']['DATATIME'] for r in inputs if r.get('ref') in selected_refs and (r.get('dimensions') or {}).get('DATATIME')}
+        if code_period := annual_period(plan.get('annualPeriod'), inputs):
+            annual_codes.add(code_period)
+        requests = [annual_request(p[:4]) for p in sorted(annual_codes) if p[4:5] == 'N']
+        calendar = await read_calendar(service, service.turn, requests, window['calendarReceipts'])
+        window = {**window, 'calendarReceipts': calendar}
     if monthlyPlan is not None:
         from .monthly_plan import compile_plan
         spec = bind_plan_coordinates(monthlyPlan, inputs, base)
@@ -416,7 +431,7 @@ async def analyze(service, code=None, purpose=None, requestKey=None, analysisRef
                 from .query_contract import model_arguments
                 recovered = await revision_quota_inputs(service, spec, window)
                 if recovered:
-                    raise AnalysisError('ALLOCATION_INPUTS_AVAILABLE', '上一版已核实各分项的年度额度。请采用这些额度和本轮读取的历史实际，再按选定规则编制。',
+                    raise AnalysisError('ALLOCATION_INPUTS_AVAILABLE', '上一版已核实各分项的年度额度。请采用这些额度和本轮读取的历史金额，再按选定规则编制。',
                                         {**recovered, 'requiresSourceQuery': False, 'nextTool': 'AnalysisTask',
                                          'declare': {'mode':'ANALYSIS','goal':state.get('goal') or state['request'],
                                                      'subjectSources':recovered['subjectSources']}}) from error

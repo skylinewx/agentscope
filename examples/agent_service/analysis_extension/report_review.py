@@ -252,21 +252,21 @@ async def _review_frozen_report(service, analysis_ref, action):
     config_changed = (previous_semantics != service.review_budget.semantic_identity()
                       or record.get('reviewPolicy') != digest(REVIEW_PROMPT))
     from .allocation_evidence import allocation_review_evidence
-    comparisons = {v['derivedId']: allocation_review_evidence(v) for v in review_view.get('derivedValues', [])
-                   if (v.get('allocationEvidence') or {}).get('comparison')}
+    plans = {v['derivedId']: allocation_review_evidence(v, review_view) for v in review_view.get('derivedValues', [])
+             if v.get('allocationEvidence')}
     computation = next((part.get('computationKey') for part in record['parts'] if part.get('computationKey')), None)
     material = None
-    comparison_changed = False
-    if computation and (config_changed or comparisons):
+    evidence_changed = False
+    if computation and (config_changed or plans):
         from .review_encoding import unpack_review_records
         original = service.store.get_review_material(service.owner, 'review_source_' + computation)
         material = unpack_review_records(json.loads(original['payload']))
         for item in material.get('derived') or []:
-            evidence = comparisons.get(item.get('derivedId'))
+            evidence = plans.get(item.get('derivedId'))
             if evidence and item.get('allocationEvidence') != evidence:
                 item['allocationEvidence'] = evidence
-                comparison_changed = True
-    if config_changed or comparison_changed:
+                evidence_changed = True
+    if config_changed or evidence_changed:
         history = deepcopy(record.get('priorPolicyReviews', []))
         history.append({key: deepcopy(record.get(key)) for key in
                         ('reviewConfig', 'reviewPolicy', 'status', 'parts', 'calculationReview', 'updatedAt')})
@@ -285,8 +285,8 @@ async def _review_frozen_report(service, analysis_ref, action):
                 final_material = review_material(frozen['payload'])
                 restore_review_document(final_material, artifact)
                 for item in final_material.get('derived') or []:
-                    if item.get('derivedId') in comparisons:
-                        item['allocationEvidence'] = comparisons[item['derivedId']]
+                    if item.get('derivedId') in plans:
+                        item['allocationEvidence'] = plans[item['derivedId']]
                 final_material.update(computationKey=new_key,
                                       calculationReview={'status': 'PENDING', 'materialKey': new_key})
                 payloads.append(make_review_request(final_material))

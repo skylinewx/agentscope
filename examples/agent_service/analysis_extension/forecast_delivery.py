@@ -169,6 +169,68 @@ def _source_metric(row, caption):
     return members.pop() if len(members) == 1 else caption
 
 
+def _calendar_months(period):
+    """Inclusive first and last month of a declared interval in one calendar year."""
+    from .budget_period_selection import bounds, type_code
+
+    def edge(point, *, last):
+        year, number = point.get('year'), point.get('period', 1)
+        if (type(year) is not int or not 1000 <= year <= 9999 or type(number) is not int or
+                ('period' not in point and point.get('type') != 'YEAR')):
+            return None
+        unit = type_code(point.get('type'))
+        if unit == 'H' and number in (1, 2):
+            return year, (number - 1) * 6 + (6 if last else 1)
+        span = bounds(f'{year}{unit}{number:04}')
+        if span:
+            return year, (span[1] if last else span[0] + 1) - year * 12
+
+    kind = period.get('kind')
+    start, end = period.get('start') or {}, period.get('end') or {}
+    if kind not in ('PERIOD', 'RANGE', 'YEAR_TO_DATE') or (kind == 'PERIOD' and end and end != start):
+        return None
+    finish = edge(start if kind == 'PERIOD' else end, last=True)
+    if not finish:
+        return None
+    begin = (finish[0], 1) if kind == 'YEAR_TO_DATE' else edge(start, last=False)
+    if begin and begin[0] == finish[0] and begin[1] <= finish[1]:
+        return begin[0], begin[1], finish[1]
+
+
+def declared_closing_calendar(plan, question):
+    if (plan.get('calculation') != 'REMAINING_FORECAST' or
+            not plan.get('calculationQuote') or plan['calculationQuote'] not in question):
+        return None
+    from .scope_changes import scenario_name
+    annual, closed, residuals = [], [], []
+    items = plan.get('items', [])
+    if not items or len({tuple(i.get('terms', ())) for i in items}) != 1:
+        return None
+    for item in items:
+        p = item.get('periodRequest') or {}
+        start = p.get('start') or {}
+        scene = scenario_name(item.get('scenario') or '')
+        if scene == '预计' and p.get('kind') == 'PERIOD' and start.get('type') == 'YEAR':
+            annual.append(start.get('year'))
+        elif scene == '实际':
+            span = _calendar_months(p)
+            if not span or span[1] != 1:
+                return None
+            closed.append((span[0], span[2]))
+        elif scene == '预计':
+            residuals.append(p)
+        else:
+            return None
+    if len(annual) != 1 or len(closed) != 1:
+        return None
+    year, cutoff = closed[0]
+    if type(year) is not int or year != annual[0] or type(cutoff) is not int or not 1 <= cutoff < 12:
+        return None
+    if any(_calendar_months(p) != (year, cutoff + 1, 12) for p in residuals):
+        return None
+    return year, cutoff
+
+
 def closing_calendar(state):
     """Identify the independent annual and monthly operands for an explicit closing calculation."""
     from .budget_period_selection import annual_caption_year
@@ -177,8 +239,11 @@ def closing_calendar(state):
     declared = state.get('comparisonPlan') or {}
     quote = declared.get('calculationQuote')
     if (state.get('executionPolicy', {}).get('computations') is False
-            or not re.search(r'全年\s*(?:的\s*)?预计', question)
             or explicit_scene(question, '实际累计') or _filed_only(question)):
+        return None
+    if declared.get('calculation'):
+        return declared_closing_calendar(declared, question)
+    if not re.search(r'全年\s*(?:的\s*)?预计', question):
         return None
     if not closing_request(question, calculation_quote=quote):
         # A request for the outstanding total can express the operation without a verb.
@@ -203,7 +268,7 @@ def verify_closing_sources(state, artifact):
     if not calendar:
         context = _followup_context(state, locating=True)
         if context and context[0].get('kind') == 'PENDING':
-            calendar = closing_calendar({'request':context[0]['request']})
+            calendar = closing_calendar(context[0])
             projection = state.get('forecastFollowup') or {}
     if not calendar or artifact.get('partialReason'):
         return
@@ -288,8 +353,7 @@ async def recover_closing_inputs(turn, artifact, *, prior_context=None):
     from .adapters.budget_v2 import receipt_from_capture
     from .condition_context import SYSTEM_DIMENSIONS
     state = turn.state
-    basis = ({'request': prior_context['request'], 'executionPolicy': state.get('executionPolicy', {})}
-             if prior_context else state)
+    basis = ({**prior_context, 'executionPolicy': state.get('executionPolicy', {})} if prior_context else state)
     scope = prior_context.get('intent', {}) if prior_context else state.get('queryIntent') or {}
     calendar = closing_calendar(basis)
     metric = scope.get('metric')
@@ -427,7 +491,8 @@ async def _projection(turn, sources, *, metric=None, requested_months=None, prev
         if requested_months is None:
             question = state.get('request', '')
             quote = (state.get('comparisonPlan') or {}).get('calculationQuote')
-            if _closing_months(question, outstanding, calculation_quote=quote) != outstanding:
+            if (declared_closing_calendar(state.get('comparisonPlan') or {}, question) != (int(year), cutoff)
+                    and _closing_months(question, outstanding, calculation_quote=quote) != outstanding):
                 return
         first = {'type':'MONTH', 'year':int(year), 'period':cutoff+1}
         period = ({'kind':'PERIOD','start':first} if cutoff == 11 else
@@ -603,7 +668,7 @@ def _followup_context(state, material=None, *, locating=False):
         if (record['contextRef'] not in state.get('selectedContextRefs', ())
                 or state.get('followupContext', {}).get('mode') != 'CONTINUE'):
             return
-        pending_calendar = closing_calendar({'request': record.get('request', '')})
+        pending_calendar = closing_calendar(record)
         if not pending_calendar:
             return
     elif record.get('kind') != 'DELIVERED':

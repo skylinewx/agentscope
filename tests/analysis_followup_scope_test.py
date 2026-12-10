@@ -350,11 +350,16 @@ class FollowupScopeTest(PresentationCase):
                  'selectedFactIds': source['factIds'], 'memberTuples': [{'MD_ORG': first['dimensions']['MD_ORG']}]}
         grouped = {'data': {'sourceBasis': proof}}
         query = {'batchDimensions': [{'dimCode': 'MD_ORG', 'values': [first['dimensions']['MD_ORG']]}]}
-        def within():
+        def within(entire=False):
             with patch('analysis_extension.adapters.budget_v2.receipt_from_capture',
                        side_effect=lambda cap: receipt if cap is original else grouped):
-                return _grouped_selected_members(original, selection, table, {0}, {}, query)
+                return _grouped_selected_members(original, selection, table, {0}, {}, query, entire_selection=entire)
         self.assertTrue(within())
+        self.assertFalse(within(entire=True))  # The second member is missing.
+        second_org = second['dimensions']['MD_ORG']
+        second['dimensions']['MD_ORG'] = first['dimensions']['MD_ORG']
+        self.assertTrue(within(entire=True))  # A second fact for the same member.
+        second['dimensions']['MD_ORG'] = second_org
         query['batchDimensions'][0]['values'].append(second['dimensions']['MD_ORG'])
         self.assertFalse(within())
         query['batchDimensions'][0]['values'].pop()

@@ -163,7 +163,7 @@ def _check_magnitude_bindings(source, payload, path):
     reader = ReviewedParagraphs()
     reader.feed(source)
     reader.close()
-    magnitude = re.compile(r'(?:比|较)[^。！？；，,\n{}]{1,32}?[多少](?:支出|支付|投入|花费|花|收|付|用)(?:了)?\s*' + SLOT.pattern)
+    magnitude = re.compile(r'(?:比|较)[^。！？；，,\n{}]{1,32}?[多少](?:支出|支付|投入|花费|花|收|付|用)?(?:了)?\s*' + SLOT.pattern)
     for paragraph in reader.paragraphs:
         for match in magnitude.finditer(paragraph):
             key = match[1]
@@ -202,13 +202,13 @@ def compile_document(artifact, document, *, service=None):
         from .allocation_history_display import report_historical_actuals, missing_history_tables
         history_grids = report_historical_actuals(service, review_view, baselines)
         if history_grids and isinstance(source, str):
-            history_blocks = missing_history_tables(history_grids, source, turn.state.get('request', ''))
+            history_blocks = missing_history_tables(history_grids, source, turn.state.get('request', ''), bindings)
     notes = list(dict.fromkeys(note for value in review_view.get('derivedValues', [])
                                for note in estimate_notes(value.get('allocationEvidence') or {})))
     for value in review_view.get('derivedValues', ()):
         comparison = (value.get('allocationEvidence') or {}).get('comparison') or {}
         if comparison.get('baselineOrigin') == 'RECONSTRUCTED':
-            note = f"本次按{comparison['historyPeriod']}的实际支出和同一套年度额度重建了历史版月表，两版差额以这张月表为基准。"
+            note = f"本次按{comparison['historyPeriod']}的来源数据和同一套年度额度重建了历史版月表，两版差额以这张月表为基准。"
             if note not in notes:
                 notes.append(note)
     if 'markdown' in document:

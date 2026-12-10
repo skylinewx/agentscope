@@ -60,7 +60,12 @@ def validate_analysis(service, artifact, *, repairing=False):
         if not _current_report(turn.state, ref):
             if turn.state.get('mode') == 'DIRECT':
                 raise _direct_query_error(turn.state)
-            raise AnalysisError('STALE_INPUT_SET', '当前采用的输入与报告完整来源不同。请使用本轮来源继续分析。')
+            from .models import digest
+            request_key = 'adopted-' + digest([turn.state.get('turnKey'), turn.state.get('inputSetVersion'), turn.state.get('goal')])
+            raise AnalysisError('STALE_INPUT_SET', '当前选区与报告完整来源不同。使用本轮已采用的来源构建分析即可。',
+                {'useCurrentInputs': {'tool': 'AnalysisBuild', 'arguments': {
+                    'operations': [], 'requestKey': request_key}},
+                 'requiresSourceQuery': False})
         raise AnalysisError('STALE_INPUT_SET', '当前采用的输入与报告完整来源不同。处理这份报告可按下面的参数恢复其完整来源。',
             {'analysisRef': ref, 'restoreOriginalReportInputs': {
                 'tool': 'AnalysisTask', 'arguments': {'action': 'declare',

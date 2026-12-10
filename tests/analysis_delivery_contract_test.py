@@ -21,6 +21,10 @@ class TargetCompletionTests(TestCase):
         pending = completion_summary(artifact)
         self.assertEqual(pending['state'], 'INCOMPLETE')
         self.assertEqual(pending['items'][0]['missingTargetRefs'], ['second'])
+        artifact['workRefs'] = [{'taskId': 'formulas', 'refs': ['derived_first', 'derived_first']}]
+        repeated = completion_summary(artifact)['items'][0]
+        self.assertEqual(repeated['missingTargetRefs'], ['second'])
+        self.assertEqual(len(repeated['items']), 1)
         artifact['derivedValues'].append({**artifact['derivedValues'][0], 'derivedId': 'derived_second', 'inputRefs': ['second']})
         artifact['workRefs'] = [{'taskId': 'formulas', 'refs': ['derived_first', 'derived_second']}]
         self.assertEqual(completion_summary(artifact)['state'], 'READY')

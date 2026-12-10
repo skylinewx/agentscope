@@ -40,7 +40,7 @@ def check_query(turn, origin, request):
     name = origin.get('originalToolName')
     if name == 'execute_budget_query' and (request.get('basis') or {}).get('kind') == 'FACTS' and request.get('purpose') == 'QUERY':
         return  # An immutable fact view never dispatches a budget query.
-    if name in ('execute_budget_query', 'discover_query_targets') or (
+    if (name == 'get_context' and request.get('action') == 'resolvePeriods') or name in ('execute_budget_query', 'discover_query_targets') or (
             name == 'execute_semantic_plan' and any(step.get('operation') in
                 ('FORM_VIEW_QUERY', 'CELL_VALUE_QUERY', 'BATCH_DATA_QUERY')
                 for step in request.get('plan', {}).get('steps', []))):

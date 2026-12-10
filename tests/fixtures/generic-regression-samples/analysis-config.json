@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "sources": [
+    {
+      "resourceId": "43ae209b0d1e4f6fb88c94c225b7e119",
+      "toolName": "read_samples",
+      "adapter": "json-records",
+      "options": {
+        "rowsPointer": "/records",
+        "idField": "id",
+        "labelField": "label",
+        "memberDimension": "recordId",
+        "periodField": "period",
+        "completePointer": "/complete",
+        "contextPointer": "/context",
+        "values": {
+          "参考值": "reference",
+          "观测值": "observed"
+        }
+      }
+    }
+  ]
+}

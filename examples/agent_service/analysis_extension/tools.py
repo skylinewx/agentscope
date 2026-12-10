@@ -275,7 +275,7 @@ class QueryResultRead(_AnalysisTool):
 WORK_ITEM = obj({'taskId': TEXT, 'title': TEXT, 'kind': {'enum': ['VALUES', 'COMPUTATION', 'RELATION']},
                  'refs': array(SCALAR_REFERENCE, 1000),
                  'operator': {**OPERATION['properties']['operator'], 'description': 'COMPUTATION 所需的真实运算；可由最终结果的已完成 inputRefs 依赖链证明。FORMULA_CHECK/RECONCILE 须直接引用各目标的检查结果，可同时附带已完成的差额等计算；附属计算不替代目标核对。'},
-                 'targetRefs': {**array(TEXT, 1000, 1), 'description': 'COMPUTATION 须处理的目标 factId，配合 operator。批量公式分析列出全部目标事实，每个目标须有自己的 FORMULA_CHECK，不能用另一个公式的操作数充数。'}}, ['taskId', 'title', 'kind', 'refs'])
+                 'targetRefs': {**array(TEXT, 1000, 1), 'description': '配合 operator 核对计算覆盖的来源 factId。编制建议时，表内已查空的格子可在 VALUES 中列示；计算依据引用额度、历史等实际使用的来源，建议金额通过派生结果展示。批量公式分析列出全部目标事实，每个目标须有自己的 FORMULA_CHECK。'}}, ['taskId', 'title', 'kind', 'refs'])
 WORK_REFS = array(obj({'taskId': TEXT, 'refs': array(SCALAR_REFERENCE, 1000),
                       'operator': {'type': 'string', 'description': '可显式修正普通计算工作项的方法为已有结果的算子；不改变目标范围，不得替换 FORMULA_CHECK/RECONCILE/SUM/LINEAR/CONVERT 的来源核对和业务规则要求。'}}, ['taskId', 'refs']), 100)
 OPERATION['properties']['inputRefs']['description'] = '非空的实际 factId/derivedId，或同一计划中已经定义的前序运算 id。按 select 筛选时省略 inputRefs，不能传 []。宿主解析并保存真实引用，不需要手工拼前缀。'
@@ -408,16 +408,19 @@ class AnalysisPython(_AnalysisTool):
     input_schema = obj({
         'allocation': {**obj({
             'annualRefs': {**array(TEXT, 1000, 1), 'uniqueItems': True},
-            'historyScenario': {**TEXT, 'description': '本次历史来源中情景的编码或唯一名称；同名时选用编码。'},
+            'historyScenario': {**TEXT, 'description': '单一历史情景的编码或唯一名称。已登记 referencePeriods 时沿用每段情景。'},
             'memberDimension': {**TEXT, 'description': '分项额度来源中的维度编码或唯一的维度名称。'},
             'output': TEXT, 'columns': {'oneOf': [obj({k: TEXT for k in ('member', 'period', 'amount')}, ['member','period','amount']),
                     obj({'period': TEXT, 'memberColumns': {'type': 'object', 'additionalProperties': TEXT}}, ['period','memberColumns'])]},
                 'baseline': obj({'analysisRef': TEXT, 'outputRef': TEXT}, ['analysisRef','outputRef']),
-            'missingMonthWeight': {'enum': ['OBSERVED_MEAN'], 'description': '历史只覆盖部分月份时，可用已观察月均权重分配窗口外的月份。'},
+            'planId': {**TEXT, 'description': '对应本轮 allocationIntent.plans 的方案标识。'},
+            'historyCombination': {'enum': ['POOLED', 'YEAR_SHARES'], 'description': 'POOLED 汇合各年的同月金额；YEAR_SHARES 先按各年总额算月占比再合成。'},
+            'yearWeights': {'type':'object','additionalProperties':{'type':'number','minimum':0},'description':'显式指定各历史年度权重，键为四位年份。'},
+            'missingMonthWeight': {'enum': ['OBSERVED_MEAN', 'ZERO'], 'description': '历史只覆盖部分月份时，可用已观察月均权重分配窗口外的月份。'},
             'places': {'type':'integer','minimum':0,'maximum':16,'description':'本次月表编制的小数位数。用户明确指定精度时填写；省略时采用有效的来源编制精度，人民币元通常保留两位。查询原值独立于编制精度。'},
             'method': {'enum':['GUIDED','HISTORY_SHARE']}, 'rules': array(obj({'member': TEXT,
                 'equalUnitPrice': {'type':'boolean'}, 'weights': {'type':'array','minItems':12,'maxItems':12,'items':{'type':'number','minimum':0}}},
-                ['member','weights']), 100)}, ['annualRefs','historyScenario','memberDimension','output','columns']),
+                ['member','weights']), 100)}, ['annualRefs','memberDimension','output','columns']),
             'description':'生成已声明的历史月度计划时填写。annualRefs 取各分项年度额度，columns 对应输出表的成员编码、数据时期和金额。GUIDED 自行判断；明确按占比分配选 HISTORY_SHARE；固定结算比例或数量用十二个月份数，等单价填 equalUnitPrice。宽表用 memberColumns 映射各分项到列。比较此前方案时用 baseline 选择经过核验的原产物。'},
         'inputSetRef': {**TEXT, 'description': '宿主返回的完整冻结输入集合；不手填 factRef 列表或猜引用。'},
         'dimensionFilter': {'type': 'object', 'additionalProperties': {'type': 'string'},
@@ -440,11 +443,12 @@ class AnalysisPython(_AnalysisTool):
     input_schema['properties']['monthlyPlan'] = {**obj({
         'annualPeriod': TEXT, 'annualScenario': TEXT, 'members': {**array(TEXT, 95, 1), 'uniqueItems': True},
         **{key: field for key, field in allocation_fields.items()
-           if key in ('memberDimension', 'historyScenario', 'method', 'places', 'rules', 'baseline')},
-        'historyPeriod': {**TEXT, 'description': '同时采用两套历史月份时，选择本次计算依据的历史期间，沿用本轮或所引用方案的原文。'},
-        'missingMonthWeight': {'enum': ['OBSERVED_MEAN']}},
-        ['annualPeriod', 'annualScenario', 'memberDimension', 'members', 'historyScenario', 'method']),
-        'description': 'HISTORY_SHARE 按用户指定的历史实际占比逐项验算。分项历史已查全零或为空时，可用 rules 给出该项的 AI 建议份数，省略则按月均摊，并在结论说明依据。没有成功回执的月份需先取数。GUIDED 支持独立的业务安排和 OBSERVED_MEAN。'}
+           if key in ('memberDimension', 'historyScenario', 'method', 'places', 'rules', 'baseline', 'planId', 'historyCombination', 'yearWeights')},
+        'referenceBasis': {'enum': ['CURRENT', 'PREVIOUS'], 'description': '默认采用本轮条件。重建已选月表的历史占比版时，可选 PREVIOUS 沿用该版的时期和情景。'},
+        'historyPeriod': {**TEXT, 'description': '对照两份采用不同参考期的月表时，可填写本轮或已交付方案所登记的时期名称。单版直接沿用本轮的参考期间和情景。'},
+        'missingMonthWeight': {'enum': ['OBSERVED_MEAN', 'ZERO']}},
+        ['annualPeriod', 'annualScenario', 'memberDimension', 'members', 'method']),
+        'description': 'HISTORY_SHARE 按用户指定的各情景历史金额占比逐项验算。分项历史已查全零或为空时，可用 rules 给出该项的 AI 建议份数，省略则按月均摊，并在结论说明依据。没有成功回执的月份需先取数。GUIDED 支持独立的业务安排和 OBSERVED_MEAN。'}
     input_schema['if'] = {'anyOf': [{'required': ['registerRunRef']}, {'required': ['monthlyPlan']}]}
     input_schema['else'] = {'required': ['code', 'purpose', 'fallbackReason']}
     input_schema['allOf'] = [{'if': {'required': ['monthlyPlan']}, 'then': {

@@ -48,6 +48,9 @@ def _snapshot(state, status):
              (state.get('previousQueryIntent', {}) if completed and selected else {})),
         'status': status, 'kind': 'DELIVERED' if completed else 'PENDING',
         'subjectScope': scope,
+        **({'allocationWindow': deepcopy({k: state['allocationHistory'][k] for k in
+            ('periods', 'periodScenarios', 'referencePeriods', 'quote', 'quotaYear') if k in state['allocationHistory']})}
+           if completed and state.get('allocationHistory') else {}),
         'receiptCoverage': list(dict.fromkeys(line for ref in selected for line in
                                               state.get('receiptCoverage', {}).get(ref, [])))[:8],
         'answerPreview': answer[:2000], 'answerPreviewComplete': len(answer) <= 2000,
@@ -65,6 +68,9 @@ def _snapshot(state, status):
         # Frozen calculation proofs stay server-side; the visible context catalog
         # continues to expose only the answer summary and source references.
         'referencedCalculations': deepcopy(state.get('referencedCalculations', {})),
+        **({'comparisonPlan': {k: deepcopy(closing_plan[k]) for k in ('calculation', 'calculationQuote', 'items')
+                               if k in closing_plan}}
+           if not completed and (closing_plan := state.get('comparisonPlan') or {}).get('calculation') == 'REMAINING_FORECAST' else {}),
         **({'closingForecast': deepcopy(forecast)} if completed and
            (forecast := state.get('deliveredClosingForecast') or state.get('closingForecast')) else {}),
         'remainingIssues': deepcopy(state.get('lastCheck', {}).get('issues', [])),

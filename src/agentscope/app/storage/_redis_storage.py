@@ -714,7 +714,7 @@ class RedisStorage(StorageBase):
             user_id=user_id,
             credential_id=credential_id,
         )
-        raw = await self._client.get(key)
+        raw = await self._read('get_credential', lambda: self._client.get(key))
         return CredentialRecord.model_validate_json(raw) if raw else None
 
     async def delete_credential(
@@ -835,7 +835,7 @@ class RedisStorage(StorageBase):
             user_id=user_id,
             mcp_id=mcp_id,
         )
-        raw = await self._client.get(key)
+        raw = await self._read('get_mcp', lambda: self._client.get(key))
         return MCPRecord.model_validate_json(raw) if raw else None
 
     async def get_mcp_by_name(
@@ -970,7 +970,7 @@ class RedisStorage(StorageBase):
             user_id=user_id,
             skill_id=skill_id,
         )
-        raw = await self._client.get(key)
+        raw = await self._read('get_skill', lambda: self._client.get(key))
         return SkillRecord.model_validate_json(raw) if raw else None
 
     async def get_skill_by_name(

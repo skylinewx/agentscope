@@ -19,6 +19,8 @@ class FreeDocumentTests(PresentationCase):
         fact['value'] = '-74.20'
         doc = {'title': '支出比较', 'bindings': [{'key':'difference', 'valueRef':self.fact}]}
         for source in ({'markdown':'实际比预算少支出 **{{difference}}** 元。'},
+                       {'markdown':'本月实际比预算少 **{{difference}} 元**。'},
+                       {'markdown':'本月收入较上月多了 **{{difference}}** 元。'},
                        {'html':'<html><head></head><body><p>本月较上月多支付 <em>{{difference}}</em> 元。</p></body></html>'}):
             with self.subTest(source=source), self.assertRaises(AnalysisError) as caught:
                 compile_document(artifact, {**doc, **source})

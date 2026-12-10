@@ -341,7 +341,7 @@ def formula_subjects(turn, subjects, selections=None):
 
 
 def bind_objective_periods(service, objectives):
-    """Resolve a selected data period only inside its immutable, source-scoped rows."""
+    """Bind a requested date to a lookup, or verify it against the selected source rows."""
     from .period_trends import period_code
     from .query_lineage import selected_business_rows
 
@@ -351,16 +351,28 @@ def bind_objective_periods(service, objectives):
             resolved.append(item)
             continue
         date = period_code(item['dataPeriod'])
-        if not date or not item.get('sourceRef') or item.get('capability') != 'DATA_COMPOSITION':
-            raise AnalysisError('INVALID_OBJECTIVE_PERIOD', '按一期展开构成时，选择原结果 sourceRef 和带年份的数据时期。')
+        if not date:
+            raise AnalysisError('INVALID_OBJECTIVE_PERIOD', '请指定一个带年份的数据时期。多个时期可在取数时用 periodRequest 表达。')
+        if not item.get('sourceRef'):
+            if item.get('capability') == 'VALUES' or item.get('membersFromObjective'):
+                resolved.append({**item, 'dataPeriod': date})
+                continue
+            raise AnalysisError('INVALID_OBJECTIVE_PERIOD', '从已有结果中选一期展开构成时，选择该结果 sourceRef。新查询的时期可写入查询条件。')
         source = service.store.get_source_view(service.owner, item['sourceRef'])
         selected = source['selection']
         capture = service.store.get_capture(service.owner, selected['captureRef'])
         receipt = receipt_from_capture(capture)
         if not any(selected.get(key) for key in ('resultSetId', 'batchId', 'observationId')):
             raise AnalysisError('INVALID_OBJECTIVE_PERIOD', '此来源没有逐格业务回执，请选择含实际数据时期的原结果。')
-        period_rows = [row for _, rows in selected_business_rows(receipt, selected) for row in rows
-                       if period_code(row.get('dataPeriod') or (row.get('dimensions') or {}).get('DATATIME')) == date]
+        rows = [row for _, selected_rows in selected_business_rows(receipt, selected) for row in selected_rows]
+        period_rows = [row for row in rows if period_code(row.get('dataPeriod') or
+                       (row.get('dimensions') or {}).get('DATATIME')) == date]
+        if item.get('capability') == 'VALUES':
+            if not rows or len(rows) != len(period_rows):
+                raise AnalysisError('INVALID_OBJECTIVE_PERIOD', '已选取值来源不能证明每行均属于所选时期。请选择该期的结果，或去掉 sourceRef 重新取数。',
+                                    {'sourceRef': item['sourceRef'], 'dataPeriod': date, 'matchedRows': len(period_rows)})
+            resolved.append({**item, 'dataPeriod': date})
+            continue
         eligible = {row['factId'] for row in period_rows}
         refs = set(item.get('factRefs', eligible))
         # Reports expose analysis fact IDs; native composition reads use the receipt's

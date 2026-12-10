@@ -238,7 +238,8 @@ def record_repair(turn, call_id, code):
                      'QUERY_TIMEOUT', 'SOURCE_UNAVAILABLE'}
         preparation = {'PREPARATION_NEEDS_SELECTION', 'PREPARATION_FILE_INPUT'}
         application = {'PREPARATION_INCOMPLETE', 'INPUT_DATA_INCOMPLETE', 'CAPTURE_INCOMPLETE'}
-        render = {'DOCUMENT_RENDER_ERRORS', 'DOCUMENT_FORMULA_COVERAGE_MISSING', 'DOCUMENT_TREND_COVERAGE_MISSING'}
+        render = {'DOCUMENT_RENDER_ERRORS', 'DOCUMENT_FORMULA_COVERAGE_MISSING', 'DOCUMENT_TREND_COVERAGE_MISSING',
+                  'DOCUMENT_TREND_REQUIRED'}
         category = ('preparation' if code in preparation else 'application' if code in application else
                     'semantic' if code in semantic else 'transient' if code in transient else
                     'render' if code in render else 'parameter')
